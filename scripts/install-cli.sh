@@ -51,7 +51,84 @@ cleanup() {
   exit "$status"
 }
 
-[ "$#" -le 1 ] || fail '用法为 sh install-cli.sh [vX.Y.Z]。'
+usage() {
+  cat <<'EOF'
+sh install-cli.sh [vX.Y.Z]                       安装或更新 Swarx，不改动客户端
+sh install-cli.sh --connect <发起方> <审查方> [--dry-run]
+  发起方：codex、agy 或 claude。审查方：agy 或 codex。
+  例如 sh install-cli.sh --connect codex agy --dry-run
+  预览只检查命令路径。去掉 --dry-run 后复用或安装 Swarx，只接入发起方。
+  厂商工具需单独安装。接入不会发起审查。
+EOF
+}
+
+check_command() {
+  if path=$(command -v "$1"); then
+    printf '  已找到 %s：%s\n' "$1" "$path"
+    return
+  fi
+  missing=yes
+  printf '  PATH 中未找到 %s。' "$1"
+  case "$1" in
+    codex) printf '%s\n' '接入 Codex 需要 Codex CLI：https://developers.openai.com/codex/cli/' ;;
+    agy) printf '%s\n' '请安装 Antigravity CLI：https://antigravity.google/docs/getting-started/' ;;
+    codex-acp)
+      printf '%s\n' '查询模型需要本地适配器，仅有 npx 不够。' \
+        '  https://github.com/agentclientprotocol/codex-acp'
+      if command -v npm >/dev/null 2>&1; then
+        printf '%s\n' '  npm install -g @agentclientprotocol/codex-acp'
+      else
+        printf '%s\n' '  使用 npm 安装时，请先准备 Node.js 和 npm：https://nodejs.org/'
+      fi ;;
+  esac
+}
+
+connect_client() {
+  # Older releases install a session hook by default for Codex and Claude.
+  cli=$1
+  set -- setup "$lead"
+  if [ "$lead" != agy ]; then
+    setup_help=$("$cli" setup --help) || fail "无法读取 $cli 的接入选项。"
+    case "$setup_help" in
+      *--no-hook*) set -- "$@" --no-hook ;;
+    esac
+  fi
+  if ! "$cli" "$@"; then
+    printf 'Swarx 已安装，%s 接入未完成。解决上方问题后可重试同一条命令。\n' "$lead" >&2
+    exit 1
+  fi
+  printf '已接入 %s。尚未验证 %s 的登录状态或模型。\n' "$lead" "$worker"
+  printf '%s\n' '请在项目目录运行以下命令，检查已授权驱动的模型列表：'
+  if [ "$cli" = "$cli_link" ]; then
+    printf '%s\n' '  "$HOME/.local/bin/swarx" models --refresh'
+  else
+    printf '%s\n' '  swarx models --refresh'
+  fi
+  printf '确认 Models for %s 下有模型后，重新打开客户端，在新对话里试用：\n' "$worker"
+  printf '  %s 请 %s 只读审查未提交的改动，不要修改文件。\n' "$trigger" "$worker_name"
+}
+
+case "${1-}" in
+  --help|-h) usage; exit 0 ;;
+  --connect)
+    case "$#:${4-}" in
+      3:|4:--dry-run) ;;
+      *) usage >&2; exit 1 ;;
+    esac
+    lead=$2
+    worker=$3
+    case "$lead" in
+      codex) trigger='$swarx' ;;
+      agy|claude) trigger=/swarx ;;
+      *) fail '发起方请选择 codex、agy 或 claude。' ;;
+    esac
+    case "$worker" in
+      agy) driver=agy; worker_name=Antigravity ;;
+      codex) driver=codex-acp; worker_name=Codex ;;
+      *) fail '审查方请选择 agy 或 codex。' ;;
+    esac ;;
+  *) [ "$#" -le 1 ] || { usage >&2; exit 1; } ;;
+esac
 command -v awk >/dev/null 2>&1 || fail '请先安装 awk，再运行本脚本。'
 if [ "$#" -eq 1 ]; then
   stable_tag "$1" || fail '请用 vX.Y.Z 指定稳定版本，例如 v1.2.3。'
@@ -82,6 +159,40 @@ case "$arch" in
   *) fail "此脚本支持 x86_64 和 ARM64，当前架构为 ${arch}。" ;;
 esac
 
+cli_link="$HOME/.local/bin/swarx"
+if [ "${1-}" = --connect ]; then
+  printf '发起方 %s → 后台审查 %s\n' "$lead" "$worker_name"
+  missing=no
+  # Claude Code setup only links the skill. Never launch a client for discovery.
+  if [ "$lead" != claude ] && [ "$lead" != "$driver" ]; then
+    check_command "$lead"
+  fi
+  check_command "$driver"
+  existing=$(command -v swarx || :)
+  if [ -z "$existing" ] && [ -f "$cli_link" ] && [ -x "$cli_link" ]; then
+    existing=$cli_link
+    printf '%s\n' '请先在当前终端执行 export PATH="$HOME/.local/bin:$PATH"'
+  fi
+  if [ -n "$existing" ]; then
+    printf '  复用 %s，不更新版本。\n' "$existing"
+  else
+    printf '  安装最新稳定版 Swarx 到 %s。\n' "$cli_link"
+  fi
+  printf '  运行 swarx setup %s，链接 Swarx 技能。\n' "$lead"
+  if [ "$lead" = codex ]; then
+    printf '%s\n' '  注册或复用 Codex 全局 MCP 服务 swarx。'
+  fi
+  if [ "${4-}" = --dry-run ]; then
+    printf '%s\n' '仅预览，未下载或写入任何文件。'
+    exit 0
+  fi
+  [ "$missing" = no ] || fail '请先补齐上面缺少的命令，再重试。尚未改动 Swarx 或客户端。'
+  if [ -n "$existing" ]; then
+    connect_client "$existing"
+    exit 0
+  fi
+fi
+
 for tool in curl tar mktemp readlink; do
   command -v "$tool" >/dev/null 2>&1 || fail "请先安装 ${tool}，再运行本脚本。"
 done
@@ -97,7 +208,6 @@ share_dir="$HOME/.local/share/swarx"
 install_dir="$share_dir/cli"
 cli_bin="$install_dir/swarx"
 bin_dir="$HOME/.local/bin"
-cli_link="$bin_dir/swarx"
 marker="$install_dir/.swarx-release-cli"
 marker_value=swarx-release-cli-v1
 lock_dir="$share_dir/.cli-install.lock"
@@ -209,4 +319,9 @@ if [ "$active_cli" != "$cli_link" ] && [ "$active_cli" != "$cli_bin" ]; then
   printf '%s\n' '要让当前终端优先使用刚安装的版本，请执行：' \
     '  export PATH="$HOME/.local/bin:$PATH"' \
     '也可以直接执行 "$HOME/.local/bin/swarx"。'
+fi
+if [ "${1-}" = --connect ]; then
+  connect_client "$cli_link"
+elif [ "$updating" = no ]; then
+  printf '%s\n' '下一步：只接入发起任务的客户端。运行 swarx setup --help 查看选项。'
 fi

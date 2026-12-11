@@ -8,11 +8,11 @@
 
 ## L1 Default entry points
 
-**Mistaken judgment.** A familiar label makes an advanced setup flow an appropriate default for a simpler action. Seeing an expected item label proves that an action loaded more items. A successful run with an explicit selection proves automatic discovery works.
+**Mistaken judgment.** A familiar label makes an advanced setup flow an appropriate default for a simpler action. Seeing an expected item label proves that an action loaded more items. A successful run with an explicit selection proves automatic discovery works. Finding a fallback launcher proves the next step is available.
 
-**Red flags.** The first click or default invocation asks for an optional choice, creates a second kind of record, writes unexpected external configuration, or exposes controls for a workflow the user has not started. A check always supplies the value that ordinary callers omit. A pagination test assumes an item's position before inspecting the initial page, or treats a visible label as proof the next page finished loading.
+**Red flags.** The first click or default invocation asks for an optional choice, creates a second kind of record, writes unexpected external configuration, or exposes controls for a workflow the user has not started. A check always supplies the value that ordinary callers omit. Setup reports success based on a command lookup even when a later operation requires a different capability. A pagination test assumes an item's position before inspecting the initial page, or treats a visible label as proof the next page finished loading.
 
-**Prevention.** Match each action to the scope where it appears. A container-level action should not implicitly create a child. Keep advanced setup explicitly selectable. Gate individual features on their prerequisites while keeping access to shared controls wherever they have a use. When a guarantee applies to every item, enforce it at the shared lifecycle boundary. For automatic discovery, exercise the lookup and its resolved destination before checking an explicit selection. For pagination tests, choose a target absent from the loaded initial page and wait for the new page's result before interacting with it.
+**Prevention.** Match each action to the scope where it appears. A container-level action should not implicitly create a child. Keep advanced setup explicitly selectable. Gate individual features on their prerequisites while keeping access to shared controls wherever they have a use. When a guarantee applies to every item, enforce it at the shared lifecycle boundary. Distinguish finding a program, configuring it, and verifying the requested operation. For automatic discovery, exercise the lookup and its resolved destination before checking an explicit selection. Try an environment with only the fallback available and check what the next operation actually returns. For pagination tests, choose a target absent from the loaded initial page and wait for the new page's result before interacting with it.
 
 **Falsification.** Start with empty storage, use the ordinary entry point, interact with the result, and inspect which records or external config files were created. Exercise the advanced path separately. When a location moves, omit the selection and confirm the consumer gets the expected version after redirects.
 
@@ -20,6 +20,8 @@
 
 - After a repository rename, the [CLI installer](scripts/install-cli.sh) rejected the redirected latest release URL while installation by tag still worked. The [release check](scripts/verify-release.sh) now installs without a tag and checks the installed version, then exercises a pinned update with a bad digest.
 - Installing or setting up a client integration via [setup](cmd/swarx/cmd_setup.go) links only the Skill (and registers Codex global MCP for `codex`) without modifying unrelated client hooks or overriding existing conflicting user configs, verified by [setup tests](cmd/swarx/cmd_setup_test.go).
+
+- The [first-run installer](scripts/install-cli.sh) requires a local Codex adapter for [model discovery](internal/swarm/catalog.go). A machine with only `npx` can pass the [launcher lookup](internal/profile/profile.go) but cannot list Codex models. The preview identifies the missing adapter, and the [setup guide](INSTALL.md) checks the requested driver's model list separately.
 
 ## L3 Reconnection and instance identity
 

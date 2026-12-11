@@ -12,30 +12,47 @@ Swarx starts a local daemon on demand to coordinate the team. The agents share a
 
 ## Quick start
 
-Try a read-only review first. This example uses **Antigravity CLI** as the lead and **Codex** as a background worker. Install and sign in to both clients. The Codex worker needs `codex-acp` on your path or `npx` to launch `@agentclientprotocol/codex-acp`.
+### Install with your agent
 
-### 1. Install the CLI
+Paste this into a client that can read web pages and run local commands. Swap the two clients if you want to start from Antigravity CLI.
 
-The installer selects the latest stable CLI for macOS or Linux (glibc) on x86-64 or ARM64. It checks the archive’s SHA-256 digest and installs to your home directory. The CLI works without the desktop app.
+```text
+Follow https://github.com/stillpluto/swarx/blob/main/INSTALL.md to set up Swarx.
+I want to ask Antigravity to review code from Codex. Show me the installation
+plan and configuration changes first. Wait for my approval, then set up Swarx
+and check that it can list Antigravity models. Don't send a task yet.
+```
+
+**Only have the desktop apps?** The [setup guide](INSTALL.md) walks your agent through checking for missing commands. Codex setup needs `codex`, and Antigravity runs in a new background session using `agy`. After setup, reopen Codex and try `$swarx Ask Antigravity to review my uncommitted changes without editing files.`
+
+### Install manually
+
+Make sure [Codex CLI](https://developers.openai.com/codex/cli/) and [Antigravity CLI](https://antigravity.google/docs/getting-started/) are on your path as `codex` and `agy`. Sign in to both providers.
+
+#### 1. Install Swarx and connect Codex
+
+On macOS or Linux (glibc), x86-64 or ARM64, the first install downloads the latest stable release, checks its SHA-256 digest, and installs it in your home directory.
 
 ```sh
 installer=$(mktemp) &&
   curl -fsSL https://raw.githubusercontent.com/stillpluto/swarx/main/scripts/install-cli.sh -o "$installer" &&
-  sh "$installer" &&
+  sh "$installer" --connect codex agy &&
   rm -f "$installer"
 ```
 
+Append `--dry-run` after `--connect codex agy` to preview changes. The script reuses an existing Swarx installation. If the new command isn't on your path, run `export PATH="$HOME/.local/bin:$PATH"`.
+
+In your project, list models from authorized drivers. Look for model names under `Models for agy`. If prompted to sign in, run [`agy acp --login`](https://antigravity.google/docs/cli/acp/) and retry.
+
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
-swarx version
-swarx setup agy
+swarx models --refresh
 ```
 
-### 2. Ask for a second opinion
+#### 2. Ask for a second opinion
 
-Start a new Antigravity CLI session in a Git repository with an uncommitted change. Pick a change you can share with both providers.
+Reopen Codex and start a new conversation in a Git repository with an uncommitted change. Pick a change you can share with both providers.
 
-> /swarx Ask Codex to review my uncommitted changes without editing files. Check each finding against the code yourself. Report only reproducible issues with file paths and line numbers, or tell me what you checked if none were found.
+> $swarx Ask Antigravity to review my uncommitted changes without editing files. Check each finding against the code yourself. Report only reproducible issues with file paths and line numbers, or tell me what you checked if none were found.
 
 The lead should return the review in the same conversation. To see the handoff, run `swarx status` in another terminal, then use the task ID in `swarx board --task <id>`. Check who reviewed the change and what evidence they posted.
 
@@ -51,7 +68,7 @@ Run setup for the client where you **start** a task. Reopen the client after set
 
 Setup links the Swarx skill. Codex setup also registers a global MCP server. In v0.1.0, Codex and Claude Code setup additionally install a session hook by default. Run `swarx setup --help` for version-specific options.
 
-Background workers use separate drivers. Antigravity uses `agy acp`. Codex uses `codex-acp`. Other drivers require explicit configuration and authorization. Run `swarx doctor --json` to check the installation and `swarx models` in your project to see available choices.
+Background workers use separate drivers. Antigravity uses `agy acp`. Codex uses [`codex-acp`](https://github.com/agentclientprotocol/codex-acp). Swarx can fall back to `npx` to launch Codex, but model discovery requires a local `codex-acp`. Other drivers require explicit configuration and authorization. Run `swarx doctor --json` to check the installation and `swarx models` in your project to see available choices.
 
 ## What happens when a fix fails review?
 
@@ -74,7 +91,7 @@ cd swarx
 ./install.sh
 ```
 
-Keep the checkout because the source install links to its skill files. To update, rerun the installer. To pin a [release](https://github.com/stillpluto/swarx/releases), change `sh "$installer"` in the install command to `sh "$installer" v0.1.0` or use another stable tag. Use `command -v swarx` to check which binary is active. If Codex setup reports a conflicting MCP registration, inspect it with `codex mcp get swarx`. Setup leaves the existing entry intact. If `swarx doctor --json` reports `daemon_stale: true`, let active tasks finish before restarting `swarxd`.
+Keep the checkout because the source install links to its skill files. To install or update just the CLI, omit `--connect codex agy` from the install command above. To pin a [release](https://github.com/stillpluto/swarx/releases), replace `--connect codex agy` with a stable tag, for example `sh "$installer" v0.2.0`. Use `command -v swarx` to check which binary is active. If Codex setup reports a conflicting MCP registration, inspect it with `codex mcp get swarx`. Setup leaves the existing entry intact. If `swarx doctor --json` reports `daemon_stale: true`, let active tasks finish before restarting `swarxd`.
 
 <details>
 <summary>Maintainers · Package and verify a release</summary>
