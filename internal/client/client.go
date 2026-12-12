@@ -289,6 +289,16 @@ func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.Sp
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
+	if req.InitialAssignment != "" {
+		if err := c.requireHealth(ctx, func(h protocol.HealthResponse) error {
+			if !h.InitialAssignmentSupported {
+				return protocol.NewError(protocol.ErrConflict, "restart the updated swarxd before scheduling work at startup")
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
 	// Older daemons ignore unrecognized JSON fields and would start the default model.
 	if req.ForegroundModel != "" {
 		if err := c.requireHealth(ctx, func(health protocol.HealthResponse) error {

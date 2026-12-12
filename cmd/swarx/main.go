@@ -133,6 +133,7 @@ var commands = []struct {
 	name, description string
 	run               func(*invocation, context.Context, []string) int
 }{
+	{"team", "Start a two-person review or fix team and follow its work", (*invocation).cmdTeam},
 	{"daemon", "Run the swarxd local daemon", (*invocation).cmdDaemon},
 	{"takeover", "Transfer ownership to this caller (--task <id> --from <current lead_owner>)", (*invocation).cmdTakeover},
 	{"mcp", "Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)", (*invocation).cmdMCP},
@@ -196,7 +197,7 @@ func (a *invocation) newFlagSet(name string) *flag.FlagSet {
 	fs.SetOutput(a.Stderr)
 	bindGlobalFlags(fs, &a.globalOpts)
 	switch name {
-	case "create", "reopen", "mcp", "view":
+	case "create", "reopen", "mcp", "view", "team":
 		fs.StringVar(&a.viewMode, "view", defaultViewMode(), "Task view: auto, panel, browser, or off (default $SWARX_VIEW or auto)")
 	}
 	return fs

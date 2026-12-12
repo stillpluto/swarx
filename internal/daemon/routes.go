@@ -159,6 +159,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		TaskReopenSupported:          true,
 		AssignmentWorkflowSupported:  true,
 		ReviewCheckpointSupported:    true,
+		InitialAssignmentSupported:   true,
 		ThreadsSupported:             true,
 	})
 }

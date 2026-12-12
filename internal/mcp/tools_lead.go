@@ -7,6 +7,7 @@ import (
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/team"
 )
 
 func (s *Server) resolveMCPTaskID(taskID string) string {
@@ -45,6 +46,38 @@ func (s *Server) registerLeadTools() {
 				}
 			}
 			return s.backend.ListProfiles(ctx, req)
+		})
+
+	registerTool(s, "swarm_team", "Start a new two-member team with formal assignments. Defaults to separate, read-only reviews. Use fix only for authorized edits. Follow task.id with swarm_status and swarm_board before final review."+taskViewDescription,
+		func(ctx context.Context, args struct {
+			team.Request
+			taskViewArgs
+		}) (CallToolResult, error) {
+			if err := args.taskViewArgs.validate(); err != nil {
+				return CallToolResult{}, err
+			}
+			if id := s.resolveMCPTaskID(""); id != "" {
+				return CallToolResult{}, protocol.Errorf(protocol.ErrConflict, "already in task %s. Use swarm_status and continue that task", id)
+			}
+			req := args.Request
+			if req.WorkspacePath == "" {
+				req.WorkspacePath = s.cfg.DefaultWorkspacePath
+			}
+			if req.LeadAgent == "" {
+				req.LeadAgent = s.cfg.DefaultLeadAgent
+			}
+			plan, err := team.Prepare(ctx, s.backend, req)
+			if err != nil || req.DryRun {
+				return toolJSONResult(plan), err
+			}
+			if err := plan.Launch(ctx, s.backend); err != nil {
+				return CallToolResult{}, err
+			}
+			view, meta := s.taskView(ctx, plan.Task.ID, args.View)
+			plan.View = view
+			result := toolJSONResult(plan)
+			result.Meta = meta
+			return result, nil
 		})
 
 	registerTool(s, "swarm_create_task", "Create a task using the workspace policy. Without overrides, delegable permission requests are approved automatically and lead merge is disabled. Only the user can change these settings."+taskViewDescription,

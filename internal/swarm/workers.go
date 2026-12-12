@@ -62,6 +62,9 @@ func (r *workerRunner) stop() {
 // --- Worker Lifecycle ---
 
 func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (protocol.SpawnWorkerResponse, error) {
+	if req.InitialAssignment != "" && (!req.InitialAssignment.Valid() || strings.TrimSpace(req.Brief) == "") {
+		return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "initial_assignment requires a valid assignment type and a nonempty brief")
+	}
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
@@ -153,6 +156,17 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		assignedVerifier = w.Name
 	}
 
+	// A paired initial assignment promises an independent verdict. Keep
+	// that exact recipient even if its first driver session fails to open.
+	var initialMetadata map[string]any
+	if req.InitialAssignment == protocol.AssignmentImplementation && assignedVerifier != "" {
+		v := indexWorkers(currentRoundWorkers(task.Round, existingWorkers)).byName[assignedVerifier]
+		if v == nil || v.Role != protocol.RoleVerifier {
+			return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "initial assignment requires an existing paired verifier")
+		}
+		initialMetadata = map[string]any{"paired_verifier_id": v.ID}
+	}
+
 	newWorker := protocol.Worker{
 		TaskID:            taskID,
 		Round:             task.Round,
@@ -231,6 +245,9 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	briefBody := strings.TrimSpace(req.Brief)
+	if req.InitialAssignment != "" {
+		briefBody = "Follow the formal assignment below. Use its sequence number for delivery."
+	}
 	if briefBody == "" {
 		briefBody = fmt.Sprintf("Assigned role %s for task %q.", role, task.Title)
 	}
@@ -255,6 +272,21 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, briefPost)
 	c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, worker)
 
+	// Persist the initial assignment before the driver can fail to open.
+	// A retry will then recover it through the normal unprocessed board.
+	var assignment *protocol.BoardPost
+	if req.InitialAssignment != "" {
+		res, err := c.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+			AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, AssignmentType: req.InitialAssignment,
+			Recipients: []string{worker.ID}, Body: req.Brief, Metadata: initialMetadata,
+		})
+		if err != nil {
+			_ = c.setWorkerStatus(ctx, taskID, worker.ID, protocol.WorkerFailed, err.Error())
+			return protocol.SpawnWorkerResponse{}, err
+		}
+		assignment = &res.Post
+	}
+
 	if c.runtime != nil {
 		roster, rerr := c.store.ListWorkers(ctx, taskID)
 		if rerr != nil || len(roster) == 0 {
@@ -265,8 +297,9 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	return protocol.SpawnWorkerResponse{
-		Worker:    worker,
-		BriefPost: &briefPost,
+		Worker:         worker,
+		BriefPost:      &briefPost,
+		AssignmentPost: assignment,
 	}, nil
 }
 
@@ -536,6 +569,23 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	}
 	if communication.Isolated && len(req.Verifiers) != 0 {
 		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "omit verifiers in an isolated round; only the lead may pair a verifier")
+	}
+	// Queue for the bound verifier on the original board. Retry consumes the
+	// pending submission through the usual cursor, without rerouting history.
+	if req.AssignmentSeq > 0 {
+		for _, p := range posts {
+			if p.Seq != req.AssignmentSeq || p.Kind != protocol.PostAssignment {
+				continue
+			}
+			if id := p.MetaString("paired_verifier_id"); id != "" {
+				v := indexWorkers(workers).byID[id]
+				if v == nil || v.Role != protocol.RoleVerifier || v.Name != worker.AssignedVerifier {
+					return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrConflict, "paired verifier is not available in this round")
+				}
+				recipients = []string{v.Name}
+			}
+			break
+		}
 	}
 	hasVerifier := len(recipients) > 0
 	if !hasVerifier {
@@ -1444,6 +1494,9 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, p
 		}
 		switch w.Status {
 		case protocol.WorkerStopped, protocol.WorkerQuotaExhausted:
+			if post.Kind == protocol.PostSubmitVerify && post.MetaInt64("assignment_seq") > 0 {
+				continue // Leave the delivery queued for explicit retry.
+			}
 			if hasDirectRecipient(post.Recipients, w.Name) {
 				c.reviveWorkerAsync(taskID, w.ID, "mentioned_on_board")
 			}

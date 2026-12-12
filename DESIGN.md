@@ -8,8 +8,8 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 | 层级 | 入口 | 定位与能力 |
 | --- | --- | --- |
-| 技能与 MCP | `SKILL.md`、`swarx mcp` | 在 Codex 中输入 `$swarx` 或从 `/skills` 选择技能，在 Antigravity 和 Claude Code 中输入 `/swarx`，在 Pi 中输入 `/skill:swarx`。技能默认显式调用。前台负责人使用 16 个 Lead 工具，后台成员使用 8 个 Worker 工具。需要访问守护进程的请求会按需启动 `swarxd`。 |
-| 命令行层（内置） | `swarx` CLI | 涵盖任务协作（`create`/`spawn`/`assign`/`wait`/`status`/`board`/`thread`/`inbox`/`post`/`reply`/`diff`/`approve`/`approve-mode`/`merge`/`stop`/`retry`/`switch`/`complete`/`reopen`/`takeover`）、预设与策略（`profiles`/`models`/`current-model`/`policy`）及运维诊断（`daemon`/`mcp`/`setup`/`doctor`/`version`）。 |
+| 技能与 MCP | `SKILL.md`、`swarx mcp` | 在 Codex 中输入 `$swarx` 或从 `/skills` 选择技能，在 Antigravity 和 Claude Code 中输入 `/swarx`，在 Pi 中输入 `/skill:swarx`。技能默认显式调用。前台负责人使用 17 个 Lead 工具，后台成员使用 8 个 Worker 工具。需要访问守护进程的请求会按需启动 `swarxd`。 |
+| 命令行层（内置） | `swarx` CLI | 涵盖任务协作（`team`/`create`/`spawn`/`assign`/`wait`/`status`/`board`/`thread`/`inbox`/`post`/`reply`/`diff`/`approve`/`approve-mode`/`merge`/`stop`/`retry`/`switch`/`complete`/`reopen`/`takeover`）、预设与策略（`profiles`/`models`/`current-model`/`policy`）及运维诊断（`daemon`/`mcp`/`setup`/`doctor`/`version`）。 |
 
 ### 在 Codex、Antigravity 或 Claude Code 中启用
 
@@ -21,6 +21,8 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
   - Claude Code：运行 `swarx setup claude` 链接 `~/.claude/skills/swarx`，随后在前台输入 `/swarx` 和任务。
 
 ## 前台对话与后台成员
+
+`swarx team` 和 `swarm_team` 共用两种派工流程。默认在首位成员启动前隔离本轮消息板，分发两张绑定版本的审查工单。修改模式先注册验证员，再派出唯一的实现者。两种流程均共享当前目录。后台在打开会话前持久化首张工单，驱动启动失败时可在同一任务内重试。初始实现工单记录配对验证员的成员 ID。验证员暂不可用时，送验仍发给原成员，恢复后通过未处理游标接收。旧后台缺少 `initial_assignment_supported` 能力时，入口在建任务前返回错误。`team --task` 读取本轮状态和消息，不推进负责人的等待游标。交互结单前重新比对工作区版本。
 
 模型和认证沿用各 Agent CLI 的本地配置。任务以 `lead_owner` 记录负责人来源，例如外部客户端会话（`codex:`/`agy:`/`claude:`/`external:`）、Shell 会话或 MCP 连接。来自其他会话的负责人可以查看进度，接管后才可代表任务派工（执行 `swarx takeover --task <id> --from <当前负责人>`）。
 

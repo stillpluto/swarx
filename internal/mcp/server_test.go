@@ -112,7 +112,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	wantLead := slices.Clone(LeadToolNames())
 	sort.Strings(wantLead)
 	gotLead := listToolNames(t, h, 3)
-	if len(gotLead) != 16 || !slices.Equal(gotLead, wantLead) {
+	if len(gotLead) != 17 || !slices.Equal(gotLead, wantLead) {
 		t.Fatalf("lead tools mismatch:\ngot:  %v\nwant: %v", gotLead, wantLead)
 	}
 

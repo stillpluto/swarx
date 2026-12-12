@@ -12,6 +12,23 @@ Swarx starts a local daemon on demand to coordinate the team. The agents share a
 
 Only the foreground lead asks you questions. Workers send business decisions to the lead. New tasks automatically approve delegable permission requests by default. Hard denials, user-only decisions, and merge authorization still apply. Run `swarx policy show` to check the project's [approval policy](docs/policy.md).
 
+## Start a team in the terminal
+
+With a [source build](#install-from-source-or-update) and a signed-in local driver, run `swarx team` in the project directory. Enter a goal, choose a workflow and confirm the roles, or pick an open task to follow. No foreground client integration is required. Git projects need an initial commit. If an older daemon is running, finish any active tasks and restart it with the updated binary before using team launch.
+
+```sh
+swarx team --agent codex --dry-run "Check CSV exports with quoted names"
+swarx team --agent codex "Check CSV exports with quoted names"
+swarx team --agent codex --fix "Fix CSV exports. Names with commas, quotes and newlines must round-trip."
+```
+
+- **Review** is the default. One member traces the code and its callers. Another tests the user-facing path. They share files but cannot read each other's reports. Read-only instructions depend on the driver and policy for enforcement.
+- **Fix** requires `--fix`. One member edits the current directory. A separate verifier checks each submission and sends failures back for rework. The launcher never commits, merges or closes a task automatically.
+- **Selection** uses `--profile <preset>` for both members and an optional `--reviewer <preset>` for the second reviewer or verifier. Synthesized `self` uses driver defaults unless you supply a model. Use `--foreground-model current` in supported clients to inherit the active model. Use a named profile for opt-in drivers such as Pi. Set the full model ID in that profile to pin the model. Preview checks configuration and executable availability. Model availability, login and quota are checked at launch.
+- **Follow** to answer questions inline. Ctrl+C detaches. Resume with `swarx team --task <id>` without transferring ownership. Use `--detach` for background work. Scripts can use `--view off --json` for a launch receipt without opening a view and `swarx --json team --task <id>` for a single report.
+
+Read the evidence before accepting `reports_ready`. Handle questions or permissions at `needs_input`. Check failed cases, missing assignments or changed inputs at `needs_attention`. An idle worker alone cannot satisfy an assignment.
+
 ## Quick start
 
 ### Install with your agent

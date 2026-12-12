@@ -19,7 +19,7 @@
 | `browser` | 直接尝试打开系统浏览器 |
 | `off` | 禁止自动打开，不为本次调用申请链接 |
 
-通过环境变量 `SWARX_VIEW` 配置默认值。`create`、`reopen`、`mcp` 和 `view` 可用 `--view` 覆盖。以下示例假设 `SWARX_TASK_ID` 已设置。也可用 `--task` 明确指定任务。
+通过环境变量 `SWARX_VIEW` 配置默认值。`team`、`create`、`reopen`、`mcp` 和 `view` 可用 `--view` 覆盖。以下示例假设 `SWARX_TASK_ID` 已设置。也可用 `--task` 明确指定任务。
 
 ```sh
 # 重开现有任务的观察页，不改变任务状态

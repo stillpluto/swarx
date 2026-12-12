@@ -102,7 +102,8 @@ var candidateOrder = []string{
 	protocol.AgentClaude,
 }
 
-func normalizeAgent(agent string) string {
+// NormalizeAgent maps driver aliases and case variants to their profile identifier.
+func NormalizeAgent(agent string) string {
 	a := strings.ToLower(strings.TrimSpace(agent))
 	switch a {
 	case "antigravity":
@@ -166,7 +167,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 			return FileConfig{}, fmt.Errorf("load %s profiles %q: %w", source, path, err)
 		}
 		for id, p := range cfg.Profiles {
-			p.ID, p.Agent, p.Source = id, normalizeAgent(p.Agent), source
+			p.ID, p.Agent, p.Source = id, NormalizeAgent(p.Agent), source
 			defined[id] = p
 		}
 		return cfg, nil
@@ -207,7 +208,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 	// background drivers, and opt-in drivers (DefaultCatalog=false, e.g. pi or
 	// claude) are only synthesized when an explicit user profile already
 	// authorizes that agent.
-	if lead := normalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
+	if lead := NormalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
 		if _, explicitSelf := defined["self"]; !explicitSelf {
 			spec, known := knownDrivers[lead]
 			if !known || spec.DefaultCatalog || hasAgent(defined, lead, true) {
@@ -265,7 +266,7 @@ func hasAgent(profiles map[string]Profile, agent string, explicit bool) bool {
 // AgentAuthorized reports whether the resolved profile set authorizes running
 // the driver. Opt-in drivers require an explicit profile within the allowlists.
 func (r *ResolvedSet) AgentAuthorized(agent string) bool {
-	norm := normalizeAgent(agent)
+	norm := NormalizeAgent(agent)
 	spec, known := knownDrivers[norm]
 	if spec.DefaultCatalog && len(r.RepoAllowlist) == 0 && len(r.TaskAllowlist) == 0 {
 		return true

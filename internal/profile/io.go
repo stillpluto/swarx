@@ -121,7 +121,7 @@ func SaveFile(path string, cfg FileConfig) error {
 		clean.Profiles = make(map[string]Profile, len(cfg.Profiles))
 		for id, p := range cfg.Profiles {
 			clean.Profiles[id] = Profile{
-				Agent:    normalizeAgent(p.Agent),
+				Agent:    NormalizeAgent(p.Agent),
 				Model:    strings.TrimSpace(p.Model),
 				Thinking: strings.TrimSpace(p.Thinking),
 				BestFor:  strings.TrimSpace(p.BestFor),
@@ -164,7 +164,7 @@ func updateFile(path string, fn func(*FileConfig)) error {
 // Unspecified Model and Thinking remain empty to inherit official CLI defaults.
 func SetProfile(path string, p Profile) error {
 	p.ID = strings.TrimSpace(p.ID)
-	p.Agent = normalizeAgent(p.Agent)
+	p.Agent = NormalizeAgent(p.Agent)
 	if p.ID == "" {
 		return protocol.NewError(protocol.ErrInvalidArgument, "profile id must not be empty")
 	}

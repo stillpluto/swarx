@@ -29,6 +29,7 @@ type CLIResponse struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
+	InitialAssignmentSupported   bool      `json:"initial_assignment_supported,omitempty"`
 	ThreadsSupported             bool      `json:"threads_supported,omitempty"`
 	Status                       string    `json:"status"` // "ok"
 	Version                      string    `json:"version,omitempty"`
@@ -238,6 +239,9 @@ type CancelTaskRequest struct {
 // SpawnWorkerRequest spawns a background worker on a task using an allowlisted
 // profile ID.
 type SpawnWorkerRequest struct {
+	// InitialAssignment queues the brief as formal work before starting the first session.
+	InitialAssignment AssignmentType `json:"initial_assignment,omitempty"`
+
 	VerifyPaths     []string     `json:"verify_paths,omitempty" mcp:"Literal project-relative input files or directories, including dependencies, for shared-workspace verification. Omit to verify the whole workspace."`
 	Name            string       `json:"name" mcp:"Short unique worker name within the task." required:"nonblank"`
 	Role            WorkerRole   `json:"role" mcp:"Worker role." required:"true" enum:"fixer,verifier,general"`
@@ -253,8 +257,9 @@ type SpawnWorkerRequest struct {
 
 // SpawnWorkerResponse returns the spawned worker and its initial brief post.
 type SpawnWorkerResponse struct {
-	Worker    Worker     `json:"worker"`
-	BriefPost *BoardPost `json:"brief_post,omitempty"`
+	AssignmentPost *BoardPost `json:"assignment_post,omitempty"`
+	Worker         Worker     `json:"worker"`
+	BriefPost      *BoardPost `json:"brief_post,omitempty"`
 }
 
 // StopWorkerRequest stops a running or waiting worker.

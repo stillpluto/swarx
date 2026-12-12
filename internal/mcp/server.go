@@ -32,6 +32,7 @@ func (m Mode) Valid() bool { return m == ModeLead || m == ModeWorker }
 // Backend defines the swarxd operations required by the MCP server.
 // *client.Client directly implements Backend.
 type Backend interface {
+	Health(ctx context.Context) (*protocol.HealthResponse, error)
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
 	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
@@ -153,7 +154,7 @@ func (s *Server) Tools() []Tool {
 		if tool.Name == taskViewReadTool && host == appUnavailable {
 			continue
 		}
-		if host != appUnavailable && (tool.Name == "swarm_create_task" || tool.Name == "swarm_reopen") {
+		if host != appUnavailable && (tool.Name == "swarm_team" || tool.Name == "swarm_create_task" || tool.Name == "swarm_reopen") {
 			tool.Meta = taskViewToolMeta(host)
 		}
 		out = append(out, tool)

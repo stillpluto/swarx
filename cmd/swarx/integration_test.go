@@ -44,7 +44,10 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		t.Fatalf("go build swarx failed: %v\n%s", err, string(out))
 	}
 
+	// This exercises lazy startup, identity and views. Model discovery must
+	// not open real provider sessions in the developer's account.
 	env := append(os.Environ(),
+		"PATH="+tmpRoot,
 		"SWARX_SOCKET="+sockPath,
 		"SWARX_STATE_DIR="+stateDir,
 		"SWARX_CONFIG_DIR="+cfgDir,
