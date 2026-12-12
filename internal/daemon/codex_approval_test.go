@@ -153,6 +153,7 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 		}
 		if err := requestCodexMCPApprovals(ctx, turn, []mcpApprovalCase{
 			{"swarx", "worker_read_board", "allow_once"},
+			{"swarx", "worker_thread", "allow_once"},
 			{"swarx", "worker_diff", "reject_once"},
 			{"trusted", "read_snapshot", "allow_once"},
 			{"trusted", "inspect_diff", "allow_once"},
@@ -193,8 +194,11 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 `)
 	task := h.createTask(protocol.CreateTaskRequest{
 		Title: "Codex approval routing", LeadAgent: protocol.AgentCodex,
-		LeadApprovalMode: protocol.ApprovalAlwaysAllow, WorktreeMode: protocol.WorktreeOff,
+		WorktreeMode: protocol.WorktreeOff,
 	})
+	if task.LeadApprovalMode != protocol.ApprovalAlwaysAllow || task.AllowLeadMerge {
+		t.Fatalf("expected automatic approval of delegable requests without merge authority, got mode=%q merge=%t", task.LeadApprovalMode, task.AllowLeadMerge)
+	}
 	worker, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ForegroundModel: "gpt-5-codex", Worktree: protocol.WorktreeOff,
 	})
@@ -221,6 +225,7 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 	}
 	assertCodexPermissionAudit(t, h, task.ID, worker.Worker.ID, map[string]auditExpectation{
 		"mcp.swarx.worker_read_board":     {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "baseline:worker-mcp-tool"},
+		"mcp.swarx.worker_thread":         {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "baseline:worker-mcp-tool"},
 		"mcp.swarx.worker_diff":           {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "repo:deny-diff"},
 		"mcp.trusted.read_snapshot":       {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "repo:allow-trusted-read"},
 		"mcp.trusted.inspect_diff":        {protocol.DecisionAllow, protocol.DecidedByAlwaysAllow, "repo:ask-trusted-inspect"},

@@ -34,11 +34,11 @@ swarx --json board --task TASK_ID --seqs 16
 
 ## 审批和合入
 
-- 默认审批模式与自动合入开关由用户在 `~/.config/swarx/policy.yaml` 或 `<repo>/.swarx/policy.yaml` 的 `default_approval_mode`、`default_allow_lead_merge` 配置（优先级：项目 > 全局 > 基线 `manual` / `false`；可用 `swarx policy show` 查看）。前台 LLM 不得通过 MCP 传入审批提权参数，也不得自行切换审批模式；在未配置全局/项目默认委托时保持 `manual` 兜底。
-- 在用户启用 `lead_delegated` 后，常规测试、构建、局部实现细节、文件归属微调与测试策略取舍由 Lead 直接通过 `swarm_approve` / `swarm_reply` 拍板，并在阶段汇报或结单摘要向用户透明同步；仅当涉及不可逆外部动作、核心需求存在明显歧义或缺失关键用户偏好时，才暂停询问用户。
-- 硬性拒绝规则与不可委托红线（如 `~/.ssh` / `~/.aws` / `~/.gnupg`、`git push`、越界写入、大范围破坏性删除）在 `lead_delegated` 与 `always_allow` 下始终由 `swarxd` 确定性拦截（返回 `non_delegable_permission`），任何情况下都不交由 LLM 代批，必须交由用户本人确认。
+- 新任务未指定策略时使用 `always_allow`，自动放行所有可委托的 `ask`。代合入默认关闭。用 `swarx policy show` 查看新任务的默认值，用 `swarm_status` 核实已有任务的实际权限。项目设置优先于全局设置。
+- 硬拒绝直接生效，不能通过审批解除。对 `non_delegable` 或 `manual` 下的待决请求，由前台向用户说明范围、原因和影响，请用户本人执行 `swarx approve --task TASK --id ID --allow` 或将末尾改为 `--deny`。前台不得以用户身份执行该命令。
+- 用户选择 `lead_delegated` 时，前台通过 `swarm_approve` 或 `swarx approve --as-lead` 处理可委托请求。业务取舍始终走澄清流程。
 - 多人改动有冲突风险时，可用 `worktree=auto` 或 `on`。独立 worktree 的改动送验时用成员分支的提交 SHA 标识版本，遵守项目的提交授权。合入前核对送验 SHA、验证结论和用户的合入授权。缺少授权、版本变化或发生冲突时，保留分支和现场供用户处理。
-- 用 `swarm_approve`、`swarm_merge` 处理审批与合入（CLI 对应 `approve`、`merge`）。审批模式只能由用户配置或通过 `swarx approve-mode` CLI 切换。使用消息板或 API 沟通。
+- 用 `swarm_merge` 处理获授权的合入。审批模式只能由用户配置或通过 `swarx approve-mode` CLI 切换。使用消息板或 API 沟通。
 
 前台 CLI 连接本地 Swarx socket 时也要遵守宿主的沙箱权限。若出现连接权限错误，按宿主的正常授权流程处理。
 
@@ -51,13 +51,14 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 
 ## 等待事件
 
-- 普通的 `swarm_post` 和 `worker_post` 消息按 `recipients` 投递，CLI 对应 `swarx post --to`。普通消息支持本轮成员名或 ID、`lead`、`user`、`all` 及角色组。省略或传空列表仅留记录，正文中的 `@name` 不会唤醒成员。负责人追加交付时使用 `swarm_assign`（CLI 对应 `swarx assign`），指定一名本轮可行动的成员，并填写 `assignment_type="implementation"` 或 `"review"`。
+- 普通的 `swarm_post` 和 `worker_post` 消息按 `recipients` 投递，CLI 对应 `swarx post --to`。普通消息支持本轮成员名或 ID、`lead`、`all` 及角色组。后台成员不能发给 `user`。省略或传空列表仅留记录，正文中的 `@name` 不会唤醒成员。负责人追加交付时使用 `swarm_assign`（CLI 对应 `swarx assign`），指定一名本轮可行动的成员，并填写 `assignment_type="implementation"` 或 `"review"`。
 - 实施成员送验时，将工单序号传给 `worker_submit_verify(assignment_seq=...)`。Swarx 自动选择验证员，缺少验证员时交负责人签收。验证员打回时，原成员按原工单号复交；专人验收或返工期间，同一共享目录的下一份正式实施须等复验通过。
 - 复核工单发布时记录任务目录及工作区指纹。复核成员检查该目录，通过 `worker_post(assignment_seq=..., result="pass"|"fail", body=...)` 提交结论和证据，回执自动通知负责人。如果收到重查通知，按通知绑定的版本重新检查，使用原 `assignment_seq`，并传 `review_seq` 指明该通知的消息板序号（CLI 对应 `swarx post --assignment-seq SEQ --review-seq RECHECK_SEQ --result pass|fail`）。
 - `swarm_status` 的 `pending_assignments` 列出未交付的实施工单和未通过的复核工单。提交回执和普通完工都会核对工作区指纹。如果版本已变化，系统拒绝将旧复核用于当前工作区，并向原复核成员发布重查通知。重复尝试会复用仍有效的通知。
 - `board_message`：收到直接发给 `@lead` 的消息板新帖，核对发件人、内容和关联 SHA，按需回复、调度成员或直接采纳结果。
 - `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办，或通过 `swarm_worker` 执行 `stop`、`retry` 或 `switch_profile`。
-- `clarification_requested`：依据已有约定用 `swarm_reply` 回复；需要用户取舍时再询问。
+- 收到 `permission_requested` 时按上述审批边界处理。用 `swarm_inbox` 查漏待处理的权限和澄清请求。
+- 收到 `clarification_requested` 时，前台按已有约定处理实现细节。遇到未明确的业务决策，先在原对话询问用户，再把问题的 `post.seq` 作为 `swarm_reply` 的 `reply_to_seq` 回填答案。
 - `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
 - `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。
 - `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；原交付需要修订时用 `swarm_post` 通知原成员，并保留原工单号；独立的后续交付用 `swarm_assign` 派工。只读任务可根据成员回帖直接验收。

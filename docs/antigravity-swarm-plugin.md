@@ -611,8 +611,8 @@ ANTIGRAVITY_LS_ADDRESS=... ANTIGRAVITY_CSRF_TOKEN=... ANTIGRAVITY_SIDECAR_WEB_PO
 |---|---|---|
 | 成员单位 | 独立会话（`brain/<conv>`），共用一块磁盘消息板 | 任务 + 驱动进程（ACP），有 daemon/任务/分支概念 |
 | 协调模型 | 单个协调者，工具只有 4 个；成员靠 `@` 唤醒 | lead + members，MCP/CLI 双入口，事件流 + `wait` |
-| 通信 | `board.jsonl` 追加日志（文件即真相） | 协议事件 + 持久化任务状态 |
-| UI | 宿主托管的 Node sidecar（`sidecar://` 深链） | `swarx-gui` 桌面工作台（Go + mygo） |
+| 通信 | `board.jsonl` 追加日志（文件即真相） | SQLite 持久化消息板、主题可见范围和成员游标 |
+| 查看进度 | 宿主托管的 Node sidecar（`sidecar://` 深链） | 原对话通过 Skill 或 MCP 查看，也可用 CLI 查询任务状态、消息板与收件箱 |
 | 多机 | Spanner 板 + 只读 CLI watcher | 未涉及 |
 | 权限 | 侧车沙箱 + `agent_permissions` 声明 | 配置合并 + 硬 deny + `decided_by` 审计 |
 

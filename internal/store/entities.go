@@ -103,7 +103,7 @@ func normalizeTask(task *protocol.Task) error {
 	if task.LeadProfile == "" {
 		task.LeadProfile = "self"
 	}
-	if err := defaultEnum(&task.LeadApprovalMode, protocol.ApprovalManual, "lead_approval_mode"); err != nil {
+	if err := defaultEnum(&task.LeadApprovalMode, protocol.DefaultApprovalMode, "lead_approval_mode"); err != nil {
 		return err
 	}
 	if err := defaultEnum(&task.Status, protocol.TaskActive, "task status"); err != nil {

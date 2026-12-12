@@ -1,6 +1,6 @@
 # Swarx development and delivery guidelines
 
-Swarx uses Go for its local multi-agent runtime (single-binary CLI, MCP server, and `swarxd` local daemon). See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
+Swarx uses Go for its local multi-agent runtime (single-binary CLI, MCP server, and `swarxd` local daemon). See the [design](DESIGN.md), [approval policy](docs/policy.md), and [communication guide](docs/communication-results.md) for the current architecture and behavior.
 
 ## Agent lint
 

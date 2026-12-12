@@ -426,6 +426,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 				} else {
 					promptText = fmt.Sprintf("Resumed session (%s). Continue your assigned task where you left off.", nonEmpty(reason, "resume"))
 				}
+				promptText += "\n" + workerCommunicationRule
 			}
 		}
 
@@ -1512,6 +1513,8 @@ const integrationHandoff = "- For a shared-workspace integration assignment (Git
 
 const reviewAssignmentHandoff = "- For a board post of kind assignment with assignment_type=review, inspect the changes and run the requested checks in its worktree_path, which is the foreground task workspace. Report with worker_post using the assignment's #seq as assignment_seq, result set to pass or fail, and body summarizing your evidence. Swarx routes the verdict to lead. On recheck, keep assignment_seq and use the recheck post's #seq as review_seq. Review the version referenced by the assignment or recheck. If the workspace has changed, ask lead for a new recheck before reporting.\n"
 
+const workerCommunicationRule = "Route all user-facing communication through the foreground lead. When a decision requires user input, call worker_ask_lead with the question and context so the lead can ask the user."
+
 const initialWorkerToolsAndDiscipline = `
 Worker MCP Tools (do NOT spawn private subagents; some runtimes expose these with a server prefix such as mcp__swarx__worker_*):
 - worker_post: post coordination messages, replies, or formal verdicts on review assignments.
@@ -1523,6 +1526,7 @@ Worker MCP Tools (do NOT spawn private subagents; some runtimes expose these wit
 - worker_diff: inspect branch/worktree diffs. In isolated rounds only your own independent worktree is available.
 
 Messaging & Cost Discipline:
+- ` + workerCommunicationRule + `
 - For ordinary worker_post messages, recipients control direct wakeups. Body @names are plain text. A named thread additionally notifies matching subscribers.
 - If given a thread, send worker_post(thread=..., content=..., body=...) there and read it with worker_read_board(thread=...). Delayed threads freeze ONE post per worker. In evidence-only rounds separate reproducible evidence from private hypotheses and remove diagnosis hints from evidence.
 - In isolated rounds unthreaded notes go only to you and lead. Use authorized threads for peers. Do not inspect another worker's material without an explicit handoff.
@@ -1664,6 +1668,7 @@ func (c *Coordinator) buildHandoffPrompt(
 	if extraPrompt != "" {
 		fmt.Fprintf(&b, "\nAdditional instructions:\n%s\n", extraPrompt)
 	}
+	b.WriteString("\n" + workerCommunicationRule + "\n")
 	b.WriteString("\nDo NOT spawn private subagents. Continue from the current repository state.\n")
 	return b.String()
 }

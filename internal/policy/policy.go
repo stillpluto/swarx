@@ -92,7 +92,7 @@ type Rule struct {
 }
 
 // PolicyDefaults describes the effective configuration defaults resolved across
-// repo policy -> global policy -> baseline (`manual`, `false`).
+// repo policy -> global policy -> baseline (`always_allow`, `false`).
 type PolicyDefaults struct {
 	ApprovalMode         protocol.ApprovalMode `json:"approval_mode"`
 	ApprovalModeSource   string                `json:"approval_mode_source"`
@@ -102,7 +102,7 @@ type PolicyDefaults struct {
 
 func defaultPolicyDefaults() PolicyDefaults {
 	return PolicyDefaults{
-		ApprovalMode:         protocol.ApprovalManual,
+		ApprovalMode:         protocol.DefaultApprovalMode,
 		ApprovalModeSource:   "baseline",
 		AllowLeadMergeSource: "baseline",
 	}
@@ -282,31 +282,25 @@ func LoadFile(path, source string) (PolicyFile, error) {
 }
 
 // Evaluate returns the pure deterministic verdict (`allow`, `deny`, or `ask`)
-// for req using rule precedence: repo policy -> global policy -> Option A
-// default baseline.
+// for req. Built-in denials take precedence, followed by repo rules, global
+// rules, and the rest of the baseline.
 func (e *Engine) Evaluate(req Request) Evaluation {
 	baseDir := firstNonEmpty(req.Cwd, req.WorktreePath, req.WorkspaceRoot)
 	allowedRoots := e.resolveAllowedRoots(req.WorkspaceRoot, req.WorktreePath)
 
-	// Invariant: background workers may never invoke foreground swarm_* tools,
-	// even when repo or global policy.yaml defines broad MCP allow rules.
-	if req.Action == ActionMCPTool {
-		if ev, forbidden := checkForbiddenWorkerMCPTool(req.ToolName); forbidden {
-			return ev
-		}
+	base := e.evaluateBaseline(req, baseDir, allowedRoots)
+	if base.Verdict == protocol.VerdictDeny {
+		return base
 	}
 
-	// 1) Repo rules (highest priority), 2) Global rules.
 	for _, rules := range [][]Rule{e.repoRules, e.globalRules} {
 		if ev, ok := e.matchRules(rules, req, baseDir); ok {
 			return ev
 		}
 	}
 
-	// 3) Option A default baseline.
-	ev := e.evaluateBaseline(req, baseDir, allowedRoots)
-	if req.DefaultUserApprovalReason == "" || ev.Verdict == protocol.VerdictDeny {
-		return ev
+	if req.DefaultUserApprovalReason == "" {
+		return base
 	}
 	return Evaluation{
 		Verdict:      protocol.VerdictAsk,
@@ -516,22 +510,15 @@ var allowedWorkerMCPTools = map[string]bool{
 	"worker_integration_snapshot": true,
 	"worker_ask_lead":             true,
 	"worker_read_board":           true,
+	"worker_thread":               true,
 	"worker_diff":                 true,
 }
 
-func checkForbiddenWorkerMCPTool(toolName string) (Evaluation, bool) {
+func evaluateBaselineMCPTool(toolName string) Evaluation {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") || strings.Contains(name, ".swarm_") {
-		return baseline(protocol.VerdictDeny, "forbidden-worker-tool", fmt.Sprintf("background workers are not allowed to invoke %q", toolName)), true
+		return baseline(protocol.VerdictDeny, "forbidden-worker-tool", fmt.Sprintf("background workers are not allowed to invoke %q", toolName))
 	}
-	return Evaluation{}, false
-}
-
-func evaluateBaselineMCPTool(toolName string) Evaluation {
-	if ev, forbidden := checkForbiddenWorkerMCPTool(toolName); forbidden {
-		return ev
-	}
-	name := strings.ToLower(strings.TrimSpace(toolName))
 	for _, prefix := range []string{"mcp__swarx__", "mcp_swarx_", "mcp.swarx."} {
 		if tool, ok := strings.CutPrefix(name, prefix); ok {
 			name = tool

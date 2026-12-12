@@ -255,9 +255,9 @@ Config files (precedence: repo > global > baseline):
   Repo:   <repo>/.swarx/policy.yaml
 
 Keys:
-  default_approval_mode:    manual | lead_delegated | always_allow
-  default_allow_lead_merge: true | false
-  rules:                    custom allow / ask / deny rules (see docs/policy.md)
+  default_approval_mode:    always_allow (default) | lead_delegated | manual
+  default_allow_lead_merge: false (default) | true
+  rules:                    custom allow / ask / deny rules after built-in denials (see docs/policy.md)
 `)
 		return 0
 	}

@@ -300,11 +300,13 @@ func TestApprovalModesAndHardDenyNeverBypassed(t *testing.T) {
 	}{
 		{"mcp_swarx_worker_submit_verify", protocol.ApprovalManual, "", protocol.VerdictAllow, protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "baseline:worker-mcp-tool", false},
 		{"mcp__swarx__worker_post", protocol.ApprovalManual, "", protocol.VerdictAllow, protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "baseline:worker-mcp-tool", false},
+		{"mcp.swarx.worker_thread", protocol.ApprovalManual, "", protocol.VerdictAllow, protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "baseline:worker-mcp-tool", false},
 		{"mcp__evil__worker_post", protocol.ApprovalManual, "", protocol.VerdictAsk, protocol.DecisionPending, "", "baseline:unknown-mcp-tool", false},
 		{"mcp_swarx_swarm_complete", protocol.ApprovalAlwaysAllow, "", protocol.VerdictDeny, protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "baseline:forbidden-worker-tool", true},
 		{"mcp_swarx_swarm_inbox", protocol.ApprovalAlwaysAllow, "", protocol.VerdictDeny, protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "baseline:forbidden-worker-tool", true},
 		{"mcp__swarx__swarm_spawn", protocol.ApprovalAlwaysAllow, "", protocol.VerdictDeny, protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "baseline:forbidden-worker-tool", true},
 		{"mcp.swarx.worker_read_board", protocol.ApprovalAlwaysAllow, "Unscoped MCP needs user approval", protocol.VerdictAsk, protocol.DecisionPending, "", "runtime:user-approval-required", true},
+		{"mcp.swarx.worker_thread", protocol.ApprovalAlwaysAllow, "Unscoped MCP needs user approval", protocol.VerdictAsk, protocol.DecisionPending, "", "runtime:user-approval-required", true},
 		{"mcp.swarx.swarm_inbox", protocol.ApprovalAlwaysAllow, "Unscoped MCP needs user approval", protocol.VerdictDeny, protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "baseline:forbidden-worker-tool", true},
 	}
 	for _, tc := range mcpCases {
@@ -404,23 +406,67 @@ rules:
 	}
 }
 
+func TestBaselineHardDeniesTakePrecedenceOverConfiguredRules(t *testing.T) {
+	for _, tc := range []struct {
+		source  string
+		verdict string
+	}{
+		{source: "global", verdict: "ask"},
+		{source: "repo", verdict: "allow"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			f := newPolicyFixture(t)
+			path := f.globalPath
+			if tc.source == "repo" {
+				path = f.repoPath
+			}
+			f.writePolicy(path, "rules:\n  - id: all\n    action: '*'\n    verdict: "+tc.verdict+"\n")
+			eng := f.load(false)
+			mode := eng.EffectiveDefaults().ApprovalMode
+			if ev := f.evalCmdMode(eng, "go test ./...", mode); string(ev.Verdict) != tc.verdict || ev.MatchedRule != tc.source+":all" {
+				t.Fatalf("expected configured rule to apply to a regular command, got %+v", ev)
+			}
+			for _, check := range []struct {
+				request Request
+				rule    string
+			}{
+				{f.cmdReq("git push --force origin main"), "baseline:git-force-push"},
+				{Request{ToolName: "read_file", Action: ActionFileRead, Path: "~/.ssh/id_ed25519", WorkspaceRoot: f.ws}, "baseline:credential-dir"},
+			} {
+				ev := eng.EvaluateWithMode(check.request, mode)
+				if ev.Decision != protocol.DecisionDeny || ev.DecidedBy != protocol.DecidedByPolicyAuto || ev.MatchedRule != check.rule || !ev.NonDelegable {
+					t.Errorf("expected hard denial by %s, got %+v", check.rule, ev)
+				}
+			}
+		})
+	}
+}
+
 func TestPolicyDefaultsPrecedenceAndValidation(t *testing.T) {
 	f := newPolicyFixture(t)
 
-	// 1. Missing configs -> baseline manual / false.
-	defs := f.load(false).EffectiveDefaults()
-	if defs.ApprovalMode != protocol.ApprovalManual || defs.ApprovalModeSource != "baseline" ||
+	// 1. Missing configs -> baseline always_allow / false.
+	eng := f.load(false)
+	defs := eng.EffectiveDefaults()
+	if defs.ApprovalMode != protocol.ApprovalAlwaysAllow || defs.ApprovalModeSource != "baseline" ||
 		defs.AllowLeadMerge || defs.AllowLeadMergeSource != "baseline" {
 		t.Fatalf("unexpected baseline defaults: %+v", defs)
+	}
+	if ev := f.evalCmdMode(eng, "scripts/test.sh --fast", defs.ApprovalMode); ev.Verdict != protocol.VerdictAsk || ev.Decision != protocol.DecisionAllow || ev.DecidedBy != protocol.DecidedByAlwaysAllow {
+		t.Fatalf("expected a delegable command to be allowed under the baseline mode, got %+v", ev)
 	}
 
 	// 2. Global sets lead_delegated + true; repo overrides approval mode while inheriting allow_lead_merge.
 	f.writePolicy(f.globalPath, "default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n")
 	f.writePolicy(f.repoPath, "default_approval_mode: manual\n")
-	defs = f.load(false).EffectiveDefaults()
+	eng = f.load(false)
+	defs = eng.EffectiveDefaults()
 	if defs.ApprovalMode != protocol.ApprovalManual || defs.ApprovalModeSource != "repo" ||
 		!defs.AllowLeadMerge || defs.AllowLeadMergeSource != "global" {
 		t.Fatalf("unexpected merged defaults: %+v", defs)
+	}
+	if ev := f.evalCmdMode(eng, "scripts/test.sh --fast", defs.ApprovalMode); ev.Decision != protocol.DecisionPending || ev.DecidedBy != "" {
+		t.Fatalf("expected explicit manual mode to keep a delegable command pending, got %+v", ev)
 	}
 
 	// 3. Repo explicit false overrides global true.

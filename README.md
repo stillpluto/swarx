@@ -10,6 +10,8 @@ Here’s an example request in Antigravity CLI.
 
 Swarx starts a local daemon on demand to coordinate the team. The agents share a task board with assignments, test results, and the revision each reviewer checked. You can follow the work from your original conversation or the CLI. Each agent still uses its own provider account, permissions, and quota.
 
+Only the foreground lead asks you questions. Workers send business decisions to the lead. New tasks automatically approve delegable permission requests by default. Hard denials, user-only decisions, and merge authorization still apply. Run `swarx policy show` to check the project's [approval policy](docs/policy.md).
+
 ## Quick start
 
 ### Install with your agent

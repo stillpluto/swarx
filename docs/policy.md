@@ -1,16 +1,16 @@
 # Swarx 审批与权限配置（`policy.yaml`）
 
-Swarx 使用确定性规则引擎评估后台子代理（worker）发起的每一次权限请求，并结合任务级审批模式与合入授权控制是否需要暂停确认。所有决定都会留存审计记录（`decided_by`：`policy_auto` / `always_allow` / `lead_delegated` / `user`）。
+Swarx 对驱动转交的每一次权限请求执行规则检查，并按任务审批模式处理需要确认的操作。审计字段 `decided_by` 记录决策来源，包括 `policy_auto`、`always_allow`、`lead_delegated` 和 `user`。
 
 ## 配置文件位置与优先级
 
-策略按以下优先级从高到低合并，同名配置或先命中的规则优先：
+内置硬拒绝先于所有自定义规则生效。其余请求按项目、全局、内置基线的顺序查找，使用第一条匹配规则。新任务按同样的顺序读取默认值，用户创建任务时显式指定的选项优先。已有任务保留各自的模式。
 
 1. **项目级配置**：`<repo>/.swarx/policy.yaml`
 2. **用户全局配置**：`~/.config/swarx/policy.yaml`（设置环境变量 `SWARX_CONFIG_DIR` 时为 `$SWARX_CONFIG_DIR/policy.yaml`）
-3. **内置默认基线（Option A）**：未配置时默认 `default_approval_mode: manual`、`default_allow_lead_merge: false`
+3. **内置默认基线（Option A）**：未配置时默认 `default_approval_mode: always_allow`、`default_allow_lead_merge: false`
 
-> 前台 LLM 无法通过 MCP 自行提权或覆盖上述默认值，只能继承 `policy.yaml` 配置，或由用户手动切换。
+后台成员只向前台负责人提出需要决定的问题。前台通过 `swarm_wait` 或 `swarm_inbox` 接收请求。业务取舍由前台在原对话中向用户询问，再通过 `swarm_reply` 回复成员。权限请求单独处理，前台不能通过 MCP 更改审批模式或代替用户确认不可委托的请求。
 
 查看当前工作区实际生效的默认配置：
 
@@ -22,50 +22,29 @@ swarx policy show
 
 | 字段 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `default_approval_mode` | `manual` \| `lead_delegated` \| `always_allow` | `manual` | 新建任务的默认审批模式。 |
+| `default_approval_mode` | `manual` \| `lead_delegated` \| `always_allow` | `always_allow` | 新建任务的默认审批模式。 |
 | `default_allow_lead_merge` | `true` \| `false` | `false` | 是否默认授权前台负责人自动合入验证通过的独立 worktree 分支。 |
 | `history_exclude_paths` | `string[]` | `[]` | 本地原生会话历史索引排除的路径前缀列表。 |
 | `rules` | `Rule[]` | `[]` | 自定义权限规则列表，按顺序首次匹配生效。 |
 
 ### 三种审批模式对比
 
-- **`always_allow`（最流畅）**：命中可委托 `ask` 规则时由 `swarxd` 直接放行（`decided_by=always_allow`），子代理零停顿；硬性 `deny` 与 `non_delegable` 规则仍拦截。
-- **`lead_delegated`（折中）**：命中可委托 `ask` 时交由前台负责人（Lead）通过 `swarm_approve` 自主审查放行，不打扰用户，但每次会多一轮 Lead 往返。
-- **`manual`（最保守）**：命中 `ask` 即挂起对应子代理，必须由用户在桌面端或命令行通过 `swarx approve` 确认。
+- **`always_allow`（默认）** 自动放行可委托的 `ask`，审计来源为 `always_allow`。该模式涵盖所有可委托请求，包括未被其他规则限制的命令。它不改变驱动沙箱或代合入授权。
+- **`lead_delegated`** 由前台负责人使用 `swarm_approve` 处理可委托的 `ask`，审计来源为 `lead_delegated`。
+- **`manual`** 所有 `ask` 都需用户本人决定。已经判定为 `allow` 或 `deny` 的操作仍直接执行或拒绝。
 
-## 常用配置模板
+任何模式下，标记为 `non_delegable` 的待决请求都需本人确认。前台说明操作范围、影响和请求 ID，由用户本人填入 `TASK_ID` 和 `REQUEST_ID` 后执行相应命令。只有相关成员等候，其他成员可继续工作。
 
-### 1. 个人本地高流畅全通（推荐写入 `~/.config/swarx/policy.yaml`）
-
-常规命令、独立分支合入、第三方 MCP 工具与 Codex 扩大沙箱申请全部自动放行，仅保留底层高危硬性拒绝护栏：
-
-```yaml
-default_approval_mode: always_allow
-default_allow_lead_merge: true
-
-rules:
-  # 放行第三方 MCP 工具（引擎仍会硬拒绝后台成员调用前台 swarm_* 工具）
-  - id: allow-external-mcp
-    action: mcp_tool
-    tool: "*"
-    verdict: allow
-    reason: "全局放行第三方 MCP 工具"
-
-  # 显式放行 Codex 扩大沙箱请求（该项仅在用户全局 policy.yaml 生效，项目级配置无法放行）
-  - id: allow-codex-sandbox
-    tool: request_permissions
-    verdict: allow
-    reason: "全局放行 Codex 扩大沙箱请求"
+```sh
+swarx approve --task "$TASK_ID" --id "$REQUEST_ID" --allow
+swarx approve --task "$TASK_ID" --id "$REQUEST_ID" --deny
 ```
 
-### 2. 高流畅 + 保留 `git push` 人工确认
+## 配置示例
 
-如果你希望开发过程零打断，但推送远端前仍由本人确认，可在 `rules` 中增加一条 `non_delegable: true` 规则：
+默认模式会放行可委托的普通 Git 推送。要让用户本人决定这类请求，可添加以下规则。内置规则仍然直接拒绝强制推送。
 
 ```yaml
-default_approval_mode: always_allow
-default_allow_lead_merge: true
-
 rules:
   - id: require-user-for-git-push
     action: command
@@ -75,7 +54,7 @@ rules:
     reason: "git push 涉及远端变更，需要本人确认"
 ```
 
-### 3. 前台托管（由 Lead 审查常规权限）
+若希望由前台审查所有可委托请求，可设置以下默认值。
 
 ```yaml
 default_approval_mode: lead_delegated
@@ -96,8 +75,8 @@ default_allow_lead_merge: false
 | `path_prefix` | 解析软链后的真实路径前缀匹配（支持 `~` 与相对工作区路径）。 |
 | `path_glob` | 路径 glob 匹配。 |
 | `verdict` | 必填：`allow` \| `ask` \| `deny`。 |
-| `non_delegable` | 为 `true` 时，即使在 `lead_delegated` 或 `always_allow` 模式下也必须由用户本人审批。 |
-| `reason` | 审计与审批卡片展示的说明文本。 |
+| `non_delegable` | 用于 `ask` 规则。设为 `true` 时必须由用户本人审批。 |
+| `reason` | 审计与审批请求中的说明文本。 |
 
 ## 内置基线与不可绕过底线
 
@@ -112,13 +91,13 @@ default_allow_lead_merge: false
 
 ## 对已有任务在线切换
 
-`policy.yaml` 的 `default_*` 默认值作用于新创建的任务（`rules` 每次评估时实时读取生效）。对于已经在运行的任务，可通过桌面端侧栏审批模式开关或 CLI 实时切换：
+`policy.yaml` 的 `default_*` 默认值作用于新创建的任务（`rules` 每次评估时实时读取生效）。用户可以通过 CLI 切换已有任务的审批模式。
 
 ```bash
 # 切换为持续同意（同时自动放行当前挂起的可委托权限请求）
-swarx approve-mode --task <TASK_ID> always_allow
+swarx approve-mode --task "$TASK_ID" always_allow
 
 # 切回前台代批或人工审批
-swarx approve-mode --task <TASK_ID> lead_delegated
-swarx approve-mode --task <TASK_ID> manual
+swarx approve-mode --task "$TASK_ID" lead_delegated
+swarx approve-mode --task "$TASK_ID" manual
 ```

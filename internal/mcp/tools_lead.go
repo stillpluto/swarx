@@ -47,7 +47,7 @@ func (s *Server) registerLeadTools() {
 			return s.backend.ListProfiles(ctx, req)
 		})
 
-	registerTool(s, "swarm_create_task", "Create a new Swarx collaborative task in a workspace. Task approval and merge defaults come strictly from user policy.yaml configuration (never set by foreground LLM).",
+	registerTool(s, "swarm_create_task", "Create a task using the workspace policy. Without overrides, delegable permission requests are approved automatically and lead merge is disabled. Only the user can change these settings.",
 		func(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error) {
 			if req.LeadApprovalMode != "" || req.AllowLeadMerge || (req.AllowLeadMergeOverride != nil && *req.AllowLeadMergeOverride) {
 				return nil, protocol.NewError(protocol.ErrForbidden, "foreground lead cannot set lead_approval_mode or allow_lead_merge via MCP; configure default_approval_mode / default_allow_lead_merge in policy.yaml or ask the user to run swarx approve-mode")
@@ -155,13 +155,13 @@ func (s *Server) registerLeadTools() {
 			return s.backend.PostMessage(ctx, taskID, req)
 		})
 
-	registerTaskTool(s, "swarm_reply", "Reply to a worker's clarification question and resume the blocked worker.",
+	registerTaskTool(s, "swarm_reply", "Answer a worker's clarification. Resolve routine details from existing instructions. For unresolved business decisions, ask the user in this conversation first, then relay their answer using reply_to_seq.",
 		func(ctx context.Context, taskID string, req protocol.ReplyRequest) (*protocol.PostMessageResponse, error) {
 			req.AuthorID = protocol.MemberLead
 			return s.backend.Reply(ctx, taskID, req)
 		})
 
-	registerTaskTool(s, "swarm_approve", "Resolve a pending delegable permission request as the delegated foreground lead (subject to task lead_approval_mode).",
+	registerTaskTool(s, "swarm_approve", "Resolve a delegated permission request. For manual mode or a non_delegable request, present the scope to the user in this conversation and have them decide via swarx approve. Never act as the user.",
 		func(ctx context.Context, taskID string, args struct {
 			PermissionID string `json:"permission_id" mcp:"Pending permission request ID." required:"nonblank"`
 			protocol.ApprovePermissionRequest

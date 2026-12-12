@@ -9,7 +9,7 @@ import (
 )
 
 func (s *Server) registerWorkerTools() {
-	registerTool(s, "worker_post", "Post a coordination update on the board or in an accessible thread, or report the verdict on your review assignment.",
+	registerTool(s, "worker_post", "Post a coordination update on the board or in an accessible thread, or report the verdict on your review assignment. Route user-facing messages through lead.",
 		func(ctx context.Context, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress
@@ -48,7 +48,7 @@ func (s *Server) registerWorkerTools() {
 			return s.backend.ReportVerify(ctx, s.cfg.TaskID, req)
 		})
 
-	registerTool(s, "worker_ask_lead", "Raise a design or requirements clarification question to @lead.",
+	registerTool(s, "worker_ask_lead", "Ask the foreground lead for clarification or a decision. The lead can consult the user when needed.",
 		func(ctx context.Context, req protocol.AskLeadRequest) (*protocol.PostMessageResponse, error) {
 			req.WorkerID = s.cfg.WorkerID
 			return s.backend.AskLead(ctx, s.cfg.TaskID, req)

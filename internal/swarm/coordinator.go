@@ -1906,6 +1906,7 @@ func (idx workerIndex) lookup(ref string) *protocol.Worker {
 
 func canonicalizeRecipients(workers []protocol.Worker, author string, recipients []string) ([]string, error) {
 	idx := indexWorkers(workers)
+	authorIsWorker := idx.lookup(author) != nil
 
 	seen := make(map[string]bool, len(recipients))
 	out := make([]string, 0, len(recipients))
@@ -1950,14 +1951,23 @@ func canonicalizeRecipients(workers []protocol.Worker, author string, recipients
 			continue
 		}
 		switch trimmed {
-		case protocol.MemberLead, protocol.MemberAll, protocol.MemberUser:
+		case protocol.MemberUser:
+			if authorIsWorker {
+				return nil, protocol.NewError(protocol.ErrForbidden, "workers must route user-facing messages through lead; use worker_ask_lead if a user decision is needed")
+			}
+			add(trimmed)
+		case protocol.MemberLead, protocol.MemberAll:
 			add(trimmed)
 		default:
 			invalid = append(invalid, raw)
 		}
 	}
 	if len(invalid) > 0 {
-		targets := []string{protocol.MemberLead, protocol.MemberAll, protocol.MemberUser, "verifiers", "fixers", "generals"}
+		targets := []string{protocol.MemberLead, protocol.MemberAll}
+		if !authorIsWorker {
+			targets = append(targets, protocol.MemberUser)
+		}
+		targets = append(targets, "verifiers", "fixers", "generals")
 		for _, w := range workers {
 			targets = append(targets, w.Name)
 		}

@@ -132,7 +132,7 @@ func (a AssignmentType) Valid() bool {
 type ApprovalMode string
 
 const (
-	// ApprovalManual requires the user to approve/deny via CLI or GUI.
+	// ApprovalManual leaves pending requests for the user to decide.
 	ApprovalManual ApprovalMode = "manual"
 	// ApprovalLeadDelegated allows the foreground lead LLM to resolve delegable
 	// pending permission requests via swarm_approve.
@@ -140,6 +140,9 @@ const (
 	// ApprovalAlwaysAllow auto-approves delegable "ask" requests with
 	// decided_by="always_allow". Hard "deny" rules are never bypassed.
 	ApprovalAlwaysAllow ApprovalMode = "always_allow"
+
+	// DefaultApprovalMode applies to new tasks without an explicit policy.
+	DefaultApprovalMode = ApprovalAlwaysAllow
 )
 
 // ApprovalModes lists all valid ApprovalMode values.

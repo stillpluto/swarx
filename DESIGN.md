@@ -1,6 +1,6 @@
 # Swarx 设计方案
 
-Swarx 在本机运行多智能体协作任务。用户在惯用的 Agent 客户端中通过 Skill、MCP 或 CLI 派工、追踪进度、处理审批并收回结果，所有入口共享同一个按需启动的本地守护进程 `swarxd`。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [审批与权限配置](docs/policy.md) · [实施计划](docs/implementation-plan.md) · [交互演进需求](docs/interaction-evolution.md)
+Swarx 在本机运行多智能体协作任务。用户在惯用的 Agent 客户端中通过 Skill、MCP 或 CLI 派工、追踪进度、处理审批并收回结果，所有入口共享同一个按需启动的本地守护进程 `swarxd`。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [审批与权限配置](docs/policy.md) · [通信与隔离](docs/communication-results.md)
 
 ## 使用形态
 
@@ -45,7 +45,7 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 调度与协作遵循确定性优先原则：`SKILL.md` 指导负责人如何拆分与派工，`swarxd` 强制执行收件人路由、工单状态、权限规则与完工门禁。
 
 - **主题与独立调查**。普通任务默认共享消息板。负责人用 `swarm_thread` 或 `swarx thread` 给本轮成员建立读写通路，成员用 `worker_thread` 管理个人通知。星型、固定双人、组内共享、流水线和自定义读写都支持事件订阅。独立调查先在派工前 `isolate`，再选择即时共享、同步屏障或仅交负责人。每帖固定可见成员，按号、增量、收件箱和交接共用读取限制。首轮原稿与获准公开的副本在同一事务内落盘。任务重开后需要重新配置。详见[通信操作与实测](docs/communication-results.md)。
-- **消息板、工单与巡检**：任务内维护追加式消息板，支持通过 `recipients` 定向投递（支持具体成员名或 `lead`/`user`/`all`/`verifiers`/`fixers`/`generals`，正文 `@name` 仅作文本），按成员记录已读与已处理游标，待命成员不消耗 token。除初始 `brief` 外，支持用 `swarm_assign` / `swarx assign` 向已有成员追加实现（`implementation`）或独立复核（`review`）工单；任务未完而全队静默时由 `@monitor` 触发巡检提醒，并跟踪超时未验提交与工作区变更后的审查重检。
+- **消息板、工单与巡检**：任务内维护追加式消息板，支持通过 `recipients` 定向投递（支持具体成员名或 `lead`/`all`/`verifiers`/`fixers`/`generals`，前台还可指定 `user`。正文 `@name` 仅作文本），按成员记录已读与已处理游标，待命成员不消耗 token。除初始 `brief` 外，支持用 `swarm_assign` / `swarx assign` 向已有成员追加实现（`implementation`）或独立复核（`review`）工单；任务未完而全队静默时由 `@monitor` 触发巡检提醒，并跟踪超时未验提交与工作区变更后的审查重检。
 - **送验版本**。独立分支以提交 SHA 标识送验版本。共享目录记录工作区或指定路径的内容摘要。多人在同一目录工作时，验证员可用 `worker_integration_snapshot` 记录提交序号和当时的工作区内容摘要，再执行整体验收。报告和结单时会检查内容是否变化。[整体验收实现](internal/swarm/integration_verification.go)
 - **返工上限**。单项验证失败会将原因发给原作者。单项验证通过后，该成员的失败计数归零。某成员连续失败达到上限（默认第 3 次）时，任务转为等待负责人确认。整体验收结果直接发给负责人。
 - **结单条件**。`swarm_complete` 检查仍在运行或等待处理的成员、未验提交、未完工单及失败的整体验收结果。负责人可说明原因，接受直接发给自己、未指定验证员且未被判失败的提交。要提前结束协作，须显式请求中断。
@@ -54,12 +54,12 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 ## 等待确认与事件回流
 
-守护进程分别处理**权限审批**与**设计/业务澄清**两条路径；仅受影响的工作等待，其他成员继续推进。
+**只有前台负责人直接与用户对话。** 所有后台成员通过协作工具向负责人或其他成员交接，不能把 `user` 指定为收件人。用户仍可查看消息板和审计记录。权限审批与业务澄清各自处理，仅受影响的成员等待。
 
 | 阻塞类型 | 触发与路由 | 处理方式 |
 | --- | --- | --- |
-| 权限审批 | ACP 或 Pi RPC 驱动提交命令、路径或工具范围，守护进程按全局与项目策略评估。 | 硬拒绝立即生效并记录审计。需要确认的请求经 `swarm_wait` 和收件箱送达。用户可以手动处理，也可以授权负责人处理可委托请求。`always_allow` 仍执行硬拒绝，标为 `non_delegable` 的待决请求须由用户决定。每项决定记录 `decided_by`（`policy_auto`、`user`、`lead_delegated` 或 `always_allow`）。 |
-| 设计/业务类问题 | 后台成员缺少需求依据或面临设计取舍，调用 `worker_ask_lead` 把问题发给负责人。 | 前台若正处于 `swarm_wait` 主动等待态，问题作为工具结果直接回流给前台负责人，由其自行决定拍板或停下来问用户；若前台已空闲，事件进入任务收件箱供前台拉取 `swarm_inbox` 并通过 `swarm_reply` 回填。 |
+| 权限审批 | ACP 或 Pi RPC 驱动提交命令、路径或工具范围，守护进程按全局与项目策略评估。 | 新任务默认 `always_allow`，自动放行可委托请求。内置硬拒绝优先执行。需本人确认时，前台解释请求范围并请用户通过 `swarx approve` 决定。每项决定记录 `decided_by`。驱动沙箱和合入授权独立生效。 |
+| 设计/业务类问题 | 后台成员缺少需求依据或面临设计取舍，调用 `worker_ask_lead` 把问题发给负责人。 | 前台从 `swarm_wait` 或 `swarm_inbox` 取得问题，按已有约定处理实现细节。遇到尚未决定的业务取舍，在原对话询问用户，再用 `swarm_reply` 按帖号回复。 |
 
 默认审批模式（`default_approval_mode`）、自动合入开关（`default_allow_lead_merge`）与自定义放行/拦截规则在 `~/.config/swarx/policy.yaml`（全局）或 `<repo>/.swarx/policy.yaml`（项目覆盖）中配置，可用 `swarx policy show` 检查实际生效结果；完整字段说明与高流畅/严格模式模板见 [审批与权限配置](docs/policy.md)。
 

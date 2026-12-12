@@ -33,6 +33,74 @@ func TestDaemonThreadsKeepDefaultBoard(t *testing.T) {
 	}
 }
 
+func TestDaemonWorkerUserMessagesRouteThroughLead(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Confirm input", Goal: "Route user decisions through the foreground lead"})
+	writer, worker, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "writer", Brief: "Check input options", Worktree: protocol.WorktreeOff})
+	reader, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", Brief: "Review input options", Worktree: protocol.WorktreeOff})
+	_, err := h.lead.Thread(ctx, task.ID, protocol.ThreadRequest{
+		Action: "create", Name: "inputs", Topology: "mesh", Members: []string{writer.Worker.ID, reader.Worker.ID},
+	})
+	testutil.NoError(t, err)
+
+	before, err := h.lead.ListBoard(ctx, task.ID, client.ListBoardOptions{})
+	testutil.NoError(t, err)
+	for _, thread := range []string{"", "inputs"} {
+		_, err := worker.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
+			AuthorID: protocol.MemberLead, Thread: thread, Body: "Choose the input format",
+			Recipients: []string{reader.Worker.ID, " @user "},
+		})
+		if !protocol.IsCode(err, protocol.ErrForbidden) || !strings.Contains(err.Error(), "worker_ask_lead") {
+			t.Fatalf("worker route to user in thread %q: want forbidden with clarification guidance, got %v", thread, err)
+		}
+	}
+	_, err = worker.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{
+		Summary: "Input formats checked", Verifiers: []string{protocol.MemberUser},
+	})
+	if !protocol.IsCode(err, protocol.ErrForbidden) || !strings.Contains(err.Error(), "worker_ask_lead") {
+		t.Fatalf("worker chose user as verifier: want forbidden with clarification guidance, got %v", err)
+	}
+	after, err := h.lead.ListBoard(ctx, task.ID, client.ListBoardOptions{})
+	testutil.NoError(t, err)
+	if after.LatestSeq != before.LatestSeq {
+		t.Fatalf("rejected messages changed the board sequence from %d to %d", before.LatestSeq, after.LatestSeq)
+	}
+
+	peer, err := worker.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
+		Thread: "inputs", Body: "Check the other input format", Recipients: []string{reader.Worker.ID},
+	})
+	testutil.NoError(t, err)
+	if !slices.Equal(peer.Post.Recipients, []string{reader.Worker.Name}) {
+		t.Fatalf("worker could not address peer: %+v", peer.Post)
+	}
+	leadPost, err := h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
+		Body: "Please choose an input format", Recipients: []string{protocol.MemberUser},
+	})
+	testutil.NoError(t, err)
+	if leadPost.Post.AuthorID != protocol.MemberLead || !slices.Equal(leadPost.Post.Recipients, []string{protocol.MemberUser}) {
+		t.Fatalf("lead could not address user: %+v", leadPost.Post)
+	}
+	userPost, err := h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
+		AuthorID: protocol.MemberUser, Body: "The input may contain quotes", Recipients: []string{writer.Worker.ID},
+	})
+	testutil.NoError(t, err)
+	if userPost.Post.AuthorID != protocol.MemberUser || !slices.Equal(userPost.Post.Recipients, []string{writer.Worker.Name}) {
+		t.Fatalf("user could not address worker: %+v", userPost.Post)
+	}
+
+	mcpServer, err := mcp.NewServer(worker, mcp.Config{Mode: mcp.ModeWorker, TaskID: task.ID, WorkerID: writer.Worker.ID})
+	testutil.NoError(t, err)
+	var question protocol.PostMessageResponse
+	callWorkerMCP(t, mcpServer, "worker_ask_lead", map[string]string{"question": "Which input format should we use?"}, &question)
+	got, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{SinceSeq: userPost.Post.Seq, TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if got.Event.Type != protocol.EventClarificationRequested || got.Event.Seq != question.Post.Seq ||
+		!slices.Equal(question.Post.Recipients, []string{protocol.MemberLead}) {
+		t.Fatalf("clarification did not reach the lead: event=%+v post=%+v", got.Event, question.Post)
+	}
+}
+
 func TestDaemonThreadsIndependentInvestigation(t *testing.T) {
 	const (
 		name          = "stale-value"

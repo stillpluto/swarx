@@ -66,17 +66,17 @@ Source ─(Trigger)─▶ Thread ─(batch)─▶ Eval (Gate + Assessment)
 
 ## 三、与 Swarx 的定位差异：先划清边界
 
-借鉴之前必须先认清两者的产品象限差异，避免把“团队常驻单仓 Bot”的解法生搬到“个人本地多智能体工作台”上：
+DSH 面向来自外部系统的团队工单，Swarx 面向开发者在本机发起的多智能体协作任务。
 
 | 维度 | DeepSeek `dsh-superagent` | Swarx（当前定位） |
 | --- | --- | --- |
-| **核心场景** | **团队常驻单仓自动化成员**：持续监听 GitHub / 飞书，在人不在场时主动/被动接单交 PR | **个人本地多智能体协作运行时与原生桌面工作台**：开发者在终端/桌面主动拆工，多成员协同交付本地代码 |
+| **核心场景** | **团队常驻单仓自动化成员**：持续监听 GitHub / 飞书，在人不在场时主动/被动接单交 PR | **本地多智能体协作运行时**：开发者在惯用的 Agent 客户端拆工，多成员协同交付本地代码 |
 | **并行维度** | **跨工单并行**：1 工单 = 1 独立 Worker 跑完闭环，工单间弱耦合 | **任务内协同 + 跨任务并行**：1 任务内前台 Lead 拆工、多 Fixer 并行、独立 Verifier 交叉复验并受控合入 |
 | **安全模型** | Worker 跑 `danger-full-access`，靠专用 OS 用户和独立机器人账号隔离；命令 shim 明确声明**不是安全边界** | 运行在开发者个人本机并驱动异构外部 ACP CLI，依赖内核级确定性规则引擎（[policy.go](../internal/policy/policy.go)）、凭据目录硬拒绝、软链防逃逸、`decided_by` 审计与 Worker MCP 鉴权隔离 |
 | **质量闭环** | 单 Worker 自审 + 依赖仓库 CI 与人类/Bot PR Review | 独立 `verifier` 角色 + 不可变 `ref_sha` 锚定 + 可推翻验收结论 + 返工 3 轮熔断 + 合入安全门禁 |
-| **交互重心** | 外部 IM / GitHub 线程为主，Web 面板为监督后台 | Skill-first（Codex / Agy 前台）+ 内嵌 Ghostty 的原生桌面工作台 |
+| **交互重心** | 外部 IM / GitHub 线程为主，Web 面板为监督后台 | 在 Codex、Antigravity 或 Claude Code 的原对话调用 Skill、MCP 或 CLI |
 
-**必须坚持的 Swarx 优势**：强权限策略引擎、独立 Verifier 交叉复验、不可变 SHA 锚定合入、三层预设白名单防静默消耗其他订阅，以及原生 PTY 工作台。
+Swarx 通过确定性权限策略、独立验证员复验、与送验 SHA 绑定的合入门禁，以及分层成员预设约束本地协作。
 
 ---
 
@@ -84,20 +84,19 @@ Source ─(Trigger)─▶ Thread ─(batch)─▶ Eval (Gate + Assessment)
 
 ### P0：近期高收益、低侵入，直击当前实现缺口
 
-#### 1. 接通已有 `Retryable` 错误分类做自动退避重试，并补齐 `WorkerFailed` 注意力告警
+#### 1. 接通已有 `Retryable` 错误分类做自动退避重试
 - **现状核对**：
   - [internal/acp/errors.go](../internal/acp/errors.go) 的 `ClassifyError` 已经细致区分了 `Retryable: true/false`（超时、429、-32603、意外 EOF 为可重试；未认证、二进制缺失为不可重试）。
   - 但 [internal/swarm/workers.go](../internal/swarm/workers.go) 的 `handleTurnError` 并未消费 `Retryable`，一旦单次 ACP 调用遭遇网络抖动或服务端 5xx 就直接将成员置为 `WorkerFailed` 并终止 runner。
-  - 同时 [cmd/swarx-gui/attention.go](../cmd/swarx-gui/attention.go) 的 `EvaluateWorkerAttention` 仅对 `WorkerQuotaExhausted` 生成 Attention Ring，漏掉了 `WorkerFailed`（尽管 Members 面板里给了重试按钮），普通失败在侧栏容易被静默忽略。
 - **落地建议**：
   - 在 `workerRunner` 回合循环中消费 `protocol.Error.Retryable`：对非配额耗尽类的瞬时故障自动做 2–3 次有界指数退避续跑，期间保持运行/重试态而不立刻打扰用户；
-  - 只有重试耗尽或遇到不可重试错误时才落入 `WorkerFailed`，并在 `EvaluateWorkerAttention` 中点亮对应的 Attention Ring；
+  - 重试耗尽或遇到不可重试错误时，标记 `WorkerFailed`，保留失败原因供负责人处理；
   - 若命中 `ErrQuotaExhausted` 且预设已配置显式 `fallback`（在当前任务已授权白名单内），可评估是否支持可控的自动切换降级。
 
 #### 2. 把互斥穷尽的“待人工阶段”推导下沉为领域层单一真相源
-- **现状核对**：目前 `AttentionItem` 优先级判断只存在于桌面端 [cmd/swarx-gui/attention.go](../cmd/swarx-gui/attention.go)；CLI `swarx status`、MCP `swarm_status` 与桌面端各自拼装摘要，且未统一覆盖“成员失败”和“所有送验均已通过/待 Lead 或用户最终收口”的阶段。
+- **现状核对**：CLI `swarx status` 与 MCP `swarm_status` 读取任务快照。快照分别提供成员状态、阻塞和待验收信息。[任务快照](../internal/swarm/coordinator.go)
 - **落地建议**：
-  - 借鉴 [`src/core/stage.ts`](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/src/core/stage.ts) 的纯函数查表模式，在 `internal/protocol` / `internal/swarm` 定义互斥、穷尽、有明确优先级的 Task/Worker `Stage` 与 `Attention` 推导，并在 `TaskSnapshot` 中输出，让桌面端、CLI、MCP 与系统通知消费同一真相源（契合 [AGENT-LINT.md](../AGENT-LINT.md) L3/L5）；
+  - 借鉴 [`src/core/stage.ts`](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/src/core/stage.ts) 的纯函数查表模式，集中推导互斥且有明确优先级的待人工阶段，并在 `TaskSnapshot` 中提供给 CLI 和 MCP；
   - 贯彻 DS 的面板减法：健康态不占空间、数字只在改变用户行动时出现。
 
 #### 3. 完善守护进程重启恢复：区分中断类型 + 注入防重复副作用的 `Recovery Note`
@@ -106,7 +105,7 @@ Source ─(Trigger)─▶ Thread ─(batch)─▶ Eval (Gate + Assessment)
   - 虽然 [internal/swarm/workers.go](../internal/swarm/workers.go) 已经通过 `MarkRead` 与 `MarkProcessed` 分离保证了异常回合不丢失未处理帖子，但重启后缺乏自动续跑策略，且 `buildHandoffPrompt` 缺少“先核对工作树、git log 与已有产物，避免重复执行外部副作用”的显式恢复指令。
 - **落地建议**：
   - 在 `buildHandoffPrompt` 中补入标准 Recovery Note（先查 `git status`/`git log`/已改动文件再续作，禁止盲目重做已完成动作）；
-  - 区分“用户手动 `stop`”与“守护进程重启中断”，至少支持在桌面/CLI 一键恢复所有重启中断的成员，并可按配置开启非权限阻塞在途成员的重启自动续跑。
+  - 区分“用户手动 `stop`”与“守护进程重启中断”。可考虑用 CLI 恢复重启中断的成员，按配置决定是否自动续跑未因权限而阻塞的成员。
 
 ---
 
@@ -127,13 +126,13 @@ Source ─(Trigger)─▶ Thread ─(batch)─▶ Eval (Gate + Assessment)
 
 #### 6. 渐进解耦 `Coordinator`：持久化 `Effects` 队列与按角色收窄接口
 - **现状核对**：[internal/swarm/coordinator.go](../internal/swarm/coordinator.go)（2300+ 行）与 [internal/swarm/workers.go](../internal/swarm/workers.go)（1600+ 行）同时承担领域状态机、goroutine 调度、ACP 进程控制与 SSE 推送；如 `reviveWorkerAsync` 仍是内存里的裸 `go func()`，重启或瞬时失败时缺少持久化补偿。
-- **落地建议**：无需推倒重写，但在引入自动重试、并发排队或未来外部触发源时，可逐步引入一张轻量的 SQLite `effects` 表承接“事务内入队、提交后重试消费”的异步动作，并按 Lead / Worker / GUI / Daemon 角色收窄 `Coordinator` 暴露面。
+- **落地建议**：无需推倒重写，但在引入自动重试、并发排队或未来外部触发源时，可逐步引入一张轻量的 SQLite `effects` 表承接“事务内入队、提交后重试消费”的异步动作，并按负责人、成员和守护进程的职责收窄 `Coordinator` 暴露面。
 
 ---
 
 ### P2：远期演进方向（若探索常驻值守或外部触发源）
 
-如果 Swarx 未来希望从“人工在终端/桌面显式启动任务”扩展到“常驻值守模式”（例如监听 GitHub Issue/PR Review、飞书群聊或本地 CI 失败自动起任务），`dsh-superagent` 提供了一套已趟过主要深坑的参考蓝图：
+如果 Swarx 未来探索从 GitHub Issue、PR Review、飞书群聊或本地 CI 失败自动发起任务，`dsh-superagent` 可以作为参考。
 
 1. **先影子、再自动（`off → observe → auto`）**：任何自动建任务规则上线时必须默认走 `observe` 记录评估日志，确认误触发可控后再开启自动派工。
 2. **`SourceKind` 声明式接入协议**：参考 [`docs/008-cookbook.md`](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/008-cookbook.md)，将事件拉取、游标提交（先存 Trigger 再推游标）、作用域过滤、翻页读上下文、幂等回复（区分可重试失败与永久失效 `gone`）和组件级健康上报抽象为统一接口。
@@ -146,7 +145,7 @@ Source ─(Trigger)─▶ Thread ─(batch)─▶ Eval (Gate + Assessment)
 1. **不照搬 `danger-full-access` + 命令 shim 替代安全边界**：Swarx 运行在开发者日常主力机上，凭据目录硬拒绝、符号链接解析、`decided_by` 审计与 Worker MCP Token 隔离是底线，绝不放松。
 2. **不取消独立 `verifier` 退回单 Worker 闭环**：本地深度开发场景下，独立 Verifier 复验 + 不可变 SHA 锚定 + 返工熔断比单 Worker 自审可靠得多。
 3. **不强行把前台 Lead 改造成纯 Router**：Swarx 的前台就是用户正在交互的官方 CLI，能直接干的小活当场干完、需要并行或独立复验时再派工，这种渐进式体验是 Swarx 的核心优势。
-4. **当前阶段不引入跨平台多人准入表与 Bot 白名单**：在 Swarx 仍是个人本地工作台定位时，引入复杂的团队成员同步与准入矩阵只会徒增概念与维护成本，反倒违背了 DS 自己推崇的“少概念、少配置”原则。
+4. **当前阶段以本地操作者为授权主体**：跨平台团队成员同步与准入矩阵适用于接收外部工单的运行时。Swarx 现有授权围绕本地任务与本轮成员。
 
 ---
 
@@ -159,4 +158,4 @@ Source ─(Trigger)─▶ Thread ─(batch)─▶ Eval (Gate + Assessment)
 - Swarx 对照源码：
   - 错误分类与成员运行：[internal/acp/errors.go](../internal/acp/errors.go) · [internal/swarm/workers.go](../internal/swarm/workers.go) · [internal/swarm/coordinator.go](../internal/swarm/coordinator.go)
   - 安全策略与诊断：[internal/policy/policy.go](../internal/policy/policy.go) · [cmd/swarx/cmd_doctor.go](../cmd/swarx/cmd_doctor.go)
-  - 桌面注意力与 Skill：[cmd/swarx-gui/attention.go](../cmd/swarx-gui/attention.go) · [skills/swarx/SKILL.md](../skills/swarx/SKILL.md)
+  - 前台接入：[skills/swarx/SKILL.md](../skills/swarx/SKILL.md)
