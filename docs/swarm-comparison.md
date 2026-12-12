@@ -1,5 +1,7 @@
 # Swarx 与 Antigravity Swarm 的协作机制对比
 
+> 本文包含历史桌面方案。当前版本已移除独立桌面工作台，任务通过 CLI 和 MCP 操作。主题读写与订阅规则见[通信操作与实测](communication-results.md)。
+
 作者公开提交证据，验证员用同一份样本复测，失败时直接找原作者。Antigravity 用这条路径排查了 PDF 导出乱码；Swarx 的 CSV 端到端测试也覆盖了这条路径，并在合入时核对送验版本。目前 Swarx 已完成从送验独立复验交接、成员级停滞巡检到内核安全边界与桌面客户端减法重构的收口。[PDF 案例](https://x.com/i/article/2122991361402228736) · [Antigravity 实现调查](antigravity-swarm-plugin.md) · [CSV 端到端测试](../tests/e2e/csv_export_e2e_test.go)
 
 ## 一次交接如何完成
@@ -31,7 +33,7 @@ CGO_ENABLED=0 go test -count=1 -run '^(TestDaemonLatestVerificationControlsLeadM
 
 1. **独立复验交接闭环**：`SubmitVerify` 补充 `worktree_path`、`sample_paths` 与 `verify_commands`；`formatPostsForPrompt` 带出结构化送验元数据；新增 `worker_diff` 与 `worker_read_board(seqs)` / `swarm_board(seqs)`；`worker_report_verify` 放开非 Git 共享目录空 `ref_sha` 并支持关联 `submit_post_seq`；桌面消息板显示 `#seq` 楼层且 Diff 验证记录支持点击跳回对应楼层；移除 CSV 端到端测试中的 `fixerWorktree` 共享变量捷径。[验收处理](../internal/swarm/workers.go) · [成员工具](../internal/mcp/tools_worker.go) · [验证展示](../cmd/swarx-gui/review_actions.go)
 2. **成员级停滞可见性与巡检修复**：持久化成员 `last_activity_at`（SQLite migration v4），按成员隔离内存活动缓冲并折叠高频流式文本块，在 `TaskSnapshot` 中暴露 `WorkerStates` 与 `MemberCursors`；修复 `checkIdleTasks` 因其他成员忙碌而跳过未验收 `submit_verify` 催办的盲区。[迁移脚本](../internal/store/migrations.go) · [协议类型](../internal/protocol/types.go) · [任务快照与巡检](../internal/swarm/coordinator.go)
-3. **成本纪律与内核安全边界**：`buildInitialWorkerPrompt` 补齐防 `@all` 报进度、禁止客套确认、按 `fixer`/`verifier` 区分的交接规范及初始团队名册；发帖仅按 `recipients` 路由，并按当前轮次校验收件人；`SpawnWorker` 拦截保留成员名；新成员 `member_cursors` 默认从建人时的板头起步；`SetApprovalMode` 严格限制仅 `user` 可切换。[首轮提示拼装](../internal/swarm/workers.go) · [收件人校验与游标](../internal/swarm/coordinator.go) · [审批模式](../internal/swarm/permissions.go)
+3. **成本纪律与内核安全边界**：`buildInitialWorkerPrompt` 补齐防 `@all` 报进度、禁止客套确认、按 `fixer`/`verifier` 区分的交接规范及初始团队名册；普通消息按 `recipients` 路由，主题消息还会通知符合条件的订阅者，收件人按当前轮次校验；`SpawnWorker` 拦截保留成员名；新成员 `member_cursors` 默认从建人时的板头起步；`SetApprovalMode` 严格限制仅 `user` 可切换。[首轮提示拼装](../internal/swarm/workers.go) · [收件人校验与游标](../internal/swarm/coordinator.go) · [审批模式](../internal/swarm/permissions.go)
 4. **客户端合并与减法清理**：删除桌面端重复的 HTTP/SSE 客户端并统一迁移至 `internal/client`（启用 `Last-Event-ID` 断点续传）；清理精简侧栏后残留的 `sideTab*` 别名、`wait-*` 通知前缀与未用汇总辅助；移除无消费的 `/workspaces`、`/cursor`、旧 `GET /v1/profiles` 分支与废弃 store 方法；移除 ACP 层未使用的 `DriverKindNonACP` 与空 `EventUsageUpdate`；Lead MCP 工具面由 16 个收口为 13 个（移除 `swarm_set_approval_mode`，将 `stop`/`retry`/`switch_profile` 合并为 `swarm_worker`，新增 `swarm_board(seqs)`）。[标准客户端](../internal/client/client.go) · [服务端路由](../internal/daemon/routes.go) · [负责人工具](../internal/mcp/tools_lead.go)
 
 ## 明确延后或不做（不照搬 Antigravity）
@@ -52,4 +54,4 @@ CGO_ENABLED=0 go test -count=1 -run '^(TestDaemonLatestVerificationControlsLeadM
 ## 当前保留的扩展位
 
 - **`CustomAdapter` 可编程适配位**：[ACP 适配层](../internal/acp/adapters.go) 仍保留 `CustomAdapter` 作为代码级扩展位（目前仅由单元测试覆盖，尚未接出用户级 YAML 配置入口）。
-- **Lead MCP 工具面**：当前向前台暴露 15 个工具（`swarm_list_profiles`、`swarm_create_task`、`swarm_spawn`、`swarm_assign`、`swarm_wait`、`swarm_status`、`swarm_board`、`swarm_inbox`、`swarm_post`、`swarm_reply`、`swarm_approve`、`swarm_merge`、`swarm_worker`、`swarm_complete`、`swarm_reopen`），后续可视模型上下文开销再评估是否进一步收口。[负责人工具](../internal/mcp/tools_lead.go)
+- **Lead MCP 工具面**：当前向前台暴露 16 个工具（`swarm_list_profiles`、`swarm_create_task`、`swarm_spawn`、`swarm_assign`、`swarm_wait`、`swarm_status`、`swarm_board`、`swarm_thread`、`swarm_inbox`、`swarm_post`、`swarm_reply`、`swarm_approve`、`swarm_merge`、`swarm_worker`、`swarm_complete`、`swarm_reopen`），后续可视模型上下文开销再评估是否进一步收口。[负责人工具](../internal/mcp/tools_lead.go)

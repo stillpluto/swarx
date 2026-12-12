@@ -8,8 +8,8 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 | 层级 | 入口 | 定位与能力 |
 | --- | --- | --- |
-| 技能与 MCP | `SKILL.md`、`swarx mcp` | 在 Codex 中输入 `$swarx` 或从 `/skills` 选择技能，在 Antigravity 和 Claude Code 中输入 `/swarx`，在 Pi 中输入 `/skill:swarx`。技能默认显式调用。前台负责人使用 15 个 Lead 工具，后台成员使用 7 个 Worker 工具。需要访问守护进程的请求会按需启动 `swarxd`。 |
-| 命令行层（内置） | `swarx` CLI | 涵盖任务协作（`create`/`spawn`/`assign`/`wait`/`status`/`board`/`inbox`/`post`/`reply`/`diff`/`approve`/`approve-mode`/`merge`/`stop`/`retry`/`switch`/`complete`/`reopen`/`takeover`）、预设与策略（`profiles`/`models`/`current-model`/`policy`）及运维诊断（`daemon`/`mcp`/`setup`/`doctor`/`version`）。 |
+| 技能与 MCP | `SKILL.md`、`swarx mcp` | 在 Codex 中输入 `$swarx` 或从 `/skills` 选择技能，在 Antigravity 和 Claude Code 中输入 `/swarx`，在 Pi 中输入 `/skill:swarx`。技能默认显式调用。前台负责人使用 16 个 Lead 工具，后台成员使用 8 个 Worker 工具。需要访问守护进程的请求会按需启动 `swarxd`。 |
+| 命令行层（内置） | `swarx` CLI | 涵盖任务协作（`create`/`spawn`/`assign`/`wait`/`status`/`board`/`thread`/`inbox`/`post`/`reply`/`diff`/`approve`/`approve-mode`/`merge`/`stop`/`retry`/`switch`/`complete`/`reopen`/`takeover`）、预设与策略（`profiles`/`models`/`current-model`/`policy`）及运维诊断（`daemon`/`mcp`/`setup`/`doctor`/`version`）。 |
 
 ### 在 Codex、Antigravity 或 Claude Code 中启用
 
@@ -44,11 +44,12 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 调度与协作遵循确定性优先原则：`SKILL.md` 指导负责人如何拆分与派工，`swarxd` 强制执行收件人路由、工单状态、权限规则与完工门禁。
 
+- **主题与独立调查**。普通任务默认共享消息板。负责人用 `swarm_thread` 或 `swarx thread` 给本轮成员建立读写通路，成员用 `worker_thread` 管理个人通知。星型、固定双人、组内共享、流水线和自定义读写都支持事件订阅。独立调查先在派工前 `isolate`，再选择即时共享、同步屏障或仅交负责人。每帖固定可见成员，按号、增量、收件箱和交接共用读取限制。首轮原稿与获准公开的副本在同一事务内落盘。任务重开后需要重新配置。详见[通信操作与实测](docs/communication-results.md)。
 - **消息板、工单与巡检**：任务内维护追加式消息板，支持通过 `recipients` 定向投递（支持具体成员名或 `lead`/`user`/`all`/`verifiers`/`fixers`/`generals`，正文 `@name` 仅作文本），按成员记录已读与已处理游标，待命成员不消耗 token。除初始 `brief` 外，支持用 `swarm_assign` / `swarx assign` 向已有成员追加实现（`implementation`）或独立复核（`review`）工单；任务未完而全队静默时由 `@monitor` 触发巡检提醒，并跟踪超时未验提交与工作区变更后的审查重检。
 - **送验版本**。独立分支以提交 SHA 标识送验版本。共享目录记录工作区或指定路径的内容摘要。多人在同一目录工作时，验证员可用 `worker_integration_snapshot` 记录提交序号和当时的工作区内容摘要，再执行整体验收。报告和结单时会检查内容是否变化。[整体验收实现](internal/swarm/integration_verification.go)
 - **返工上限**。单项验证失败会将原因发给原作者。单项验证通过后，该成员的失败计数归零。某成员连续失败达到上限（默认第 3 次）时，任务转为等待负责人确认。整体验收结果直接发给负责人。
 - **结单条件**。`swarm_complete` 检查仍在运行或等待处理的成员、未验提交、未完工单及失败的整体验收结果。负责人可说明原因，接受直接发给自己、未指定验证员且未被判失败的提交。要提前结束协作，须显式请求中断。
-- **换模型/驱动续跑**：成员遭遇配额耗尽（`quota_exhausted`）或运行失败时，前台或用户可通过 `swarm_worker(action="switch_profile")` 或 `swarx switch` 切换预设续跑；同驱动且会话可加载时优先用 `session/load` / `session/resume` 恢复原上下文，跨驱动或不可加载时新建会话并注入结构化交接上下文（任务目标、约定、失败原因、工单状态、关键消息板与最新 diff）。
+- **换模型/驱动续跑**：成员遭遇配额耗尽（`quota_exhausted`）或运行失败时，前台或用户可通过 `swarm_worker(action="switch_profile")` 或 `swarx switch` 切换预设续跑；同驱动且会话可加载时优先用 `session/load` / `session/resume` 恢复原上下文，跨驱动或不可加载时新建会话并注入结构化交接上下文（任务目标、约定、失败原因、工单状态、有权读取的关键消息与获准查看的最新 diff）。
 - **工作树与合入**。在 Git 仓库中，`auto` 默认让首个写入成员使用共享目录。已有写入成员时，新写入成员使用独立工作树。未单独指定工作树模式的验证员默认使用共享目录。独立分支通过验证后，服务端检查 `allow_lead_merge`、已验证 SHA 和目标工作区状态。缺少授权、分支已移动、工作区有未提交改动或合并冲突时，任务进入 `waiting_merge`。临时工作树在确认已合入或显式丢弃后清理。
 
 ## 等待确认与事件回流
@@ -64,7 +65,7 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 ## 持久化与技术实现
 
-- **工作区与持久化**：`swarxd` 使用纯 Go `modernc.org/sqlite`（WAL 模式，默认 `~/.local/state/swarx/state.db`）持久化 8 张核心表：工作区（`workspaces`）、任务（`tasks`）、成员会话与 worktree 决策（`workers`）、消息板与游标（`board_posts`、`member_cursors`）、权限审批（`permission_requests`）、待合入状态（`waiting_merges`）与模型目录缓存（`model_catalogs`）。完整代码与 Diff 保留在对应工作目录并从 Git/文件系统实时读取，送验记录另存对应版本锚点与差异摘录。
+- **工作区与持久化**：`swarxd` 使用纯 Go `modernc.org/sqlite`（WAL 模式，默认 `~/.local/state/swarx/state.db`）持久化 10 张核心表：工作区（`workspaces`）、任务（`tasks`）、成员会话与 worktree 决策（`workers`）、消息板与游标（`board_posts`、`member_cursors`）、轮次通信策略与事件记录（`thread_rounds`、`thread_activity`）、权限审批（`permission_requests`）、待合入状态（`waiting_merges`）与模型目录缓存（`model_catalogs`）。完整代码与 Diff 保留在对应工作目录并从 Git/文件系统实时读取，送验记录另存对应版本锚点与差异摘录。
 - **常驻运行与事件流**：退出外部客户端后，`swarxd` 继续推进后台在途任务，并提供 `GET /v1/events` SSE 实时事件流供外部观察器订阅。守护进程重启时，原先正在启动、运行或等待权限的后台成员会标记为已停止。
 - **纯 Go 单栈**（Go Module：`github.com/stillpluto/swarx`，全量支持 `CGO_ENABLED=0`）：
   - `swarxd`：由 `swarx daemon` 启动的本地守护进程，负责 ACP 客户端（`agy acp` 和 `codex-acp`，后者缺失时回退至 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp`）、Pi 原生 RPC 驱动、消息板与工单调度、按需 worktree 管理、确定性规则引擎、SSE 事件流与 SQLite 存储。

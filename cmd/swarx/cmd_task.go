@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -367,18 +368,40 @@ func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 	var req protocol.PostMessageRequest
 	var taskID, kindStr, assignmentType, result string
 	fs := a.taskFlagSet("post", &taskID)
-	fs.StringVar(&req.AuthorID, "author", protocol.MemberLead, "Author ID (default lead). For review verdicts, use the assigned worker's name or ID and set SWARX_WORKER_TOKEN.")
+	fs.StringVar(&req.AuthorID, "author", protocol.MemberLead, "Author ID (default lead). For a worker thread post or review verdict, use the worker's name or ID and set SWARX_WORKER_TOKEN.")
 	fs.StringVar(&kindStr, "kind", string(protocol.PostProgress), "Post kind. Use swarx assign to give an existing member a new deliverable.")
 	fs.StringVar(&assignmentType, "assignment-type", "", "Required with --kind assignment (implementation or review)")
-	fs.Var((*stringSliceFlag)(&req.Recipients), "to", "An assignment requires one available current worker name or ID. Review verdicts go to lead automatically. For ordinary posts, repeat or comma-separate recipients, or omit for a board-only note. @names in --body are plain text.")
+	fs.Var((*stringSliceFlag)(&req.Recipients), "to", "An assignment requires one available current worker name or ID. Review verdicts go to lead automatically. Repeat or comma-separate recipients for direct wakeups in addition to matching thread subscriptions. @names in --body are plain text.")
 	fs.StringVar(&req.RefSHA, "ref-sha", "", "Optional commit SHA reference for ordinary posts. For a review verdict, use --review-seq to identify the version you reviewed.")
 	fs.StringVar(&req.Body, "body", "", "Message body or review summary (or positional args)")
+	fs.StringVar(&req.Thread, "thread", "", "Post to a named communication thread")
+	fs.StringVar(&req.Content, "content", "", "Content type (observation, evidence, hypothesis, conclusion, artifact, or log)")
+	fs.StringVar(&req.Evidence, "evidence", "", "Supporting material that can be shared separately from the message body")
+	fs.Func("cites", "Cited board sequence numbers (repeatable or comma-separated)", func(raw string) error {
+		seqs, err := parseBoardSeqs(raw)
+		if err == nil {
+			req.Cites = append(req.Cites, seqs...)
+		}
+		return err
+	})
 	fs.Int64Var(&req.AssignmentSeq, "assignment-seq", 0, "Review assignment board sequence (requires --result)")
 	fs.Int64Var(&req.ReviewSeq, "review-seq", 0, "Board sequence of the review assignment or recheck notice you used (required after a recheck is requested)")
 	fs.StringVar(&result, "result", "", "Review outcome: pass or fail (requires --assignment-seq)")
 
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
+	}
+	if misplaced := unparsedThreadFlag(fs, args, "thread", "content", "evidence", "cites"); misplaced != "" {
+		return a.failArg("put --%s before the message body (use -- to include literal flags)", misplaced)
+	}
+	if explicitFlags(fs)["thread"] && strings.TrimSpace(req.Thread) == "" {
+		return a.failArg("--thread must not be empty")
+	}
+	review := req.AssignmentSeq != 0 || result != "" || req.ReviewSeq != 0
+	if req.Thread != "" || review {
+		if misplaced := unparsedThreadFlag(fs, args, "author"); misplaced != "" {
+			return a.failArg("put --%s before the message body (use -- to include literal flags)", misplaced)
+		}
 	}
 	req.Body = resolveBodyArg(fs, req.Body)
 	if code, ok := a.requireNonEmpty("body", req.Body); !ok {
@@ -391,19 +414,23 @@ func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 		return a.failArg("invalid --kind %q", kindStr)
 	}
 
-	cli := a.openClient(a.globalOpts, func(opts *client.Options) {
-		if req.AssignmentSeq != 0 || result != "" || req.ReviewSeq != 0 {
-			opts.WorkerID = req.AuthorID
-			opts.WorkerToken = os.Getenv(client.EnvWorkerToken)
+	if req.Thread != "" || review {
+		cli, err := a.threadActorClient(req.AuthorID, "author", review || req.AuthorID != protocol.MemberLead)
+		if err != nil {
+			return a.fail(err)
 		}
-	})
-
-	return a.postBoardMessage(ctx, cli, taskID, req)
+		return a.postBoardMessage(ctx, cli, taskID, req)
+	}
+	return a.postBoardMessage(ctx, a.client(), taskID, req)
 }
 
 func (a *invocation) postBoardMessage(ctx context.Context, cli *client.Client, taskID string, req protocol.PostMessageRequest) int {
 	resp, err := cli.PostMessage(ctx, taskID, req)
 	return a.result(resp, err, func(w io.Writer) {
+		if resp.Post.Thread != "" {
+			fmt.Fprintf(w, "Posted #%d (%s) to thread %s in task %s\n", resp.Post.Seq, resp.Post.Kind, resp.Post.Thread, resp.Post.TaskID)
+			return
+		}
 		fmt.Fprintf(w, "Posted #%d (%s) to task %s\n", resp.Post.Seq, resp.Post.Kind, resp.Post.TaskID)
 	})
 }
@@ -529,55 +556,116 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 
 func (a *invocation) cmdBoard(ctx context.Context, args []string) int {
 	var req client.ListBoardOptions
-	var taskID, seqsStr string
+	var taskID, workerID, seqsStr string
 	fs := a.taskFlagSet("board", &taskID)
 	fs.Int64Var(&req.SinceSeq, "since-seq", 0, "Only list posts after this seq")
 	fs.IntVar(&req.Limit, "limit", 0, "Maximum posts to return")
 	fs.StringVar(&req.MemberID, "member", "", "Optional member filter")
+	fs.StringVar(&workerID, "worker-id", "", "Read as this worker using SWARX_WORKER_TOKEN")
 	fs.StringVar(&seqsStr, "seqs", "", "Comma-separated post seqs to fetch (e.g. 1,4)")
+	fs.StringVar(&req.Thread, "thread", "", "Only list posts from this thread without advancing the overall read cursor")
 
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
+	if misplaced := unparsedThreadFlag(fs, args, "thread", "worker-id"); misplaced != "" {
+		return a.failArg("put --%s before the positional task ID", misplaced)
+	}
 	explicit := explicitFlags(fs)
+	if explicit["thread"] && strings.TrimSpace(req.Thread) == "" {
+		return a.failArg("--thread must not be empty")
+	}
+	if explicit["worker-id"] && explicit["member"] {
+		return a.failArg("--member is available for lead reads only")
+	}
 
 	if explicit["seqs"] {
 		if explicit["since-seq"] || explicit["limit"] {
 			return a.failArg("--seqs cannot be combined with --since-seq or --limit")
 		}
-		rawSeqs := strings.TrimSpace(seqsStr)
-		if rawSeqs == "" {
-			return a.failArg("--seqs must not be empty")
+		seqs, err := parseBoardSeqs(seqsStr)
+		if err != nil {
+			return a.failArg("invalid --seqs: %v", err)
 		}
-		parts := strings.Split(rawSeqs, ",")
-		req.Seqs = make([]int64, 0, len(parts))
-		for _, part := range parts {
-			p := strings.TrimSpace(part)
-			if p == "" {
-				return a.failArg("invalid --seqs %q", seqsStr)
-			}
-			v, err := strconv.ParseInt(p, 10, 64)
-			if err != nil || v <= 0 {
-				return a.failArg("invalid seq %q in --seqs", p)
-			}
-			req.Seqs = append(req.Seqs, v)
-		}
+		req.Seqs = seqs
 	}
 
-	resp, err := a.client().ListBoard(ctx, taskID, req)
+	cli, err := a.threadActorClient(workerID, "worker-id", explicit["worker-id"])
+	if err != nil {
+		return a.fail(err)
+	}
+	resp, err := cli.ListBoard(ctx, taskID, req)
 	return a.result(resp, err, func(w io.Writer) {
 		for _, p := range resp.Posts {
-			recips := ""
-			if len(p.Recipients) > 0 {
-				recips = " -> @" + strings.Join(p.Recipients, " @")
-			}
-			sha := ""
-			if p.RefSHA != "" {
-				sha = " [" + shortSHA(p.RefSHA) + "]"
-			}
-			fmt.Fprintf(w, "#%d (%s) %s%s%s: %s\n", p.Seq, p.Kind, p.AuthorID, recips, sha, p.Body)
+			writeBoardPost(w, p)
 		}
 	})
+}
+
+// Go's flag parser stops at the first positional argument. A misplaced thread
+// flag must not turn a scoped operation into an ordinary board operation.
+func unparsedThreadFlag(fs *flag.FlagSet, args []string, names ...string) string {
+	for _, arg := range fs.Args() {
+		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		if !strings.HasPrefix(arg, "-") || !slices.Contains(names, name) {
+			continue
+		}
+		// The parsed prefix can contain "--" as a flag value. Skip values to
+		// find a real delimiter that explicitly makes the rest literal text.
+		prefix := args[:len(args)-fs.NArg()]
+		for i := 0; i < len(prefix); i++ {
+			if prefix[i] == "--" {
+				return ""
+			}
+			flagName, _, inlineValue := strings.Cut(strings.TrimLeft(prefix[i], "-"), "=")
+			boolFlag, ok := fs.Lookup(flagName).Value.(interface{ IsBoolFlag() bool })
+			if !inlineValue && !(ok && boolFlag.IsBoolFlag()) {
+				i++
+			}
+		}
+		return name
+	}
+	return ""
+}
+
+func parseBoardSeqs(raw string) ([]int64, error) {
+	parts := strings.Split(raw, ",")
+	seqs := make([]int64, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		seq, err := strconv.ParseInt(item, 10, 64)
+		if err != nil || seq <= 0 {
+			return nil, fmt.Errorf("expected a positive board sequence, got %q", item)
+		}
+		seqs = append(seqs, seq)
+	}
+	return seqs, nil
+}
+
+func writeBoardPost(w io.Writer, post protocol.BoardPost) {
+	fmt.Fprintf(w, "#%d (%s) %s", post.Seq, post.Kind, post.AuthorID)
+	if len(post.Recipients) > 0 {
+		fmt.Fprintf(w, " -> @%s", strings.Join(post.Recipients, " @"))
+	}
+	if post.RefSHA != "" {
+		fmt.Fprintf(w, " [%s]", shortSHA(post.RefSHA))
+	}
+	if post.Thread != "" {
+		fmt.Fprintf(w, " [thread=%s]", post.Thread)
+	}
+	if post.Content != "" {
+		fmt.Fprintf(w, " [%s]", post.Content)
+	}
+	if post.SourceSeq > 0 {
+		fmt.Fprintf(w, " [source=#%d]", post.SourceSeq)
+	}
+	fmt.Fprintf(w, ": %s\n", post.Body)
+	if post.Evidence != "" && post.Evidence != post.Body {
+		fmt.Fprintf(w, "  Evidence: %s\n", post.Evidence)
+	}
+	if len(post.Cites) > 0 {
+		fmt.Fprintf(w, "  Cites: %v\n", post.Cites)
+	}
 }
 
 func (a *invocation) cmdDiff(ctx context.Context, args []string) int {

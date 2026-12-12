@@ -20,6 +20,18 @@ func (s *Store) AppendBoardPost(ctx context.Context, post protocol.BoardPost) (p
 	return s.appendBoardPost(ctx, post, nil)
 }
 
+// AppendRoundPost fences a previously resolved name against a concurrent
+// completion or reopen before it can be addressed to a different worker.
+func (s *Store) AppendRoundPost(ctx context.Context, post protocol.BoardPost, expectedRound int) (protocol.BoardPost, error) {
+	return s.appendBoardPost(ctx, post, func(conn *sql.Conn, _ *protocol.BoardPost) error {
+		round, err := requireTaskOpenRound(ctx, conn, post.TaskID)
+		if err == nil && round != expectedRound {
+			return protocol.NewError(protocol.ErrConflict, "message belongs to a previous collaboration round")
+		}
+		return err
+	})
+}
+
 // AppendOpenTaskBoardPost checks that the task is still open in the same
 // transaction that records evidence used by completion.
 func (s *Store) AppendOpenTaskBoardPost(ctx context.Context, post protocol.BoardPost) (protocol.BoardPost, error) {
@@ -175,32 +187,42 @@ func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, be
 				return err
 			}
 		}
-		metaJSON := "{}"
-		if len(post.Metadata) > 0 {
-			data, err := json.Marshal(post.Metadata)
-			if err != nil {
-				return err
-			}
-			metaJSON = string(data)
-		}
-		var nextSeq int64
-		if err := conn.QueryRowContext(ctx,
-			"SELECT COALESCE(MAX(seq), 0) + 1 FROM board_posts WHERE task_id = ?",
-			post.TaskID,
-		).Scan(&nextSeq); err != nil {
+		if err := scopeWorkflowPost(ctx, conn, &post); err != nil {
 			return err
 		}
-		post.Seq = nextSeq
-		_, err := conn.ExecContext(ctx, "INSERT INTO board_posts("+boardPostColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			post.ID, post.TaskID, post.Seq, post.AuthorID, string(post.Kind),
-			encodeStringSlice(post.Recipients), post.RefSHA, post.Body, metaJSON, formatTime(post.CreatedAt),
-		)
-		return err
+		if err := conn.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM board_posts WHERE task_id = ?", post.TaskID).Scan(&post.Seq); err != nil {
+			return err
+		}
+		return insertBoardPost(ctx, conn, post)
 	})
 	if err != nil {
 		return protocol.BoardPost{}, err
 	}
 	return post, nil
+}
+
+func insertBoardPost(ctx context.Context, conn *sql.Conn, post protocol.BoardPost) error {
+	meta := []byte("{}")
+	if len(post.Metadata) > 0 {
+		var err error
+		meta, err = json.Marshal(post.Metadata)
+		if err != nil {
+			return err
+		}
+	}
+	message, err := json.Marshal(post.MessageInfo)
+	if err != nil {
+		return err
+	}
+	audience, err := json.Marshal(post.Audience)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, "INSERT INTO board_posts("+boardPostColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		post.ID, post.TaskID, post.Seq, post.AuthorID, string(post.Kind),
+		encodeStringSlice(post.Recipients), post.RefSHA, post.Body, string(meta), formatTime(post.CreatedAt), string(message), string(audience),
+	)
+	return err
 }
 
 // A new submission of the same SHA supersedes its previous verdict.
@@ -229,7 +251,7 @@ func (s *Store) RevokeWorkerVerification(ctx context.Context, taskID, workerID s
 	})
 }
 
-const boardPostColumns = "id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at"
+const boardPostColumns = "id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at, message_json, audience_json"
 const boardPostSelect = "SELECT " + boardPostColumns + " FROM board_posts"
 
 // WorkerAssignmentID identifies the immutable spawn brief. General board posts
@@ -278,22 +300,12 @@ func (s *Store) ListBoardPostsBySeqs(ctx context.Context, taskID string, seqs []
 	if len(seqs) == 0 {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "seqs must not be empty")
 	}
-	seen := make(map[int64]bool, len(seqs))
-	args := []any{taskID}
-	var placeholders []string
 	for _, seq := range seqs {
 		if seq <= 0 {
 			return nil, protocol.Errorf(protocol.ErrInvalidArgument, "board post seq must be positive, got %d", seq)
 		}
-		if !seen[seq] {
-			seen[seq] = true
-			args = append(args, seq)
-			placeholders = append(placeholders, "?")
-		}
 	}
-	q := fmt.Sprintf(boardPostSelect+` WHERE task_id = ? AND seq IN (%s)
-ORDER BY seq ASC`, strings.Join(placeholders, ", "))
-	return queryRows(ctx, s.db, scanBoardPost, q, args...)
+	return s.VisibleBoard(ctx, taskID, BoardQuery{Seqs: seqs})
 }
 
 // ListClarificationHistory returns the questions and replies needed to derive
@@ -312,14 +324,20 @@ func (s *Store) LatestBoardSeq(ctx context.Context, taskID string) (int64, error
 
 func scanBoardPost(sc scanner) (protocol.BoardPost, error) {
 	var p protocol.BoardPost
-	var recipRaw, metaRaw, createdRaw string
+	var recipRaw, metaRaw, createdRaw, messageRaw, audienceRaw string
 	if err := sc.Scan(
 		&p.ID, &p.TaskID, &p.Seq, &p.AuthorID, &p.Kind,
-		&recipRaw, &p.RefSHA, &p.Body, &metaRaw, &createdRaw,
+		&recipRaw, &p.RefSHA, &p.Body, &metaRaw, &createdRaw, &messageRaw, &audienceRaw,
 	); err != nil {
 		return protocol.BoardPost{}, err
 	}
 	var err error
+	if err := json.Unmarshal([]byte(messageRaw), &p.MessageInfo); err != nil {
+		return protocol.BoardPost{}, err
+	}
+	if err := json.Unmarshal([]byte(audienceRaw), &p.Audience); err != nil {
+		return protocol.BoardPost{}, err
+	}
 	if p.Recipients, err = unmarshalStringSlice(recipRaw); err != nil {
 		return protocol.BoardPost{}, err
 	}
@@ -408,7 +426,7 @@ func (s *Store) ListUnreadPosts(ctx context.Context, taskID, memberID string) ([
 	if err != nil {
 		return nil, err
 	}
-	return s.ListBoardPosts(ctx, taskID, cur.LastReadSeq, 0)
+	return s.memberBoard(ctx, taskID, memberID, cur.LastReadSeq)
 }
 
 // ListUnprocessedAddressedPosts returns posts with seq > last_processed_seq
@@ -419,7 +437,7 @@ func (s *Store) ListUnprocessedAddressedPosts(ctx context.Context, taskID, membe
 	if err != nil {
 		return nil, err
 	}
-	posts, err := s.ListBoardPosts(ctx, taskID, cur.LastProcessedSeq, 0)
+	posts, err := s.memberBoard(ctx, taskID, memberID, cur.LastProcessedSeq)
 	if err != nil {
 		return nil, err
 	}

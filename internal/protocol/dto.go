@@ -29,6 +29,7 @@ type CLIResponse struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
+	ThreadsSupported             bool      `json:"threads_supported,omitempty"`
 	Status                       string    `json:"status"` // "ok"
 	Version                      string    `json:"version,omitempty"`
 	BuildID                      string    `json:"build_id,omitempty"`
@@ -180,6 +181,8 @@ type WorkerRuntimeState struct {
 // TaskSnapshot aggregates a task with its workers, pending permissions, and
 // board metadata for status/dashboard views.
 type TaskSnapshot struct {
+	Isolated           bool                  `json:"isolated,omitempty"`
+	Threads            []Thread              `json:"threads,omitempty"`
 	PendingAssignments []BoardPost           `json:"pending_assignments,omitempty"`
 	Task               Task                  `json:"task"`
 	Workspace          Workspace             `json:"workspace"`
@@ -271,13 +274,17 @@ type WorkerActionResponse struct {
 
 // PostMessageRequest appends a new message to a task's board.
 type PostMessageRequest struct {
+	Thread   string   `json:"thread,omitempty" mcp:"Publish on this named route. Use a progress or reply post. Omitting it uses the ordinary board."`
+	Content  string   `json:"content,omitempty" mcp:"Thread event type (default log)." enum:"observation,evidence,hypothesis,conclusion,artifact,log"`
+	Evidence string   `json:"evidence,omitempty" mcp:"Separate reproducible material. In evidence-only rounds this text alone is released. Remove diagnoses, secrets and solution hints."`
+	Cites    []int64  `json:"cites,omitempty" mcp:"Visible board sequences cited by this thread post. References never grant access."`
 	AuthorID string   `json:"author_id"`
 	Kind     PostKind `json:"kind" mcp:"Board post kind (defaults to 'progress')." enum:"brief,progress,assignment,clarification,reply,escalation,monitor_ping" mcpWorker:"Ordinary post kind (defaults to 'progress'). Omit for a review verdict." workerEnum:"progress,reply"`
 	// AssignmentType is required for assignment posts.
 	AssignmentType AssignmentType `json:"assignment_type,omitempty" mcp:"Required for an assignment. Choose implementation for a new change or review for independent review." enum:"implementation,review" mcpWorker:""`
 	// An assignment requires one current worker. Review verdicts go to lead.
 	// For ordinary posts, an omitted or empty list records a board-only post.
-	Recipients []string       `json:"recipients,omitempty" mcp:"Only recipients control routing and wakeups. An assignment requires one available current worker name or ID. Other posts accept worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit for a board-only note. Body @names are plain text." mcpWorker:"For ordinary posts, recipients control routing and wakeups. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit or pass [] for a board-only note. Body @names are plain text. Review verdicts automatically go to lead."`
+	Recipients []string       `json:"recipients,omitempty" mcp:"Direct recipients wake in addition to matching thread subscriptions. An assignment requires one available current worker name or ID. Other posts accept worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit for no direct wakeup. Body @names are plain text." mcpWorker:"Recipients control direct wakeups. Thread subscriptions also notify matching readers. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit for no direct wakeup. Body @names are plain text. Review verdicts automatically go to lead."`
 	RefSHA     string         `json:"ref_sha,omitempty" mcp:"Optional Git commit SHA reference for a message or implementation assignment. Swarx records the current workspace version for a review assignment." mcpWorker:"Optional Git commit SHA reference for ordinary posts. For a review verdict, use review_seq to identify the version you reviewed."`
 	Body       string         `json:"body" mcp:"Message body." required:"nonblank" mcpWorker:"Message body. For a review verdict, summarize findings and any checks you ran."`
 	Metadata   map[string]any `json:"metadata,omitempty" mcp:"Optional structured metadata."`

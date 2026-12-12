@@ -9,7 +9,7 @@ import (
 )
 
 func (s *Server) registerWorkerTools() {
-	registerTool(s, "worker_post", "Post a coordination update or report the verdict on your review assignment.",
+	registerTool(s, "worker_post", "Post a coordination update on the board or in an accessible thread, or report the verdict on your review assignment.",
 		func(ctx context.Context, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress
@@ -57,6 +57,22 @@ func (s *Server) registerWorkerTools() {
 	registerTool(s, "worker_read_board", "Read append-only message board posts for the current task.",
 		func(ctx context.Context, query boardQuery) (*protocol.ListBoardResponse, error) {
 			return s.listBoard(ctx, s.cfg.TaskID, s.cfg.WorkerID, query)
+		})
+
+	registerTool(s, "worker_thread", "List accessible threads or change your own subscriptions.",
+		func(ctx context.Context, req protocol.ThreadRequest) (*protocol.ThreadResponse, error) {
+			req.Action = strings.TrimSpace(req.Action)
+			switch req.Action {
+			case "", "list", "subscribe", "unsubscribe":
+			default:
+				return nil, &forbiddenError{msg: "forbidden: worker_thread only permits list, subscribe or unsubscribe"}
+			}
+			if req.Member != "" && req.Member != s.cfg.WorkerID {
+				return nil, &forbiddenError{msg: "forbidden: worker_thread can only act for the current worker"}
+			}
+			return s.backend.Thread(ctx, s.cfg.TaskID, protocol.ThreadRequest{
+				Action: req.Action, Name: req.Name, Events: req.Events,
+			})
 		})
 
 	registerTool(s, "worker_diff", "Fetch branch or workspace diffs for the current task (optionally filtered by target worker ID or name).",

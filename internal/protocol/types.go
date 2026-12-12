@@ -106,6 +106,9 @@ func (w Worker) SelectionLabel() string {
 // BoardPost is an immutable entry in a task's append-only message board.
 // Seq is strictly monotonically increasing per task starting at 1.
 type BoardPost struct {
+	MessageInfo
+	// Audience is internal. A nil audience is a legacy public post.
+	Audience   []string       `json:"-"`
 	ID         string         `json:"id"`
 	TaskID     string         `json:"task_id"`
 	Seq        int64          `json:"seq"`

@@ -163,6 +163,9 @@ func (a handoffAssignment) writePrompt(b *strings.Builder) {
 }
 
 func handoffPostRelevant(p protocol.BoardPost, worker protocol.Worker) bool {
+	if p.Thread != "" {
+		return p.AuthorID == worker.Name || hasDirectRecipient(p.Recipients, worker.Name)
+	}
 	switch p.Kind {
 	case protocol.PostBrief, protocol.PostClarification, protocol.PostReply, protocol.PostVerifyFail, protocol.PostSubmitVerify, protocol.PostEscalation, protocol.PostIntegrationSnapshot, protocol.PostMonitorPing:
 		return p.AuthorID == worker.Name || p.MetaString("target_worker_id") == worker.ID ||
@@ -174,6 +177,7 @@ func handoffPostRelevant(p protocol.BoardPost, worker protocol.Worker) bool {
 
 func writeHandoffPost(b *strings.Builder, p protocol.BoardPost, bodyLimit int) {
 	fmt.Fprintf(b, "- #%d [%s] from %s", p.Seq, p.Kind, truncatePromptBlock(p.AuthorID, 100))
+	writeThreadContext(b, p)
 	if len(p.Recipients) > 0 {
 		fmt.Fprintf(b, " to %s", truncatePromptBlock(strings.Join(p.Recipients, ", "), 180))
 	}
@@ -190,4 +194,16 @@ func writeHandoffPost(b *strings.Builder, p protocol.BoardPost, bodyLimit int) {
 		fmt.Fprintf(b, " (review_seq=%d)", seq)
 	}
 	fmt.Fprintf(b, ": %s\n", truncatePromptBlock(p.Body, bodyLimit))
+}
+
+func writeThreadContext(b *strings.Builder, p protocol.BoardPost) {
+	if p.Thread != "" {
+		fmt.Fprintf(b, " (thread=%q, content=%s)", p.Thread, p.Content)
+		if p.SourceSeq > 0 {
+			fmt.Fprintf(b, " (source=#%d)", p.SourceSeq)
+		}
+		if len(p.Cites) > 0 {
+			fmt.Fprintf(b, " (cites=%v)", p.Cites)
+		}
+	}
 }

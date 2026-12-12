@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -613,6 +614,105 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		shared["task_root_git_kind"] != "linked_worktree" || shared["task_root_branch"] != "task-base" || shared["branch_name"] != nil ||
 		legacy["worktree_reason"] != nil || legacy["task_root_git_kind"] != nil || legacy["task_root_branch"] != nil {
 		t.Fatalf("invalid worktree selection in status JSON: %+v", statusData.Workers)
+	}
+}
+
+func TestCLIThreadCommands(t *testing.T) {
+	const taskPath = "/v1/tasks/t-1"
+	post := protocol.BoardPost{TaskID: "t-1", Seq: 6, Kind: protocol.PostProgress, Body: "diagnosis",
+		MessageInfo: protocol.MessageInfo{Thread: "investigation", Content: "hypothesis", Evidence: "reproduce with fixture", Cites: []int64{2, 4, 5}}}
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + protocol.PathHealth:
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{ThreadsSupported: true})
+		case "POST " + taskPath + "/threads":
+			testutil.WriteJSON(w, http.StatusOK, protocol.ThreadResponse{Threads: []protocol.Thread{{
+				Name: "investigation", Topology: "peer", Mode: "barrier", Subscribers: []string{"w-1"},
+				Since: map[string]int64{"w-1": 3}, Events: map[string][]string{"w-1": {"observation"}},
+			}}})
+		case "POST " + taskPath + "/board":
+			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: post})
+		case "GET " + taskPath + "/board":
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{Posts: []protocol.BoardPost{post}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	t.Setenv("SWARX_TASK_ID", "t-1")
+	t.Setenv(client.EnvWorkerToken, "")
+	if out, last := runAppOK(t, md.sock, "thread"), md.Last(); last.Path != taskPath+"/threads" || len(last.Body) != 0 || !strings.Contains(out, "investigation (peer, barrier, open)") {
+		t.Fatalf("default thread requests a list: request=%+v output=%s", last, out)
+	}
+	runAppOK(t, md.sock, "thread", "create", "--name", "investigation", "--topology", "peer", "--mode", "barrier", "--members", "alice,bob")
+	if last := md.Last(); last.Body["action"] != "create" || last.Body["name"] != "investigation" || last.Body["topology"] != "peer" || last.Body["mode"] != "barrier" || fmt.Sprint(last.Body["members"]) != "[alice bob]" {
+		t.Fatalf("unexpected thread create request: %+v", last)
+	}
+	runAppOK(t, md.sock, "post", "--thread", "investigation", "--content", "hypothesis", "--evidence", "reproduce with fixture", "--cites", "2,4", "--cites", "5", "--body", "diagnosis")
+	if last := md.Last(); last.Body["author_id"] != "lead" || last.Body["thread"] != "investigation" || last.Body["content"] != "hypothesis" || last.Body["evidence"] != "reproduce with fixture" || fmt.Sprint(last.Body["cites"]) != "[2 4 5]" {
+		t.Fatalf("unexpected thread post: %+v", last)
+	}
+	if out, last := runAppOK(t, md.sock, "board", "--thread", "investigation", "--seqs", "6"), md.Last(); last.Query != "seqs=6&thread=investigation" || !strings.Contains(out, "[thread=investigation] [hypothesis]") || !strings.Contains(out, "reproduce with fixture") {
+		t.Fatalf("unexpected thread board: request=%+v output=%s", last, out)
+	}
+	before := md.Count()
+	for _, args := range [][]string{
+		{"post", "--thread", "", "--body", "unrouted diagnosis"},
+		{"post", "diagnosis", "--thread", "investigation"},
+		{"post", "diagnosis", "--content=hypothesis"},
+		{"post", "--body", "--", "diagnosis", "--evidence", "sensitive reproduction"},
+		{"post", "diagnosis", "--cites", "4"},
+		{"board", "t-1", "--thread", "investigation"},
+	} {
+		runAppErr(t, md.sock, protocol.ErrInvalidArgument, append([]string{"--json"}, args...)...)
+	}
+	if md.Count() != before {
+		t.Fatal("unparsed thread flags must never send ordinary board requests")
+	}
+	runAppOK(t, md.sock, "post", "--", "document the", "--thread", "flag")
+	if last := md.Last(); last.Body["thread"] != nil || last.Body["body"] != "document the --thread flag" {
+		t.Fatalf("explicit delimiter did not preserve literal message: %+v", last)
+	}
+	before = md.Count()
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "thread", "forward", "--name", "gossip", "--source-seq", "6")
+	runAppErr(t, md.sock, protocol.ErrUnauthorized, "--json", "thread", "subscribe", "--name", "investigation", "--worker-id", "w-1")
+	runAppErr(t, md.sock, protocol.ErrUnauthorized, "--json", "board", "--worker-id", "w-1")
+	runAppErr(t, md.sock, protocol.ErrUnauthorized, "--json", "post", "--thread", "investigation", "--author", "w-1", "--body", "worker diagnosis")
+
+	const token = "fake-worker-thread-token"
+	t.Setenv(client.EnvWorkerToken, token)
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "thread")
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "board")
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "post", "--thread", "investigation", "--body", "worker diagnosis")
+	if md.Count() != before {
+		t.Fatal("missing worker credentials must never send a lead request")
+	}
+	checkWorker := func() testutil.RecordedRequest {
+		t.Helper()
+		last := md.Last()
+		if last.Headers.Get(client.HeaderWorkerID) != "w-1" || last.Headers.Get(client.HeaderWorkerToken) != token || last.Headers.Get(protocol.HeaderLeadSource) != "" {
+			t.Fatalf("request %s used the wrong scope", last.Path)
+		}
+		return last
+	}
+	if out := runAppOK(t, md.sock, "thread", "--worker-id", "w-1"); !strings.Contains(out, "subscription w-1 since=#3 events=observation") {
+		t.Fatalf("worker list omitted subscription status: %s", out)
+	}
+	if last := checkWorker(); last.Path != taskPath+"/threads" || len(last.Body) != 0 {
+		t.Fatalf("default worker thread action is list: path=%s request=%+v", last.Path, last.Body)
+	}
+	for _, action := range []string{"subscribe", "unsubscribe"} {
+		runAppOK(t, md.sock, "thread", action, "--name", "investigation", "--worker-id", "w-1")
+		if last := checkWorker(); last.Body["action"] != action || last.Body["member"] != nil {
+			t.Fatalf("unexpected worker subscription request: %+v", last.Body)
+		}
+	}
+	runAppOK(t, md.sock, "post", "--thread", "investigation", "--author", "w-1", "--body", "worker diagnosis")
+	if last := checkWorker(); last.Body["author_id"] != "w-1" || last.Body["thread"] != "investigation" {
+		t.Fatalf("unexpected worker post request: %+v", last.Body)
+	}
+	runAppOK(t, md.sock, "board", "--worker-id", "w-1", "--thread", "investigation")
+	if last := checkWorker(); last.Method != http.MethodGet || last.Query != "thread=investigation" {
+		t.Fatalf("unexpected worker board request: method=%s query=%s", last.Method, last.Query)
 	}
 }
 

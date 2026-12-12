@@ -62,6 +62,13 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 - `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。
 - `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；原交付需要修订时用 `swarm_post` 通知原成员，并保留原工单号；独立的后续交付用 `swarm_assign` 派工。只读任务可根据成员回帖直接验收。
 
+## 主题与公开时机
+
+1. 负责人在本轮首次派工前调用 `swarm_thread(task_id=..., action="isolate")`，限制普通消息和成员差异查询。工作树隔离需要单独设置并核对。先让成员按约定待命，拿到本轮 ID 后再建主题。
+2. 例如 `swarm_thread(task_id=..., action="create", name="cause", topology="mesh", members=["a","b"], mode="barrier", share="evidence", subscribers=["a","b"])`。用普通 `swarm_post` 分别通知两人开始。成员在 `worker_post(thread="cause", content="hypothesis", body=..., evidence=...)` 中把判断和可公开的样本分开。首份冻结后不可重写。全部到齐时系统追加证据副本。用 `worker_read_board(thread="cause")` 拉取，原帖引用仍遵循原权限。修正判断另开主题并用 `cites` 记录依据。
+3. `immediate` 即时共享，`barrier` 交齐后公开，`late_fusion` 将冻结的首稿仅交负责人。通路选 `star`（负责人与各成员）、`peer`（固定双人）、`mesh`（组内共享）、`pipeline`（依次单向传递）或 `custom`（分别给出 `writers` 和 `readers`）。只读可省略订阅。需要行动时指定有权读取的具体收件人，或者用 `worker_thread(action="subscribe", name=..., events=["evidence"])` 订阅。取消订阅只停止后续通知。负责人通过 `swarm_thread(action="audit", task_id=...)` 区分路由、成员回合完成、读取与引用。
+4. 屏障未齐时，先检查阻塞。决定提前公开时由负责人 `advance`，写明 `reason`，缺席者不参与公开。放弃交流用 `close`。验收仍走原有工单、送验和复核机制。隔离轮仅由负责人显式配对的验证员接收成员送验，未配对的直接交负责人。
+
 ## 处理结单冲突
 
 `complete` 返回仍在工作的成员或待验帖时，先按序号读取原帖及之后的正式回执。指定给验证员的送验由验证员完成。直接路由给负责人的送验，经实际核验可用 `--accept-submit SEQ --reason "依据"` 签收，多份可重复传参。同一共享目录连续送验时，逐条签收已核验的交付。较新的全仓送验可作为最终版本依据，结单记录保留它覆盖的送验序号；旧交付声明的输入范围单独校验。存在遗留且明确决定中断时，用 `--interrupt --reason "中断原因与遗留事项"` 并向用户披露。`--force-cleanup` 独立控制工作树清理。
@@ -70,6 +77,6 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 
 用户在同一会话对已完工任务追加需求时，无需放弃原任务：
 
-- 使用 `swarm_reopen`（CLI 对应 `swarx reopen --task TASK_ID [--reason ...] [--goal ...]`）开启下一轮协作，`task.round` 递增并在消息板写入 `task_reopened` 分隔帖；也可对已完工任务直接执行 `swarm_spawn` / 普通 `swarm_post` / `retry` 或 `reuse_task_id`，系统会自动重开进入新轮次。调用 `swarm_assign` 前，先让收件人成为当前轮成员。
+- 使用 `swarm_reopen`（CLI 对应 `swarx reopen --task TASK_ID [--reason ...] [--goal ...]`）开启下一轮协作，`task.round` 递增并在消息板写入 `task_reopened` 分隔帖；也可对已完工任务执行 `swarm_spawn` / 普通 `swarm_post` 或 `reuse_task_id` 自动重开。仅未配置隔离和主题的轮次可以通过 `retry` 自动重开。涉及主题或隔离时，明确重开，重新配置隔离并派出新成员。调用 `swarm_assign` 前，先让收件人成为当前轮成员。
 - 新轮次允许重新派出与上一轮同名的成员（如 `@fixer`、`@verifier`），上一轮历史记录与已停止成员保留在原轮次，不会被 `@all`、收件箱或送验签名交叉污染。
 - 失败（`failed`）或已取消（`cancelled`）的任务属于不可逆终态，须另建新任务。

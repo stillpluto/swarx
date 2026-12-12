@@ -109,6 +109,9 @@ func (s *Server) registerLeadTools() {
 			return s.listBoard(ctx, taskID, "", q)
 		})
 
+	registerBackendTaskTool(s, "swarm_thread", "List or manage communication threads for the task. Isolate before spawning members for an independent round. Use advance to record a lead decision to release a stalled barrier.",
+		Backend.Thread)
+
 	registerTaskTool(s, "swarm_inbox", "Fetch unread board posts, pending permission requests, and waiting merge conflicts for the lead (or specified member).",
 		func(ctx context.Context, taskID string, args struct {
 			MemberID string `json:"member_id" mcp:"Member ID to fetch inbox for (defaults to 'lead')."`
@@ -139,7 +142,7 @@ func (s *Server) registerLeadTools() {
 			})
 		})
 
-	registerTaskTool(s, "swarm_post", "Post to the task board as the foreground lead. Use progress for coordination or follow-up, and swarm_assign to give an existing member a new deliverable.",
+	registerTaskTool(s, "swarm_post", "Post to the task board or to a named communication thread as the foreground lead. Use progress for coordination or follow-up, and swarm_assign to give an existing member a new deliverable.",
 		func(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress
@@ -224,6 +227,7 @@ type boardQuery struct {
 	SinceSeq int64   `json:"since_seq" mcp:"Only return posts after this board sequence number." mcpWorker:"Return only posts with seq greater than since_seq."`
 	Seqs     []int64 `json:"seqs" mcp:"Optional list of specific board sequence numbers to fetch (cannot be combined with since_seq)."`
 	Limit    int     `json:"limit" mcp:"Maximum number of posts to return."`
+	Thread   string  `json:"thread" mcp:"Only return posts from this thread. Does not advance the overall board read cursor."`
 }
 
 func (s *Server) listBoard(ctx context.Context, taskID, memberID string, q boardQuery) (*protocol.ListBoardResponse, error) {
@@ -236,6 +240,6 @@ func (s *Server) listBoard(ctx context.Context, taskID, memberID string, q board
 		}
 	}
 	return s.backend.ListBoard(ctx, taskID, client.ListBoardOptions{
-		MemberID: memberID, SinceSeq: q.SinceSeq, Seqs: q.Seqs, Limit: q.Limit,
+		MemberID: memberID, SinceSeq: q.SinceSeq, Seqs: q.Seqs, Limit: q.Limit, Thread: q.Thread,
 	})
 }

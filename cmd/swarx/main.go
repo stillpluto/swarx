@@ -148,6 +148,7 @@ var commands = []struct {
 	{"reply", "Answer a worker's clarification question", (*invocation).cmdReply},
 	{"status", "Show task snapshot (or list tasks when --task is omitted)", (*invocation).cmdStatus},
 	{"board", "Show task message board posts", (*invocation).cmdBoard},
+	{"thread", "List or manage task communication threads", (*invocation).cmdThread},
 	{"diff", "Show worktree branch or workspace diffs", (*invocation).cmdDiff},
 	{"approve", "Approve or deny a pending permission request", (*invocation).cmdApprove},
 	{"approve-mode", "Toggle task approval mode (manual | lead_delegated | always_allow)", (*invocation).cmdApproveMode},

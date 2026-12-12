@@ -1,5 +1,7 @@
 # Swarx 首版实施计划
 
+> 本文保留首版规划。当前运行时以 [DESIGN.md](../DESIGN.md) 为准，已移除独立桌面工作台。消息板后续增加了[单任务主题、订阅和延迟公开](communication-results.md)。
+
 本计划依据 [DESIGN.md](../DESIGN.md) 与 [Swarm 工作原理](google-swarm.md) 制定，目标是分阶段交付 **Skill-first 基础层**（`swarx` 单二进制 + `SKILL.md`，跑通“修复 CSV 导出”端到端闭环），再交付 **MyGo 原生桌面工作台扩展层**（内嵌 Ghostty + 实时活动流与审批卡片）。
 
 ## 一、本机环境与技术基线（已核查）

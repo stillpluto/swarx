@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/worktree"
 )
 
@@ -24,7 +25,7 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 	if len(seqs) == 0 || seqs[0] <= 0 || len(slices.Compact(seqs)) != len(seqs) {
 		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "covered_submit_seqs must contain distinct positive submit_verify board sequences")
 	}
-	posts, err := c.store.ListBoardPostsBySeqs(ctx, taskID, seqs)
+	posts, err := c.store.VisibleBoard(ctx, taskID, store.BoardQuery{Viewer: verifier.ID, Seqs: seqs})
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}

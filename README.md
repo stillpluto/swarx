@@ -79,7 +79,7 @@ The [CSV export test](tests/e2e/csv_export_e2e_test.go) exercises this sequence 
 3. **Retest.** The author switches to a CSV writer and submits a new commit. The verifier checks the new revision.
 4. **Merge.** For an isolated branch with a verifier, Swarx checks the verified commit before a lead-driven merge. Missing authorization, a moved branch, or uncommitted changes in the target worktree pause the merge.
 
-The task board is shared. Addressing a message to a worker controls who wakes up. Other members can still read the message.
+The default board is shared. Recipients control wakeups. For independent work, run `swarx thread isolate --task <id>` before spawning workers, then create threads with explicit access and release rules. See the [communication guide and results (Chinese)](docs/communication-results.md).
 
 ## Install from source or update
 

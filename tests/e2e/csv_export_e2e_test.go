@@ -763,10 +763,10 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 
 	// Verify the Lead MCP catalog includes direct assignment and excludes removed and worker tools.
 	leadTools := lead.listTools()
-	if len(leadTools) != 15 {
-		t.Fatalf("expected 15 lead tools, got %d: %v", len(leadTools), leadTools)
+	if len(leadTools) != 16 {
+		t.Fatalf("expected 16 lead tools, got %d: %v", len(leadTools), leadTools)
 	}
-	for _, required := range []string{"swarm_list_profiles", "swarm_assign", "swarm_complete", "swarm_reopen", "swarm_worker"} {
+	for _, required := range []string{"swarm_list_profiles", "swarm_thread", "swarm_assign", "swarm_complete", "swarm_reopen", "swarm_worker"} {
 		if !slices.Contains(leadTools, required) {
 			t.Fatalf("lead MCP lacks %q: %v", required, leadTools)
 		}
@@ -865,8 +865,8 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 	turn2Copy := fixerTurn2Text
 	mu.Unlock()
 
-	if len(toolsCopy) != 7 || !slices.Contains(toolsCopy, "worker_diff") || !slices.Contains(toolsCopy, "worker_integration_snapshot") {
-		t.Fatalf("expected seven worker tools including diff and integration snapshot, got %v", toolsCopy)
+	if len(toolsCopy) != 8 || !slices.Contains(toolsCopy, "worker_thread") || !slices.Contains(toolsCopy, "worker_diff") || !slices.Contains(toolsCopy, "worker_integration_snapshot") {
+		t.Fatalf("expected eight worker tools including thread, diff and integration snapshot, got %v", toolsCopy)
 	}
 	if slices.ContainsFunc(toolsCopy, func(wt string) bool { return strings.HasPrefix(wt, "swarm_") }) {
 		t.Fatalf("worker MCP leaked lead tool: %v", toolsCopy)

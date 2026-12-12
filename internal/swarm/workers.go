@@ -147,6 +147,9 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 
 	assignedVerifier := strings.TrimPrefix(strings.TrimSpace(req.Verifier), "@")
 	if w := indexWorkers(existingWorkers).byID[assignedVerifier]; w != nil {
+		if w.Round != task.Round {
+			return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "verifier ID belongs to a previous round")
+		}
 		assignedVerifier = w.Name
 	}
 
@@ -304,8 +307,22 @@ func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, promp
 	if task.Status.Terminal() {
 		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot %s on %s task %q", action, task.Status, taskID)
 	}
+	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
+	if err != nil {
+		return protocol.WorkerActionResponse{}, err
+	}
+	if worker.Round != task.Round {
+		return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "cannot resume a worker from a previous round; spawn a fresh worker")
+	}
 	wasCompleted := task.Status == protocol.TaskCompleted
 	if wasCompleted {
+		communication, err := c.store.Threads(ctx, taskID)
+		if err != nil {
+			return protocol.WorkerActionResponse{}, err
+		}
+		if communication.Isolated || len(communication.Threads) > 0 {
+			return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "this round had scoped messages; reopen and spawn a fresh worker to keep its context private")
+		}
 		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: reopenReason})
 		if rerr != nil {
 			return protocol.WorkerActionResponse{}, rerr
@@ -313,10 +330,6 @@ func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, promp
 		task = snap.Task
 	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
@@ -516,6 +529,13 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
+	communication, err := c.store.Threads(ctx, taskID)
+	if err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
+	if communication.Isolated && len(req.Verifiers) != 0 {
+		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "omit verifiers in an isolated round; only the lead may pair a verifier")
+	}
 	hasVerifier := len(recipients) > 0
 	if !hasVerifier {
 		var activeVerifiers []protocol.Worker
@@ -541,12 +561,12 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 			}
 		}
 		// 2) Single active verifier -> route directly to it.
-		if !hasVerifier && len(activeVerifiers) == 1 {
+		if !communication.Isolated && !hasVerifier && len(activeVerifiers) == 1 {
 			recipients = []string{activeVerifiers[0].Name}
 			hasVerifier = true
 		}
 		// 3) Multiple active verifiers -> deterministically pick 1 by worker index in non-verifiers.
-		if !hasVerifier && len(activeVerifiers) > 1 {
+		if !communication.Isolated && !hasVerifier && len(activeVerifiers) > 1 {
 			idx := 0
 			for i, nw := range nonVerifiers {
 				if nw.ID == worker.ID {
@@ -651,7 +671,7 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
 	c.wakeAddressedWorkers(ctx, taskID, post)
 
-	if !hasVerifier {
+	if hasDirectRecipient(post.Recipients, protocol.MemberLead) {
 		ev := submissionWaitEvent(post, worker.ID, worker.Name, branchName, req.Summary, anchor.ChangedFiles)
 		ev.Timestamp = time.Now().UTC()
 		c.publishWaitEvent(ctx, ev)
@@ -690,10 +710,16 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		return protocol.ReportVerifyResponse{}, err
 	}
 
+	if target.Round != task.Round {
+		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrConflict, "verification target belongs to a previous round")
+	}
 	verifierAuthor := strings.TrimSpace(req.VerifierID)
 	verifierWorkerID := ""
 	if verifierAuthor != "" {
 		if vw, err := c.resolveTargetWorker(ctx, taskID, verifierAuthor, ""); err == nil {
+			if vw.Round != task.Round {
+				return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "verifier belongs to a previous round")
+			}
 			if vw.ID == target.ID {
 				return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
 			}
@@ -709,6 +735,15 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		verifierAuthor = "verifier"
 	}
 
+	if verifierWorkerID != "" {
+		state, err := c.store.Threads(ctx, taskID)
+		if err != nil {
+			return protocol.ReportVerifyResponse{}, err
+		}
+		if state.Isolated && (target.AssignedVerifier != verifierAuthor || req.SubmitPostSeq <= 0) {
+			return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "an isolated verdict requires an explicitly paired verifier and a visible submission sequence")
+		}
+	}
 	// Verify immutable SHA anchor is provided and has not drifted since submit_verify.
 	refSHA := strings.TrimSpace(req.RefSHA)
 	if refSHA == "" && (target.BranchName != "" || target.HeadSHA != "") {
@@ -723,6 +758,9 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		subPost, err := c.store.GetBoardPost(ctx, taskID, submitSeq)
 		if err != nil {
 			return protocol.ReportVerifyResponse{}, err
+		}
+		if verifierWorkerID != "" && subPost.Audience != nil && !slices.Contains(subPost.Audience, verifierWorkerID) {
+			return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "submission is not visible to this verifier")
 		}
 		if subPost.Kind != protocol.PostSubmitVerify {
 			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "board post #%d is %q, expected %q", subPost.Seq, subPost.Kind, protocol.PostSubmitVerify)
@@ -936,14 +974,14 @@ func (c *Coordinator) AskLead(ctx context.Context, taskID string, req protocol.A
 		meta["context"] = strings.TrimSpace(req.Context)
 	}
 
-	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+	post, err := c.store.AppendRoundPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   worker.Name,
 		Kind:       protocol.PostClarification,
 		Recipients: []string{protocol.MemberLead},
 		Body:       strings.Join(bodyParts, "\n"),
 		Metadata:   meta,
-	})
+	}, worker.Round)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -1000,7 +1038,7 @@ func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req
 			return protocol.PostMessageResponse{}, err
 		}
 	} else if question.Seq > 0 {
-		target, err = c.resolveTargetWorker(ctx, taskID, question.AuthorID, "")
+		target, err = c.resolveTargetWorker(ctx, taskID, cmp.Or(question.MetaString("worker_id"), question.AuthorID), "")
 		if err != nil {
 			return protocol.PostMessageResponse{}, err
 		}
@@ -1034,14 +1072,14 @@ func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req
 		meta["reply_to_seq"] = req.ReplyToSeq
 	}
 
-	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+	post, err := c.store.AppendRoundPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   author,
 		Kind:       protocol.PostReply,
 		Recipients: []string{target.Name},
 		Body:       strings.TrimSpace(req.Body),
 		Metadata:   meta,
-	})
+	}, target.Round)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -1332,6 +1370,10 @@ func (r *workerRunner) run() {
 			return
 		}
 
+		if err := r.coord.store.RecordThreadAccess(r.ctx, r.taskID, r.workerID, "delivered", posts); err != nil {
+			r.handleTurnError(err)
+			return
+		}
 		// Mark posts processed ONLY after the turn completes so crashes/errors
 		// do not lose unprocessed wakeups, and completed posts never re-wake!
 		if maxSeq > 0 {
@@ -1442,6 +1484,9 @@ func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason
 	if err != nil {
 		return err
 	}
+	if worker.Round != task.Round {
+		return protocol.NewError(protocol.ErrConflict, "cannot revive a previous round's worker")
+	}
 	_, err = c.resolveAndResumeWorker(ctx, task, ws, worker, nil, "", cmp.Or(reason, "revive"))
 	return err
 }
@@ -1474,10 +1519,13 @@ Worker MCP Tools (do NOT spawn private subagents; some runtimes expose these wit
 - worker_report_verify: (verifier role only) report pass or fail for an individual submission or an integration snapshot.
 - worker_ask_lead: ask @lead for clarification when blocked on requirements or design.
 - worker_read_board: read board history via since_seq/limit or targeted seqs (use seqs to inspect specific #seq posts without advancing your unread cursor).
-- worker_diff: inspect branch/worktree diffs.
+- worker_thread: list your named routes and subscribe or unsubscribe to future notifications.
+- worker_diff: inspect branch/worktree diffs. In isolated rounds only your own independent worktree is available.
 
 Messaging & Cost Discipline:
-- For ordinary worker_post messages, only recipients controls routing. Body @names are plain text. Omit recipients for a board-only note.
+- For ordinary worker_post messages, recipients control direct wakeups. Body @names are plain text. A named thread additionally notifies matching subscribers.
+- If given a thread, send worker_post(thread=..., content=..., body=...) there and read it with worker_read_board(thread=...). Delayed threads freeze ONE post per worker. In evidence-only rounds separate reproducible evidence from private hypotheses and remove diagnosis hints from evidence.
+- In isolated rounds unthreaded notes go only to you and lead. Use authorized threads for peers. Do not inspect another worker's material without an explicit handoff.
 - When another actor must finish work first, agree who will address you on completion and return from this turn. An addressed board post wakes you; do not sleep or poll the workspace for a handoff.
 - Do NOT use @all for progress updates or routine chatter.
 - Do NOT send greetings, acknowledgements, or "on it" replies; post only actionable results or blockers.
@@ -1587,20 +1635,22 @@ func (c *Coordinator) buildHandoffPrompt(
 		b.WriteString(integrationHandoff)
 	}
 
-	b.WriteString("For ordinary worker_post messages, set recipients to wake only the next actor. Body @names are plain text.\n")
+	b.WriteString("Use worker_thread to check current routes. Keep private work inside its assigned thread. For ordinary worker_post messages, set recipients to wake only the next actor. Body @names are plain text.\n")
 	b.WriteString(reviewAssignmentHandoff)
 
 	if worker.Round == task.Round || worker.Round <= 0 || task.Round <= 0 {
-		if posts, err := c.store.ListBoardPosts(ctx, task.ID, 0, 0); err == nil {
+		if posts, err := c.store.VisibleBoard(ctx, task.ID, store.BoardQuery{Viewer: worker.ID}); err == nil {
 			writeHandoffBoard(&b, currentRoundPosts(posts), worker)
 		} else {
 			b.WriteString("\nBoard history could not be loaded. Read the board before continuing.\n")
 		}
 	}
 
-	// Include latest diff summary if available.
-	if diff, err := c.worktree.Diff(ctx, ws.RootPath, worktreeHandleFromWorker(worker, ws.RootPath)); err == nil {
-		if diff.Stat != "" || diff.Patch != "" {
+	// A shared diff can contain the other investigators' unpublished answers.
+	communication, commErr := c.store.Threads(ctx, task.ID)
+	if commErr == nil && (!communication.Isolated || worker.WorkspaceScope() == protocol.WorktreeIsolated) {
+		diff, err := c.worktree.Diff(ctx, ws.RootPath, worktreeHandleFromWorker(worker, ws.RootPath))
+		if err == nil && (diff.Stat != "" || diff.Patch != "") {
 			b.WriteString("\nLatest diff summary:\n")
 			if diff.Stat != "" {
 				b.WriteString(truncatePromptBlock(diff.Stat, 1200) + "\n")
@@ -1623,6 +1673,7 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 	b.WriteString("New board messages addressed to you:\n")
 	for _, p := range posts {
 		fmt.Fprintf(&b, "- #%d [%s] from %s", p.Seq, p.Kind, p.AuthorID)
+		writeThreadContext(&b, p)
 		if p.RefSHA != "" {
 			fmt.Fprintf(&b, " (ref_sha=%s)", p.RefSHA)
 		}
@@ -1679,6 +1730,9 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 			}
 		}
 		fmt.Fprintf(&b, "%s\n", p.Body)
+		if p.Evidence != "" && p.Evidence != p.Body {
+			fmt.Fprintf(&b, "  Evidence: %s\n", p.Evidence)
+		}
 	}
 	return b.String()
 }

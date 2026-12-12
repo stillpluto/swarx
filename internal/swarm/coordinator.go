@@ -195,7 +195,6 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		hasVerifier := false
 		for i := range workers {
 			w := &workers[i]
 			if w.VerifiedSHA != "" {
@@ -216,9 +215,6 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 				c.workerPersistedAt[w.ID] = *w.LastActivityAt
 				c.workerTask[w.ID] = task.ID
 				c.mu.Unlock()
-			}
-			if w.Role == protocol.RoleVerifier {
-				hasVerifier = true
 			}
 			switch w.Status {
 			case protocol.WorkerIdle:
@@ -324,7 +320,7 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 				}
 
 			case protocol.PostSubmitVerify:
-				if hasVerifier || !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+				if !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
 					continue
 				}
 				authorName := nonEmpty(p.MetaString("author_worker_name"), p.AuthorID)
@@ -809,7 +805,13 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 		workerStates = append(workerStates, state)
 	}
 
+	communication, err := c.store.Threads(ctx, taskID)
+	if err != nil {
+		return protocol.TaskSnapshot{}, err
+	}
 	return protocol.TaskSnapshot{
+		Isolated:           communication.Isolated,
+		Threads:            communication.Threads,
 		Task:               task,
 		Workspace:          ws,
 		Workers:            workers,
@@ -1057,32 +1059,40 @@ func (c *Coordinator) CancelTask(ctx context.Context, taskID string, req protoco
 // --- Board, Inbox, Cursor & Wait ---
 
 func (c *Coordinator) ListBoard(ctx context.Context, taskID string, sinceSeq int64, limit int, memberID string) (protocol.ListBoardResponse, error) {
-	return c.readBoard(ctx, taskID, memberID, func() ([]protocol.BoardPost, error) {
-		return c.store.ListBoardPosts(ctx, taskID, sinceSeq, limit)
-	})
+	return c.ReadBoard(ctx, taskID, memberID, "", sinceSeq, limit, nil)
 }
 
-// ListBoardBySeqs returns board posts matching the requested positive sequence
-// numbers without advancing member_cursors.last_read_seq.
-func (c *Coordinator) ListBoardBySeqs(ctx context.Context, taskID string, seqs []int64, _ string) (protocol.ListBoardResponse, error) {
+func (c *Coordinator) ListBoardBySeqs(ctx context.Context, taskID string, seqs []int64, memberID string) (protocol.ListBoardResponse, error) {
 	if len(seqs) == 0 {
 		return protocol.ListBoardResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "seqs must not be empty")
 	}
+	return c.ReadBoard(ctx, taskID, memberID, "", 0, 0, seqs)
+}
+
+// ReadBoard uses the same visibility predicate for incremental reads, named
+// threads and exact references. Only unfiltered incremental reads move a cursor.
+func (c *Coordinator) ReadBoard(ctx context.Context, taskID, memberID, thread string, sinceSeq int64, limit int, seqs []int64) (protocol.ListBoardResponse, error) {
 	for _, seq := range seqs {
 		if seq <= 0 {
 			return protocol.ListBoardResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "board post seq must be positive, got %d", seq)
 		}
 	}
-	return c.readBoard(ctx, taskID, "", func() ([]protocol.BoardPost, error) {
-		return c.store.ListBoardPostsBySeqs(ctx, taskID, seqs)
-	})
-}
-
-func (c *Coordinator) readBoard(ctx context.Context, taskID, markReadFor string, readPosts func() ([]protocol.BoardPost, error)) (protocol.ListBoardResponse, error) {
-	if _, err := c.store.GetTask(ctx, taskID); err != nil {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
 		return protocol.ListBoardResponse{}, err
 	}
-	posts, err := readPosts()
+	viewer := cmp.Or(memberID, protocol.MemberLead)
+	if memberID != "" && !protocol.IsReservedMemberName(memberID) {
+		w, err := c.resolveTargetWorker(ctx, taskID, memberID, "")
+		if err != nil {
+			return protocol.ListBoardResponse{}, err
+		}
+		if w.Round != task.Round {
+			return protocol.ListBoardResponse{}, protocol.NewError(protocol.ErrForbidden, "worker belongs to a previous round")
+		}
+		viewer, memberID = w.ID, w.Name
+	}
+	posts, err := c.store.VisibleBoard(ctx, taskID, store.BoardQuery{Viewer: viewer, Thread: thread, Since: sinceSeq, Limit: limit, Seqs: seqs})
 	if err != nil {
 		return protocol.ListBoardResponse{}, err
 	}
@@ -1090,9 +1100,13 @@ func (c *Coordinator) readBoard(ctx context.Context, taskID, markReadFor string,
 	if err != nil {
 		return protocol.ListBoardResponse{}, err
 	}
-	if markReadFor != "" && len(posts) > 0 {
-		memberID := c.canonicalMemberID(ctx, taskID, markReadFor)
-		_, _ = c.store.MarkRead(ctx, taskID, memberID, posts[len(posts)-1].Seq)
+	if err := c.store.RecordThreadAccess(ctx, taskID, viewer, "read", posts); err != nil {
+		return protocol.ListBoardResponse{}, err
+	}
+	if memberID != "" && len(posts) > 0 && thread == "" && len(seqs) == 0 {
+		if _, err := c.store.MarkRead(ctx, taskID, memberID, posts[len(posts)-1].Seq); err != nil {
+			return protocol.ListBoardResponse{}, err
+		}
 	}
 	if posts == nil {
 		posts = []protocol.BoardPost{}
@@ -1101,6 +1115,16 @@ func (c *Coordinator) readBoard(ctx context.Context, taskID, markReadFor string,
 }
 
 func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (protocol.PostMessageResponse, error) {
+	if req.Thread != "" {
+		req.Thread = strings.TrimSpace(req.Thread)
+		if req.Thread == "" {
+			return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "thread name must not be blank")
+		}
+		return c.postToThread(ctx, taskID, req)
+	}
+	if req.Content != "" || req.Evidence != "" || len(req.Cites) > 0 {
+		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "content, evidence and cites require a named thread")
+	}
 	if req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
 		return c.postReviewReport(ctx, taskID, req)
 	}
@@ -1112,7 +1136,14 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	if author == "" {
 		author = protocol.MemberLead
 	} else {
-		author = c.canonicalMemberID(ctx, taskID, author)
+		if w, werr := c.store.GetWorker(ctx, author); werr == nil {
+			if w.TaskID != taskID || w.Round != task.Round {
+				return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrForbidden, "author is not a member of this round")
+			}
+			author = w.Name
+		} else if !protocol.IsCode(werr, protocol.ErrNotFound) {
+			return protocol.PostMessageResponse{}, werr
+		}
 	}
 	kind := req.Kind
 	if kind == "" {
@@ -1147,6 +1178,12 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 		return protocol.PostMessageResponse{}, err
 	}
 
+	c.notifyBoardPost(ctx, taskID, post)
+	return protocol.PostMessageResponse{Post: post}, nil
+}
+
+func (c *Coordinator) notifyBoardPost(ctx context.Context, taskID string, post protocol.BoardPost) {
+	author, kind := post.AuthorID, post.Kind
 	authorWorkerID := ""
 	if author != protocol.MemberLead && author != protocol.MemberUser && author != protocol.MemberMonitor {
 		if w, werr := c.store.GetWorkerByName(ctx, taskID, post.AuthorID); werr == nil {
@@ -1166,8 +1203,6 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 		hasDirectRecipient(post.Recipients, protocol.MemberLead) {
 		c.publishWaitEvent(ctx, boardMessageWaitEvent(post, authorWorkerID))
 	}
-
-	return protocol.PostMessageResponse{Post: post}, nil
 }
 
 func (c *Coordinator) appendOrdinaryBoardMessage(ctx context.Context, task protocol.Task, post protocol.BoardPost) (protocol.BoardPost, error) {
@@ -1191,7 +1226,7 @@ func (c *Coordinator) appendOrdinaryBoardMessage(ctx context.Context, task proto
 			return protocol.BoardPost{}, err
 		}
 	}
-	return c.store.AppendBoardPost(ctx, post)
+	return c.store.AppendRoundPost(ctx, post, round)
 }
 
 func (c *Coordinator) Inbox(ctx context.Context, taskID, memberID string) (protocol.InboxResponse, error) {
@@ -1440,11 +1475,33 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 }
 
 func (c *Coordinator) GetDiff(ctx context.Context, taskID, workerID, workerName string) (protocol.DiffResponse, error) {
-	_, ws, err := c.loadTaskWorkspace(ctx, taskID)
+	return c.DiffForMember(ctx, taskID, "", workerID, workerName)
+}
+
+// Foreground inspection includes history. A worker can inspect only this
+// round, and in an isolated round only its own independent worktree.
+func (c *Coordinator) DiffForMember(ctx context.Context, taskID, actor, workerID, workerName string) (protocol.DiffResponse, error) {
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.DiffResponse{}, err
 	}
-
+	if actor != "" {
+		state, err := c.store.Threads(ctx, taskID)
+		if err != nil {
+			return protocol.DiffResponse{}, err
+		}
+		if state.Isolated {
+			w, err := c.store.GetWorker(ctx, actor)
+			if err != nil {
+				return protocol.DiffResponse{}, err
+			}
+			if w.TaskID != taskID || w.Round != state.Round || w.WorkspaceScope() != protocol.WorktreeIsolated ||
+				(workerID != "" && workerID != actor && workerID != w.Name) || (workerName != "" && workerName != w.Name) {
+				return protocol.DiffResponse{}, protocol.NewError(protocol.ErrForbidden, "in an isolated round worker_diff is limited to your own independent worktree")
+			}
+			workerID, workerName = actor, ""
+		}
+	}
 	var workers []protocol.Worker
 	if workerID != "" || workerName != "" {
 		w, err := c.resolveTargetWorker(ctx, taskID, workerID, workerName)
@@ -1456,6 +1513,12 @@ func (c *Coordinator) GetDiff(ctx context.Context, taskID, workerID, workerName 
 		workers, err = c.store.ListWorkers(ctx, taskID)
 		if err != nil {
 			return protocol.DiffResponse{}, err
+		}
+	}
+	if actor != "" {
+		workers = currentRoundWorkers(task.Round, workers)
+		if len(workers) == 0 {
+			return protocol.DiffResponse{}, protocol.NewError(protocol.ErrForbidden, "worker_diff cannot inspect previous rounds")
 		}
 	}
 

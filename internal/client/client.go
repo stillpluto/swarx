@@ -341,12 +341,21 @@ type ListBoardOptions struct {
 	Limit    int
 	MemberID string
 	Seqs     []int64
+	Thread   string
 }
 
 // ListBoard returns ordered append-only board posts for a task.
 func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOptions) (*protocol.ListBoardResponse, error) {
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
+	}
+	if opts.Thread != "" {
+		if err := requireID("thread", opts.Thread); err != nil {
+			return nil, err
+		}
+		if err := c.requireThreads(ctx); err != nil {
+			return nil, err
+		}
 	}
 	var seqs string
 	if len(opts.Seqs) > 0 {
@@ -361,6 +370,7 @@ func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOpt
 		"limit", posInt64(int64(opts.Limit)),
 		"member_id", opts.MemberID,
 		"seqs", seqs,
+		"thread", opts.Thread,
 	)
 	return requestJSON[protocol.ListBoardResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "board"), q, nil)
 }
@@ -370,6 +380,16 @@ func (c *Client) PostMessage(ctx context.Context, taskID string, req protocol.Po
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
+	if req.Thread != "" || req.Content != "" || req.Evidence != "" || len(req.Cites) > 0 {
+		if req.Thread != "" {
+			if err := requireID("thread", req.Thread); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.requireThreads(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if req.Kind == protocol.PostAssignment || req.Kind == protocol.PostReviewPass || req.Kind == protocol.PostReviewFail ||
 		req.AssignmentType != "" || req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
 		review := req.AssignmentType == protocol.AssignmentReview || req.AssignmentSeq != 0 || req.ReviewSeq != 0 || req.Result != ""
@@ -378,6 +398,17 @@ func (c *Client) PostMessage(ctx context.Context, taskID string, req protocol.Po
 		}
 	}
 	return requestJSON[protocol.PostMessageResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "board"), nil, req)
+}
+
+// Thread lists or updates the task's communication threads.
+func (c *Client) Thread(ctx context.Context, taskID string, req protocol.ThreadRequest) (*protocol.ThreadResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	if err := c.requireThreads(ctx); err != nil {
+		return nil, err
+	}
+	return requestJSON[protocol.ThreadResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "threads"), nil, req)
 }
 
 // Inbox fetches unread/actionable posts, pending permissions, and waiting merges
@@ -766,6 +797,16 @@ func (c *Client) requireAssignmentWorkflow(ctx context.Context, review bool) err
 		}
 		if review && !health.ReviewCheckpointSupported {
 			return protocol.NewError(protocol.ErrConflict, "running swarxd cannot bind reviews to a version before work starts; restart the updated daemon after active sessions finish and retry")
+		}
+		return nil
+	})
+}
+
+// Older daemons ignore thread fields and filters, which could expose private posts.
+func (c *Client) requireThreads(ctx context.Context) error {
+	return c.requireHealth(ctx, func(health protocol.HealthResponse) error {
+		if !health.ThreadsSupported {
+			return protocol.NewError(protocol.ErrConflict, "running swarxd does not support communication threads. Restart the updated daemon after active sessions finish and retry")
 		}
 		return nil
 	})

@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>通信通路与独立调查 · 离线验收说明</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family:
+          system-ui,
+          -apple-system,
+          "PingFang SC",
+          sans-serif;
+        color: #1d2935;
+        background: #f5f7f6;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      main {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 38px 32px 60px;
+      }
+      h1 {
+        font-size: 29px;
+        letter-spacing: -0.03em;
+        margin: 0 0 8px;
+      }
+      h2 {
+        font-size: 21px;
+        margin: 0 0 10px;
+      }
+      p {
+        line-height: 1.65;
+        margin: 7px 0;
+      }
+      .intro {
+        max-width: 850px;
+        color: #51606c;
+      }
+      section {
+        margin-top: 25px;
+        background: #fff;
+        border: 1px solid #dce3e0;
+        border-radius: 12px;
+        padding: 22px 25px;
+      }
+      .eyebrow {
+        font-size: 12px;
+        letter-spacing: 0.09em;
+        color: #487261;
+        font-weight: 700;
+        margin-bottom: 6px;
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 24px;
+        align-items: start;
+      }
+      label {
+        display: block;
+        font-weight: 650;
+        font-size: 14px;
+        margin: 12px 0 6px;
+      }
+      select,
+      button {
+        font: inherit;
+        color: inherit;
+      }
+      select {
+        width: 100%;
+        padding: 9px;
+        border: 1px solid #b9c8c0;
+        background: white;
+        border-radius: 6px;
+      }
+      .graph {
+        background: #f4f8f5;
+        border: 1px solid #e0ebe4;
+        border-radius: 8px;
+        min-height: 260px;
+      }
+      svg {
+        display: block;
+        width: 100%;
+        height: 260px;
+      }
+      .key {
+        font-size: 13px;
+        color: #53656a;
+      }
+      .detail {
+        font-size: 15px;
+      }
+      .detail strong {
+        color: #176846;
+      }
+      .stages {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 15px 0;
+      }
+      button {
+        padding: 8px 13px;
+        border: 1px solid #bbc9c2;
+        background: #fff;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      button[aria-pressed="true"] {
+        background: #176846;
+        border-color: #176846;
+        color: #fff;
+      }
+      button:focus-visible,
+      select:focus-visible {
+        outline: 3px solid #dfa640;
+        outline-offset: 2px;
+      }
+      .timeline {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 8px;
+        margin: 12px 0 17px;
+      }
+      .event {
+        padding: 10px;
+        background: #f3f5f4;
+        border-radius: 6px;
+        font-size: 13px;
+        color: #60706b;
+        line-height: 1.45;
+      }
+      .event.active {
+        background: #dff1e6;
+        color: #174c34;
+      }
+      .event b {
+        display: block;
+        color: inherit;
+        font-size: 15px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 14px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 10px 9px;
+        border-bottom: 1px solid #e5ebe7;
+        vertical-align: top;
+      }
+      th {
+        color: #52635b;
+        font-weight: 600;
+      }
+      .yes {
+        color: #166b44;
+        font-weight: 650;
+      }
+      .no {
+        color: #8c4c3c;
+      }
+      .note {
+        padding: 12px 14px;
+        background: #f4f6f4;
+        border-left: 3px solid #91b5a0;
+        font-size: 14px;
+        margin-top: 15px;
+      }
+      .small {
+        font-size: 13px;
+        color: #5b6b65;
+      }
+      a {
+        color: #176846;
+      }
+      code {
+        font-size: 0.93em;
+        background: #f0f3f1;
+        padding: 1px 4px;
+        border-radius: 3px;
+      }
+      footer {
+        margin-top: 20px;
+        color: #67756d;
+        font-size: 13px;
+        line-height: 1.7;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="eyebrow">SWARX · 离线说明</div>
+      <h1>谁能读到哪条消息？</h1>
+      <p class="intro">
+        先比较谁可能直接传递信息，再看一次独立调查中，原稿和证据何时对谁可见。下图是固定成员与配置的示意。它不连接运行中的任务，也不证明消息已经投递、读取或采纳。
+      </p>
+      <section aria-labelledby="top-title">
+        <div class="eyebrow">01 / 逻辑通路</div>
+        <h2 id="top-title">同一组成员，不同连接方式</h2>
+        <div class="layout">
+          <div>
+            <label for="topology">选择拓扑示例</label
+            ><select id="topology">
+              <option value="star">星型 · Star</option>
+              <option value="peer">固定双人 · Peer</option>
+              <option value="mesh">组内共享 · Mesh</option>
+              <option value="custom">自定义读写 · Custom</option>
+              <option value="pipeline">流水线 · Pipeline</option>
+            </select>
+            <p id="top-desc" class="detail" aria-live="polite"></p>
+            <p class="key">
+              箭头表示本配置允许的直接发布 →
+              读取关系。双向关系画成两条箭头。负责人始终可审计帖子，审计权限未画为通信箭头。
+            </p>
+          </div>
+          <div class="graph">
+            <svg id="graph" viewBox="0 0 480 260" role="img" aria-labelledby="graph-title">
+              <title id="graph-title">拓扑示意图</title>
+              <defs>
+                <marker
+                  id="arrow"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="#287957" />
+                </marker>
+              </defs>
+              <g id="edges"></g>
+              <g id="nodes"></g>
+            </svg>
+          </div>
+        </div>
+        <div class="note">
+          读写名单决定消息能发给谁，订阅决定哪些更新会主动通知。需要分组时，每组建一个共享主题。
+          例如，接口变更由 A 发布，B 和 C 都可以查看，B 订阅证据，C 按需读取。
+        </div>
+      </section>
+      <section aria-labelledby="case-title">
+        <div class="eyebrow">02 / 固定验收案例</div>
+        <h2 id="case-title">先冻结两份调查，再共享证据</h2>
+        <p>
+          A（writer）与 B（reader）在隔离任务中使用 <code>mesh + barrier + evidence</code>。C
+          是主题外观察者。B 订阅 evidence。序号是此测试案例中的记录顺序，其他任务的编号各不相同。
+        </p>
+        <div class="stages" role="group" aria-label="选择调查阶段">
+          <button type="button" data-stage="0" aria-pressed="true">① A 提交后</button
+          ><button type="button" data-stage="1" aria-pressed="false">② B 游标前移</button
+          ><button type="button" data-stage="2" aria-pressed="false">③ B 提交并公开</button>
+        </div>
+        <div class="timeline" aria-label="事件顺序">
+          <div class="event" data-at="0"><b>#5</b>A 的冻结原稿</div>
+          <div class="event" data-at="1"><b>#6</b>给 B 的消息，游标前移</div>
+          <div class="event" data-at="2"><b>#7</b>B 的冻结原稿</div>
+          <div class="event" data-at="2"><b>#8</b>A 的证据副本</div>
+          <div class="event" data-at="2"><b>#9</b>B 的证据副本</div>
+        </div>
+        <p id="stage-desc" aria-live="polite"></p>
+        <table>
+          <thead>
+            <tr>
+              <th>读取者</th>
+              <th>A 原稿 #5</th>
+              <th>B 原稿 #7</th>
+              <th>证据副本 #8 / #9</th>
+            </tr>
+          </thead>
+          <tbody id="visibility"></tbody>
+        </table>
+        <p class="small">
+          “可见”表示在该阶段有读取权限。作者可读自己的原稿。公开的是新追加的副本，原稿受众没有扩大。证据字段可能包含判断，字段名本身不能保证盲审。
+        </p>
+        <div class="note">
+          <strong>测试观察　</strong>B 的游标先越过 #5 到 #6。屏障完成后，增量读取仍能发现新追加的 #8、#9。B
+          订阅后收到 A 的证据 #8，审计记录了 B 对 #8 的读取。C
+          不能发现或读取该主题。负责人可读取原稿及其元数据与引用，并审计事件。
+        </div>
+      </section>
+      <section>
+        <div class="eyebrow">03 / 边界与复验</div>
+        <h2>从图回到真实运行</h2>
+        <p>
+          主题权限只约束受管消息。文件、代码、产物或负责人转述仍可能间接传播信息。发布产物时可用
+          <code>artifact</code> 和 <code>ref_sha</code> 标明内容与版本。订阅不会扩大执行、审批或合入权限。更换拓扑无法抹去成员已读过的上下文，恢复盲审需要新的干净上下文。
+        </p>
+        <p>
+          真实验收应分别检查发布、路由、读取与引用，并核对版本和实际受众。本页是解释用的固定示例。对应的自动化验收入口为
+          <code
+            >CGO_ENABLED=0 go test ./internal/daemon -run '^TestDaemonThreadsIndependentInvestigation$'
+            -count=1</code
+          >。
+        </p>
+      </section>
+      <footer>
+        相关材料　<a href="communication-results.md">实测结论</a> ·
+        <a href="agent-communication.md">通信设计讨论</a> ·
+        <a href="../internal/swarm/topology.go">拓扑展开</a> ·
+        <a href="../internal/swarm/thread_messages.go">发布与公开逻辑</a> ·
+        <a href="../internal/daemon/threads_test.go">独立调查测试</a>
+      </footer>
+    </main>
+    <script>
+      const star = { L: [240, 45], A: [80, 192], B: [240, 192], C: [400, 192] };
+      const triangle = { A: [240, 46], B: [85, 202], C: [395, 202] };
+      const line = { A: [75, 130], B: [240, 130], C: [405, 130] };
+      const pairs = (arr) =>
+        arr.flatMap(([a, b]) => [
+          [a, b],
+          [b, a],
+        ]);
+      const configs = {
+        star: {
+          edges: pairs([
+            ["L", "A"],
+            ["L", "B"],
+            ["L", "C"],
+          ]),
+          desc: "<strong>每个成员与负责人双向通信。</strong>A、B、C 之间没有直接通路。负责人可以转述。",
+        },
+        peer: { edges: pairs([["A", "B"]]), desc: "<strong>A 与 B 两人双向通信。</strong>C 不在此主题中。" },
+        mesh: {
+          edges: pairs([
+            ["A", "B"],
+            ["A", "C"],
+            ["B", "C"],
+          ]),
+          desc: "<strong>A、B、C 共享读写主题。</strong>任意两人有直接通路。这并不表示每人都实际读取。",
+        },
+        custom: {
+          edges: [
+            ["A", "B"],
+            ["A", "C"],
+          ],
+          desc: "<strong>A 发布，B 与 C 有读取权限。</strong>B 订阅证据，C 按需拉取。点名有权读取的成员也会唤醒对方。",
+        },
+        pipeline: {
+          edges: [
+            ["A", "B"],
+            ["B", "C"],
+          ],
+          desc: "<strong>成员顺序为 A → B → C。</strong>每条相邻链接是一个单向主题。逆向反馈需另设通路。",
+        },
+      };
+      const ns = "http://www.w3.org/2000/svg";
+      function el(name, attrs) {
+        const x = document.createElementNS(ns, name);
+        for (const [k, v] of Object.entries(attrs)) x.setAttribute(k, v);
+        return x;
+      }
+      function draw() {
+        const key = document.querySelector("#topology").value,
+          positions = key === "star" ? star : ["peer", "pipeline"].includes(key) ? line : triangle,
+          c = configs[key],
+          edges = document.querySelector("#edges"),
+          nodes = document.querySelector("#nodes");
+        edges.replaceChildren();
+        nodes.replaceChildren();
+        document.querySelector("#top-desc").innerHTML = c.desc;
+        for (const [a, b] of c.edges) {
+          const [x1, y1] = positions[a],
+            [x2, y2] = positions[b],
+            dx = x2 - x1,
+            dy = y2 - y1,
+            len = Math.hypot(dx, dy),
+            ux = dx / len,
+            uy = dy / len,
+            ox = -uy * 7,
+            oy = ux * 7;
+          edges.append(
+            el("line", {
+              x1: x1 + ux * 26 + ox,
+              y1: y1 + uy * 26 + oy,
+              x2: x2 - ux * 30 + ox,
+              y2: y2 - uy * 30 + oy,
+              stroke: "#287957",
+              "stroke-width": "2",
+              "marker-end": "url(#arrow)",
+            }),
+          );
+        }
+        for (const [id, [x, y]] of Object.entries(positions)) {
+          if (id === "L" && key !== "star") continue;
+          nodes.append(
+            el("circle", {
+              cx: x,
+              cy: y,
+              r: "23",
+              fill: id === "L" ? "#dfece4" : "#fff",
+              stroke: "#52876a",
+              "stroke-width": "2",
+            }),
+          );
+          const t = el("text", {
+            x,
+            y: y + 5,
+            "text-anchor": "middle",
+            fill: "#234936",
+            "font-size": id === "L" ? "12" : "16",
+            "font-weight": "700",
+          });
+          t.textContent = id === "L" ? "负责人" : id;
+          nodes.append(t);
+        }
+      }
+      const stages = [
+        {
+          desc: "A 提交并冻结 #5。B 尚未提交，屏障未打开。",
+          rows: [
+            ["A", "可见", "尚未产生", "尚未产生"],
+            ["B", "不可见", "尚未产生", "尚未产生"],
+            ["C", "不可见", "尚未产生", "尚未产生"],
+            ["负责人", "可见", "尚未产生", "尚未产生"],
+          ],
+        },
+        {
+          desc: "负责人向 B 发送 #6，B 的已读游标前移到 #6。A 的 #5 仍对 B 隐藏。",
+          rows: [
+            ["A", "可见", "尚未产生", "尚未产生"],
+            ["B", "不可见", "尚未产生", "尚未产生"],
+            ["C", "不可见", "尚未产生", "尚未产生"],
+            ["负责人", "可见", "尚未产生", "尚未产生"],
+          ],
+        },
+        {
+          desc: "B 提交 #7 后屏障打开，系统追加 #8、#9。B 的订阅触发了 #8 的通知。",
+          rows: [
+            ["A", "可见", "不可见", "可见 / 可见"],
+            ["B", "不可见", "可见", "可见 / 可见"],
+            ["C", "不可见", "不可见", "不可见 / 不可见"],
+            ["负责人", "可见", "可见", "可见 / 可见"],
+          ],
+        },
+      ];
+      function showStage(i) {
+        const s = stages[i];
+        document.querySelector("#stage-desc").textContent = s.desc;
+        document
+          .querySelectorAll("[data-stage]")
+          .forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.stage === i)));
+        document
+          .querySelectorAll("[data-at]")
+          .forEach((e) => e.classList.toggle("active", +e.dataset.at <= i));
+        const tbody = document.querySelector("#visibility");
+        tbody.replaceChildren();
+        for (const row of s.rows) {
+          const tr = document.createElement("tr");
+          row.forEach((v, j) => {
+            const cell = document.createElement(j ? "td" : "th");
+            cell.textContent = v;
+            if (j) cell.className = v.startsWith("不可见") ? "no" : v.startsWith("可见") ? "yes" : "";
+            tr.append(cell);
+          });
+          tbody.append(tr);
+        }
+      }
+      document.querySelector("#topology").addEventListener("change", draw);
+      document
+        .querySelectorAll("[data-stage]")
+        .forEach((b) => b.addEventListener("click", () => showStage(+b.dataset.stage)));
+      draw();
+      showStage(0);
+    </script>
+  </body>
+</html>

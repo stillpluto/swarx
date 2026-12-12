@@ -205,6 +205,27 @@ func TestOlderDaemonCompatibilityRejections(t *testing.T) {
 				return err
 			},
 		},
+		{
+			name: "thread post on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "does not support communication threads",
+			call: func(ctx context.Context, c *Client) error {
+				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{Thread: "blind", Body: "first-round hypothesis"})
+				return err
+			},
+		},
+		{
+			name: "thread board filter on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "does not support communication threads",
+			call: func(ctx context.Context, c *Client) error {
+				_, err := c.ListBoard(ctx, "task-1", ListBoardOptions{Thread: "blind"})
+				return err
+			},
+		},
+		{
+			name: "isolation on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "does not support communication threads",
+			call: func(ctx context.Context, c *Client) error {
+				_, err := c.Thread(ctx, "task-1", protocol.ThreadRequest{Action: "isolate"})
+				return err
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -231,6 +252,36 @@ func TestOlderDaemonCompatibilityRejections(t *testing.T) {
 	testutil.NoError(t, err, "ordinary PostMessage")
 	_, err = cli.SubmitVerify(t.Context(), "task-1", protocol.SubmitVerifyRequest{Summary: "Unassigned"})
 	testutil.NoError(t, err, "unassigned SubmitVerify")
+}
+
+func TestThreadWireContract(t *testing.T) {
+	supported := wireExchange{line: "GET /v1/health", response: `{"status":"ok","threads_supported":true}`}
+	cli := startWireClient(t, Options{WorkerID: "w-1", WorkerToken: "worker-tok"},
+		supported,
+		wireExchange{line: "POST /v1/tasks/t-1/threads", request: `{}`, response: `{"isolated":true,"threads":[{"name":"blind"}]}`},
+		supported,
+		wireExchange{line: "POST /v1/tasks/t-1/board", status: http.StatusCreated,
+			request:  `{"author_id":"w-1","kind":"progress","thread":"blind","body":"candidate","content":"hypothesis","evidence":"reproduction","cites":[2,4]}`,
+			response: `{"post":{"seq":5,"thread":"blind"}}`},
+		supported,
+		wireExchange{line: "GET /v1/tasks/t-1/board?member_id=w-1&seqs=5&thread=blind",
+			response: `{"task_id":"t-1","posts":[{"seq":5,"thread":"blind","body":"candidate"}]}`},
+	)
+	threads, err := cli.Thread(t.Context(), "t-1", protocol.ThreadRequest{})
+	if err != nil || !threads.Isolated || len(threads.Threads) != 1 || threads.Threads[0].Name != "blind" {
+		t.Fatalf("unexpected default thread list: %+v err=%v", threads, err)
+	}
+	post, err := cli.PostMessage(t.Context(), "t-1", protocol.PostMessageRequest{
+		AuthorID: "w-1", Kind: protocol.PostProgress, Thread: "blind", Body: "candidate",
+		Content: "hypothesis", Evidence: "reproduction", Cites: []int64{2, 4},
+	})
+	if err != nil || post.Post.Seq != 5 || post.Post.Thread != "blind" {
+		t.Fatalf("unexpected thread post: %+v err=%v", post, err)
+	}
+	board, err := cli.ListBoard(t.Context(), "t-1", ListBoardOptions{MemberID: "w-1", Thread: "blind", Seqs: []int64{5}})
+	if err != nil || len(board.Posts) != 1 || board.Posts[0].Body != "candidate" {
+		t.Fatalf("unexpected thread board: %+v err=%v", board, err)
+	}
 }
 
 func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {

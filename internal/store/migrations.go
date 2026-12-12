@@ -154,6 +154,35 @@ CREATE TABLE IF NOT EXISTS model_catalogs (
 );
 `,
 	},
+	{
+		version: 2,
+		name:    "round_threads",
+		sql: `
+ALTER TABLE board_posts ADD COLUMN message_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE board_posts ADD COLUMN audience_json TEXT NOT NULL DEFAULT 'null';
+
+CREATE TABLE thread_rounds (
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	round INTEGER NOT NULL,
+	isolated INTEGER NOT NULL,
+	threads_json TEXT NOT NULL,
+	PRIMARY KEY(task_id, round)
+);
+
+CREATE TABLE thread_activity (
+	id INTEGER PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	round INTEGER NOT NULL,
+	thread TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	source_seq INTEGER NOT NULL,
+	member TEXT NOT NULL,
+	action TEXT NOT NULL,
+	at TEXT NOT NULL
+);
+CREATE INDEX idx_thread_activity_task ON thread_activity(task_id, id);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

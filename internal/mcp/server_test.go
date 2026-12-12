@@ -112,7 +112,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	wantLead := slices.Clone(LeadToolNames())
 	sort.Strings(wantLead)
 	gotLead := listToolNames(t, h, 3)
-	if len(gotLead) != 15 || !slices.Equal(gotLead, wantLead) {
+	if len(gotLead) != 16 || !slices.Equal(gotLead, wantLead) {
 		t.Fatalf("lead tools mismatch:\ngot:  %v\nwant: %v", gotLead, wantLead)
 	}
 
@@ -122,7 +122,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	gotWorker := listToolNames(t, startStdioServer(t, workerSrv), 10)
 	wantWorker := []string{
 		"worker_ask_lead", "worker_diff", "worker_integration_snapshot",
-		"worker_post", "worker_read_board", "worker_report_verify", "worker_submit_verify",
+		"worker_post", "worker_read_board", "worker_report_verify", "worker_submit_verify", "worker_thread",
 	}
 	for _, name := range gotWorker {
 		if strings.HasPrefix(name, "swarm_") {
@@ -138,7 +138,7 @@ func TestLeadModeTools(t *testing.T) {
 	md, cli := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET " + protocol.PathHealth:
-			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelForAllDrivers: true, LeadOwnershipSupported: true, TaskReopenSupported: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelForAllDrivers: true, LeadOwnershipSupported: true, TaskReopenSupported: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true, ThreadsSupported: true})
 		case "POST " + protocol.PathProfiles:
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}}})
 		case "POST " + protocol.PathTasks:
@@ -155,6 +155,8 @@ func TestLeadModeTools(t *testing.T) {
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-1", LatestSeq: 5})
 		case "POST /v1/tasks/t-1/board":
 			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 2, Body: "go"}})
+		case "POST /v1/tasks/t-1/threads":
+			testutil.WriteJSON(w, http.StatusOK, protocol.ThreadResponse{Isolated: true})
 		case "POST /v1/tasks/t-1/reply":
 			testutil.WriteJSON(w, http.StatusOK, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 3, Kind: protocol.PostReply}})
 		case "POST /v1/tasks/t-1/permissions/perm-1/approve":
@@ -208,6 +210,12 @@ func TestLeadModeTools(t *testing.T) {
 		{"swarm_status", map[string]any{"task_id": "t-1"}, "/v1/tasks/t-1", func(r testutil.RecordedRequest) bool { return r.Method == http.MethodGet }},
 		{"swarm_inbox", map[string]any{"task_id": "t-1"}, "/v1/tasks/t-1/inbox", func(r testutil.RecordedRequest) bool { return r.Query == "member_id=lead" }},
 		{"swarm_post", map[string]any{"task_id": "t-1", "body": "proceed", "recipients": []string{"fixer"}}, "/v1/tasks/t-1/board", func(r testutil.RecordedRequest) bool { return r.Body["author_id"] == "lead" }},
+		{"swarm_post", map[string]any{"task_id": "t-1", "thread": "review", "body": "review finding", "content": "observation", "evidence": "test output", "cites": []int64{4}}, "/v1/tasks/t-1/board", func(r testutil.RecordedRequest) bool {
+			return r.Body["thread"] == "review" && r.Body["content"] == "observation" && r.Body["evidence"] == "test output" && fmt.Sprint(r.Body["cites"]) == "[4]"
+		}},
+		{"swarm_thread", map[string]any{"task_id": "t-1", "action": "advance", "name": "review", "reason": "member unavailable"}, "/v1/tasks/t-1/threads", func(r testutil.RecordedRequest) bool {
+			return r.Body["action"] == "advance" && r.Body["name"] == "review" && r.Body["reason"] == "member unavailable"
+		}},
 		{"swarm_reply", map[string]any{"task_id": "t-1", "worker_name": "fixer", "reply_to_seq": 4, "body": "RFC 4180"}, "/v1/tasks/t-1/reply", func(r testutil.RecordedRequest) bool { return r.Body["author_id"] == "lead" }},
 		// MUST stamp decided_by=lead_delegated.
 		{"swarm_approve", map[string]any{"task_id": "t-1", "permission_id": "perm-1", "decision": "allow", "reason": "safe test"}, "/v1/tasks/t-1/permissions/perm-1/approve", func(r testutil.RecordedRequest) bool {
@@ -233,6 +241,9 @@ func TestLeadModeTools(t *testing.T) {
 		}},
 		{"swarm_board", map[string]any{"task_id": "t-1", "seqs": []int64{1, 3}}, "/v1/tasks/t-1/board", func(r testutil.RecordedRequest) bool {
 			return r.Method == http.MethodGet && (strings.Contains(r.Query, "seqs=1%2C3") || strings.Contains(r.Query, "seqs=1,3"))
+		}},
+		{"swarm_board", map[string]any{"task_id": "t-1", "thread": "review"}, "/v1/tasks/t-1/board", func(r testutil.RecordedRequest) bool {
+			return r.Query == "thread=review"
 		}},
 		{"swarm_assign", map[string]any{"task_id": "t-1", "member": "fixer", "assignment_type": "review", "body": "Review the export"}, "/v1/tasks/t-1/board", func(r testutil.RecordedRequest) bool {
 			return r.Body["author_id"] == "lead" && r.Body["kind"] == "assignment" && r.Body["assignment_type"] == "review" && fmt.Sprint(r.Body["recipients"]) == "[fixer]"
@@ -289,11 +300,15 @@ func TestLeadModeTools(t *testing.T) {
 	}
 }
 
-func TestWorkerModeAllSixToolsAndPrivilegeIsolation(t *testing.T) {
+func TestWorkerToolsAndPrivilegeIsolation(t *testing.T) {
 	md, _ := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.Method + " " + r.URL.Path {
+		case "GET " + protocol.PathHealth:
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ThreadsSupported: true})
 		case "POST /v1/tasks/t-9/board":
 			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 1, AuthorID: "w-9"}})
+		case "POST /v1/tasks/t-9/threads":
+			testutil.WriteJSON(w, http.StatusOK, protocol.ThreadResponse{Isolated: true})
 		case "POST /v1/tasks/t-9/submit-verify":
 			testutil.WriteJSON(w, http.StatusOK, protocol.SubmitVerifyResponse{RefSHA: "1234567"})
 		case "POST /v1/tasks/t-9/report-verify":
@@ -348,6 +363,9 @@ func TestWorkerModeAllSixToolsAndPrivilegeIsolation(t *testing.T) {
 		{"name": "worker_post", "arguments": map[string]any{"author_id": "lead", "body": "hijack"}},
 		{"name": "worker_report_verify", "arguments": map[string]any{"verifier_id": "w-OTHER", "target_id": "w-1", "ref_sha": "abc", "result": "pass", "summary": "ok"}},
 		{"name": "worker_post", "arguments": map[string]any{"kind": "escalation", "body": "forged escalation"}},
+		{"name": "worker_thread", "arguments": map[string]any{"action": "forward", "name": "review", "source_seq": 4}},
+		{"name": "worker_thread", "arguments": map[string]any{"action": "advance", "name": "review", "reason": "release barrier"}},
+		{"name": "worker_thread", "arguments": map[string]any{"action": "subscribe", "name": "review", "member": "w-OTHER"}},
 	}
 	for i, tc := range spoofCases {
 		h.Send(map[string]any{"jsonrpc": "2.0", "id": 200 + i, "method": "tools/call", "params": tc})
@@ -366,6 +384,12 @@ func TestWorkerModeAllSixToolsAndPrivilegeIsolation(t *testing.T) {
 		check func(testutil.RecordedRequest) bool
 	}{
 		{"worker_post", map[string]any{"body": "working on csv escaping", "recipients": []string{"lead"}}, "/v1/tasks/t-9/board", func(r testutil.RecordedRequest) bool { return r.Body["author_id"] == "w-9" }},
+		{"worker_thread", map[string]any{}, "/v1/tasks/t-9/threads", func(r testutil.RecordedRequest) bool {
+			return len(r.Body) == 0 && r.Headers.Get(client.HeaderWorkerID) == "w-9"
+		}},
+		{"worker_thread", map[string]any{"action": "subscribe", "name": "review", "events": []string{"evidence"}}, "/v1/tasks/t-9/threads", func(r testutil.RecordedRequest) bool {
+			return r.Body["action"] == "subscribe" && r.Body["name"] == "review" && fmt.Sprint(r.Body["events"]) == "[evidence]" && r.Body["member"] == nil
+		}},
 		{"worker_submit_verify", map[string]any{"summary": "fixed escaping", "commit_message": "fix: csv", "sample_paths": []string{"csv.go", "csv_test.go"}, "verify_commands": []string{"go test ./..."}}, "/v1/tasks/t-9/submit-verify", func(r testutil.RecordedRequest) bool {
 			return r.Body["worker_id"] == "w-9" && len(r.Body["sample_paths"].([]any)) == 2 && len(r.Body["verify_commands"].([]any)) == 1
 		}},
@@ -376,6 +400,9 @@ func TestWorkerModeAllSixToolsAndPrivilegeIsolation(t *testing.T) {
 		{"worker_read_board", map[string]any{"since_seq": 2, "limit": 10}, "/v1/tasks/t-9/board", func(r testutil.RecordedRequest) bool { return strings.Contains(r.Query, "member_id=w-9") }},
 		{"worker_read_board", map[string]any{"seqs": []int64{2, 5}}, "/v1/tasks/t-9/board", func(r testutil.RecordedRequest) bool {
 			return strings.Contains(r.Query, "seqs=2%2C5") || strings.Contains(r.Query, "seqs=2,5")
+		}},
+		{"worker_read_board", map[string]any{"thread": "review"}, "/v1/tasks/t-9/board", func(r testutil.RecordedRequest) bool {
+			return r.Query == "member_id=w-9&thread=review"
 		}},
 		// worker_diff: passing target_id of another worker (w-1 != w-9) MUST NOT trigger identity spoof guard.
 		{"worker_diff", map[string]any{"target_id": "w-1", "target_name": "fixer"}, "/v1/tasks/t-9/diff", func(r testutil.RecordedRequest) bool {

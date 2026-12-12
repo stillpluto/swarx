@@ -58,6 +58,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/inbox", s.taskRoute(false, leadNone, s.handleTaskInbox))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/diff", s.taskRoute(true, leadNone, s.handleTaskDiff))
 
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/threads", s.taskRoute(true, leadNone, s.handleThreads))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/board", s.taskRoute(true, leadBoardGet, s.handleListTaskBoard))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/board", s.taskRoute(true, leadLockAndClaim, serveWorkerTaskPost(s, http.StatusCreated, prepareBoardPost, s.coord.PostMessage)))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/submit-verify", s.taskRoute(true, leadLockAndClaim, serveWorkerTaskPost(s, http.StatusOK, prepareSubmitVerify, s.coord.SubmitVerify)))
@@ -125,7 +126,7 @@ func (s *Server) taskRoute(allowWorker bool, guard leadGuard, fn taskAPIFunc) ht
 				}
 			case leadBoardGet:
 				q := r.URL.Query()
-				if !q.Has("seqs") && q.Get("member_id") != "" {
+				if !q.Has("seqs") && !q.Has("thread") && q.Get("member_id") != "" {
 					unlock := s.lockLead(taskID)
 					defer unlock()
 					if err := s.checkLead(r, taskID, true); err != nil {
@@ -157,6 +158,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		TaskReopenSupported:          true,
 		AssignmentWorkflowSupported:  true,
 		ReviewCheckpointSupported:    true,
+		ThreadsSupported:             true,
 	})
 }
 
@@ -296,12 +298,34 @@ func (s *Server) handleMergeAuthorization(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
+func (s *Server) handleThreads(w http.ResponseWriter, r *http.Request, taskID string) error {
+	var req protocol.ThreadRequest
+	workerID, isWorker, err := s.readTaskPost(r, taskID, &req)
+	if err != nil {
+		return err
+	}
+	if !isWorker && req.Action != "" && req.Action != "list" && req.Action != "audit" {
+		unlock := s.lockLead(taskID)
+		defer unlock()
+		if err := s.checkLead(r, taskID, true); err != nil {
+			return err
+		}
+	}
+	result, err := s.coord.Thread(r.Context(), taskID, workerID, req)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, result)
+	return nil
+}
+
 func (s *Server) handleTaskDiff(w http.ResponseWriter, r *http.Request, taskID string) error {
-	if _, _, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+	actor, _, err := s.authenticateWorkerRequest(r, taskID)
+	if err != nil {
 		return err
 	}
 	q := r.URL.Query()
-	resp, err := s.coord.GetDiff(r.Context(), taskID, strings.TrimSpace(q.Get("worker_id")), strings.TrimSpace(q.Get("worker_name")))
+	resp, err := s.coord.DiffForMember(r.Context(), taskID, actor, strings.TrimSpace(q.Get("worker_id")), strings.TrimSpace(q.Get("worker_name")))
 	if err != nil {
 		return err
 	}
@@ -315,6 +339,10 @@ func (s *Server) handleListTaskBoard(w http.ResponseWriter, r *http.Request, tas
 		return err
 	}
 	q := r.URL.Query()
+	thread := strings.TrimSpace(q.Get("thread"))
+	if q.Has("thread") && thread == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "thread name must not be empty")
+	}
 	memberID := strings.TrimSpace(q.Get("member_id"))
 	if isWorker {
 		memberID = workerID
@@ -327,7 +355,7 @@ func (s *Server) handleListTaskBoard(w http.ResponseWriter, r *http.Request, tas
 		if err != nil {
 			return err
 		}
-		resp, err := s.coord.ListBoardBySeqs(r.Context(), taskID, seqs, memberID)
+		resp, err := s.coord.ReadBoard(r.Context(), taskID, memberID, thread, 0, 0, seqs)
 		if err != nil {
 			return err
 		}
@@ -342,7 +370,7 @@ func (s *Server) handleListTaskBoard(w http.ResponseWriter, r *http.Request, tas
 	if err != nil {
 		return err
 	}
-	resp, err := s.coord.ListBoard(r.Context(), taskID, sinceSeq, int(limit), memberID)
+	resp, err := s.coord.ReadBoard(r.Context(), taskID, memberID, thread, sinceSeq, int(limit), nil)
 	if err != nil {
 		return err
 	}
@@ -401,6 +429,8 @@ func prepareBoardPost(req *protocol.PostMessageRequest, workerID string, isWorke
 		if req.Kind != protocol.PostProgress && req.Kind != protocol.PostReply {
 			return protocol.Errorf(protocol.ErrForbidden, "worker board posts only allow progress or reply kinds, got %q", req.Kind)
 		}
+	} else if req.Thread != "" && req.AuthorID != "" && req.AuthorID != protocol.MemberLead {
+		return protocol.NewError(protocol.ErrForbidden, "use authenticated worker credentials to publish on a worker's thread")
 	} else if req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
 		return protocol.NewError(protocol.ErrForbidden, "review verdicts require authenticated worker credentials")
 	}
@@ -573,6 +603,13 @@ func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (stri
 	}
 	if taskID != "" && w.TaskID != taskID {
 		return "", true, protocol.Errorf(protocol.ErrForbidden, "worker %q is not authorized for task %q", w.ID, taskID)
+	}
+	task, err := s.store.GetTask(r.Context(), w.TaskID)
+	if err != nil {
+		return "", true, err
+	}
+	if task.Round != w.Round {
+		return "", true, protocol.NewError(protocol.ErrForbidden, "worker credentials belong to a previous round")
 	}
 	return w.ID, true, nil
 }

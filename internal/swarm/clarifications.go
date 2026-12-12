@@ -43,6 +43,9 @@ func pendingClarifications(posts []protocol.BoardPost) map[int64]protocol.BoardP
 		case protocol.PostClarification:
 			pending[post.Seq] = post
 		case protocol.PostReply:
+			if post.Thread != "" {
+				continue
+			}
 			if post.AuthorID != protocol.MemberLead && post.AuthorID != protocol.MemberUser {
 				continue
 			}

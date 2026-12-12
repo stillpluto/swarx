@@ -39,6 +39,7 @@ type Backend interface {
 	Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error)
 	Inbox(ctx context.Context, taskID, memberID string) (*protocol.InboxResponse, error)
 	PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error)
+	Thread(ctx context.Context, taskID string, req protocol.ThreadRequest) (*protocol.ThreadResponse, error)
 	Reply(ctx context.Context, taskID string, req protocol.ReplyRequest) (*protocol.PostMessageResponse, error)
 	ApprovePermission(ctx context.Context, taskID, permID string, req protocol.ApprovePermissionRequest) (*protocol.ApprovePermissionResponse, error)
 	Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error)
