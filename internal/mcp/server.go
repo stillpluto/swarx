@@ -71,6 +71,10 @@ type Config struct {
 	ServerName           string
 	ServerVersion        string
 	Stderr               io.Writer
+	// ViewMode controls how a successful create or reopen presents its task.
+	ViewMode string
+	// OpenView presents views outside MCP Apps. A nil callback leaves them unopened.
+	OpenView func(ctx context.Context, taskID, mode string) *protocol.TaskView
 }
 
 type registeredTool struct {
@@ -88,6 +92,10 @@ type Server struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]context.CancelFunc
+
+	taskViewMu sync.Mutex
+	appHost    appHost
+	taskViews  map[string]string // opaque app view ID to task ID, scoped to this MCP connection
 }
 
 // NewServer constructs an MCP Server bound strictly to either ModeLead or ModeWorker.
@@ -129,6 +137,7 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 	switch cfg.Mode {
 	case ModeLead:
 		s.registerLeadTools()
+		s.registerTaskViewReadTool()
 	case ModeWorker:
 		s.registerWorkerTools()
 	}
@@ -137,9 +146,17 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 
 // Tools returns a copy of the tools exposed in the server's active mode.
 func (s *Server) Tools() []Tool {
-	out := make([]Tool, len(s.tools))
-	for i, tool := range s.tools {
-		out[i] = tool.Tool
+	host := s.taskViewHost()
+	out := make([]Tool, 0, len(s.tools))
+	for _, registered := range s.tools {
+		tool := registered.Tool
+		if tool.Name == taskViewReadTool && host == appUnavailable {
+			continue
+		}
+		if host != appUnavailable && (tool.Name == "swarm_create_task" || tool.Name == "swarm_reopen") {
+			tool.Meta = taskViewToolMeta(host)
+		}
+		out = append(out, tool)
 	}
 	return out
 }
@@ -309,8 +326,11 @@ func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
 		}
 		return okResponse(req.ID, InitializeResult{
 			ProtocolVersion: version,
-			Capabilities:    ServerCapabilities{Tools: &ToolsCapability{ListChanged: false}},
-			ServerInfo:      Implementation{Name: s.cfg.ServerName, Version: s.cfg.ServerVersion},
+			Capabilities: ServerCapabilities{
+				Tools:     &ToolsCapability{ListChanged: false},
+				Resources: s.initializeTaskView(params),
+			},
+			ServerInfo: Implementation{Name: s.cfg.ServerName, Version: s.cfg.ServerVersion},
 		}), true
 
 	case "notifications/initialized", "initialized", "ping":
@@ -321,6 +341,9 @@ func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
 
 	case "tools/call":
 		return s.handleToolCall(ctx, req.ID, req.Params), true
+
+	case "resources/list", "resources/read":
+		return s.taskViewResource(req.ID, req.Method, req.Params), true
 
 	default:
 		if strings.HasPrefix(req.Method, "notifications/") {
@@ -352,7 +375,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 	}
 
 	index := slices.IndexFunc(s.tools, func(tool registeredTool) bool { return tool.Name == name })
-	if index < 0 {
+	if index < 0 || (name == taskViewReadTool && s.taskViewHost() == appUnavailable) {
 		return errorResponse(id, CodeMethodNotFound, fmt.Sprintf("unknown tool %q in %s mode", name, s.cfg.Mode), nil)
 	}
 
@@ -376,6 +399,9 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 			return s.forbiddenTool(id, name, forb.Error())
 		}
 		return okResponse(id, toolErrorResult(err))
+	}
+	if response, ok := result.(CallToolResult); ok {
+		return okResponse(id, response)
 	}
 	return okResponse(id, toolJSONResult(result))
 }

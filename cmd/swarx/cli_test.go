@@ -177,6 +177,7 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 }
 
 func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
+	t.Setenv("SWARX_VIEW", "off") // This fake daemon records only task/profile requests.
 	routes := map[string]struct {
 		status int
 		body   any
@@ -408,6 +409,7 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 }
 
 func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
+	t.Setenv("SWARX_VIEW", "off") // This fake daemon records only task/profile requests.
 	var seenPaths []string
 	var createBody map[string]any
 	var postBody protocol.PostMessageRequest

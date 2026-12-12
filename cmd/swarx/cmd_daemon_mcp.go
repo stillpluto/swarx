@@ -105,6 +105,8 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 
 	srv, err := mcp.NewServer(cli, mcp.Config{
 		Mode:                 mode,
+		ViewMode:             a.viewMode,
+		OpenView:             a.openTaskView,
 		TaskID:               taskID,
 		WorkerID:             workerID,
 		WorkerToken:          token,

@@ -74,6 +74,7 @@ type invocation struct {
 	globalOpts
 	name       string
 	connection *client.Client
+	viewMode   string
 }
 
 // Run parses arguments, dispatches the requested subcommand, writes formatted
@@ -139,6 +140,7 @@ var commands = []struct {
 	{"profiles", "Manage member profiles (list | set | allow | validate)", (*invocation).cmdProfiles},
 	{"policy", "Inspect effective default approval and merge policy (show)", (*invocation).cmdPolicy},
 	{"create", "Create a new swarm task (alias: create-task)", (*invocation).cmdCreate},
+	{"view", "Open the read-only view for a single task", (*invocation).cmdView},
 	{"current-model", "Read the model ID of the active foreground turn", (*invocation).cmdCurrentModel},
 	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},
 	{"assign", "Give one existing member an implementation or review assignment", (*invocation).cmdAssign},
@@ -193,6 +195,10 @@ func (a *invocation) newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet("swarx "+name, flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	bindGlobalFlags(fs, &a.globalOpts)
+	switch name {
+	case "create", "reopen", "mcp", "view":
+		fs.StringVar(&a.viewMode, "view", defaultViewMode(), "Task view: auto, panel, browser, or off (default $SWARX_VIEW or auto)")
+	}
 	return fs
 }
 
@@ -202,6 +208,13 @@ func (a *invocation) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
 			return 0, false
 		}
 		return a.fail(protocol.WrapError(protocol.ErrInvalidArgument, "invalid flags", err)), false
+	}
+	if fs.Lookup("view") != nil {
+		switch a.viewMode {
+		case "auto", "panel", "browser", "off":
+		default:
+			return a.failArg("invalid task view mode %q (want auto, panel, browser or off)", a.viewMode), false
+		}
 	}
 	return 0, true
 }

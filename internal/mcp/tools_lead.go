@@ -47,10 +47,17 @@ func (s *Server) registerLeadTools() {
 			return s.backend.ListProfiles(ctx, req)
 		})
 
-	registerTool(s, "swarm_create_task", "Create a task using the workspace policy. Without overrides, delegable permission requests are approved automatically and lead merge is disabled. Only the user can change these settings.",
-		func(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error) {
+	registerTool(s, "swarm_create_task", "Create a task using the workspace policy. Without overrides, delegable permission requests are approved automatically and lead merge is disabled. Only the user can change these settings."+taskViewDescription,
+		func(ctx context.Context, args struct {
+			protocol.CreateTaskRequest
+			taskViewArgs
+		}) (CallToolResult, error) {
+			if err := args.taskViewArgs.validate(); err != nil {
+				return CallToolResult{}, err
+			}
+			req := args.CreateTaskRequest
 			if req.LeadApprovalMode != "" || req.AllowLeadMerge || (req.AllowLeadMergeOverride != nil && *req.AllowLeadMergeOverride) {
-				return nil, protocol.NewError(protocol.ErrForbidden, "foreground lead cannot set lead_approval_mode or allow_lead_merge via MCP; configure default_approval_mode / default_allow_lead_merge in policy.yaml or ask the user to run swarx approve-mode")
+				return CallToolResult{}, protocol.NewError(protocol.ErrForbidden, "foreground lead cannot set lead_approval_mode or allow_lead_merge via MCP; configure default_approval_mode / default_allow_lead_merge in policy.yaml or ask the user to run swarx approve-mode")
 			}
 			if req.WorkspacePath == "" {
 				req.WorkspacePath = s.cfg.DefaultWorkspacePath
@@ -60,18 +67,27 @@ func (s *Server) registerLeadTools() {
 				req.LeadAgent = s.cfg.DefaultLeadAgent
 			}
 			if strings.TrimSpace(req.WorkspacePath) == "" {
-				return nil, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path is required")
+				return CallToolResult{}, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path is required")
 			}
 			if strings.TrimSpace(req.Title) == "" {
-				return nil, protocol.NewError(protocol.ErrInvalidArgument, "title is required")
+				return CallToolResult{}, protocol.NewError(protocol.ErrInvalidArgument, "title is required")
 			}
 			if strings.TrimSpace(req.Goal) == "" {
-				return nil, protocol.NewError(protocol.ErrInvalidArgument, "goal is required")
+				return CallToolResult{}, protocol.NewError(protocol.ErrInvalidArgument, "goal is required")
 			}
 			if req.WorktreeMode != "" && !req.WorktreeMode.Valid() {
-				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree_mode %q", req.WorktreeMode)
+				return CallToolResult{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree_mode %q", req.WorktreeMode)
 			}
-			return s.backend.CreateTask(ctx, req)
+			res, err := s.backend.CreateTask(ctx, req)
+			if err != nil || res == nil {
+				return toolJSONResult(res), err
+			}
+			response := *res
+			view, meta := s.taskView(ctx, response.Task.ID, args.View)
+			response.View = view
+			result := toolJSONResult(response)
+			result.Meta = meta
+			return result, nil
 		})
 
 	registerTaskTool(s, "swarm_spawn", "Spawn a worker with an allowed profile_id or an agent and exact catalog model ID.",
@@ -213,8 +229,25 @@ func (s *Server) registerLeadTools() {
 	registerBackendTaskTool(s, "swarm_complete", "Complete a task after reviewing persisted board evidence. Without an explicit interruption the daemon rejects active workers or unresolved submissions.",
 		Backend.CompleteTask)
 
-	registerBackendTaskTool(s, "swarm_reopen", "Reopen a completed task for a new collaboration round while preserving prior-round history and isolating same-name workers.",
-		Backend.ReopenTask)
+	registerTaskTool(s, "swarm_reopen", "Reopen a completed task for a new collaboration round while preserving prior-round history and isolating same-name workers."+taskViewDescription,
+		func(ctx context.Context, taskID string, args struct {
+			protocol.ReopenTaskRequest
+			taskViewArgs
+		}) (CallToolResult, error) {
+			if err := args.taskViewArgs.validate(); err != nil {
+				return CallToolResult{}, err
+			}
+			res, err := s.backend.ReopenTask(ctx, taskID, args.ReopenTaskRequest)
+			if err != nil || res == nil {
+				return toolJSONResult(res), err
+			}
+			response := *res
+			view, meta := s.taskView(ctx, response.Task.ID, args.View)
+			response.View = view
+			result := toolJSONResult(response)
+			result.Meta = meta
+			return result, nil
+		})
 }
 
 func registerBackendTaskTool[Args, Res any](s *Server, name, description string, fn func(Backend, context.Context, string, Args) (Res, error)) {

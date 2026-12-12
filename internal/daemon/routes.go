@@ -44,6 +44,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET "+protocol.PathTasks, s.userAPI(s.handleListTasks))
 	mux.HandleFunc("POST "+protocol.PathTasks, s.userAPI(s.handleCreateTask))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, leadNone, s.handleGetTask))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/view", s.taskRoute(false, leadNone, s.handleTaskView))
 	mux.HandleFunc("PATCH "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, leadNone, s.handleRenameTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/takeover", s.userAPI(s.handleTakeover))
 

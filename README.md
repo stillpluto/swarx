@@ -58,6 +58,10 @@ Reopen Codex and start a new conversation in a Git repository with an uncommitte
 
 The lead should return the review in the same conversation. To see the handoff, run `swarx status` in another terminal, then use the task ID in `swarx board --task <id>`. Check who reviewed the change and what evidence they posted.
 
+### Follow the current task
+
+The development build opens a [read-only task view](web/README.md) on creation or explicit reopen. Supported desktop clients can display it beside the conversation. A local terminal uses the system browser. Run `swarx view --task <id>` to open the view again. Set `SWARX_VIEW=off` for unattended scripts.
+
 ## Start from another client
 
 Run setup for the client where you **start** a task. Reopen the client after setup. You can skip setup for clients used only as background workers.

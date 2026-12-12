@@ -250,6 +250,11 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnap
 	return requestResource[protocol.TaskSnapshot](ctx, c, taskResource, http.MethodGet, taskID, nil)
 }
 
+// TaskView issues a local read-only link scoped to a single task.
+func (c *Client) TaskView(ctx context.Context, taskID string) (*protocol.TaskView, error) {
+	return requestResource[protocol.TaskView](ctx, c, taskResource, http.MethodPost, taskID, nil, "view")
+}
+
 // RenameTask updates a task's display title.
 func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protocol.Task, error) {
 	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPatch, taskID, protocol.UpdateTaskRequest{Title: title})

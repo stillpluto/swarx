@@ -146,9 +146,18 @@ type PolicyDefaultsResponse struct {
 	AllowLeadMergeSource string       `json:"allow_lead_merge_source"`
 }
 
+// TaskView describes presentation by the foreground client. It is never stored
+// on the task, sent to workers, or used to decide task success.
+type TaskView struct {
+	Target  string `json:"target"`
+	URL     string `json:"url,omitempty"`
+	Warning string `json:"warning,omitempty"`
+}
+
 // CreateTaskResponse returns the newly created task.
 type CreateTaskResponse struct {
-	Task Task `json:"task"`
+	View *TaskView `json:"view,omitempty"`
+	Task Task      `json:"task"`
 }
 
 // UpdateTaskRequest updates editable metadata on an existing task.
@@ -183,6 +192,7 @@ type WorkerRuntimeState struct {
 type TaskSnapshot struct {
 	Isolated           bool                  `json:"isolated,omitempty"`
 	Threads            []Thread              `json:"threads,omitempty"`
+	View               *TaskView             `json:"view,omitempty"`
 	PendingAssignments []BoardPost           `json:"pending_assignments,omitempty"`
 	Task               Task                  `json:"task"`
 	Workspace          Workspace             `json:"workspace"`

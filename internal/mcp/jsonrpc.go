@@ -75,7 +75,8 @@ type InitializeResult struct {
 
 // ServerCapabilities advertises supported MCP capabilities.
 type ServerCapabilities struct {
-	Tools *ToolsCapability `json:"tools,omitempty"`
+	Tools     *ToolsCapability     `json:"tools,omitempty"`
+	Resources *ResourcesCapability `json:"resources,omitempty"`
 }
 
 // ToolsCapability describes MCP tool list capabilities.
@@ -83,11 +84,37 @@ type ToolsCapability struct {
 	ListChanged bool `json:"listChanged"`
 }
 
+// ResourcesCapability advertises a fixed set of MCP resources.
+type ResourcesCapability struct{}
+
+type Resource struct {
+	URI      string `json:"uri"`
+	Name     string `json:"name"`
+	MIMEType string `json:"mimeType"`
+}
+
+type ResourcesListResult struct {
+	Resources []Resource `json:"resources"`
+}
+
+type TextResource struct {
+	URI      string         `json:"uri"`
+	MIMEType string         `json:"mimeType"`
+	Text     string         `json:"text"`
+	Meta     map[string]any `json:"_meta,omitempty"`
+}
+
+type ReadResourceResult struct {
+	Contents []TextResource `json:"contents"`
+}
+
 // Tool defines an MCP tool exposed by tools/list.
 type Tool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
+	Annotations map[string]bool `json:"annotations,omitempty"`
+	Meta        map[string]any  `json:"_meta,omitempty"`
 }
 
 // ToolsListResult is returned from tools/list.
@@ -104,8 +131,10 @@ type CallToolParams struct {
 
 // CallToolResult is returned from tools/call.
 type CallToolResult struct {
-	Content []TextContent `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
+	Content           []TextContent  `json:"content"`
+	IsError           bool           `json:"isError,omitempty"`
+	StructuredContent any            `json:"structuredContent,omitempty"`
+	Meta              map[string]any `json:"_meta,omitempty"`
 }
 
 // TextContent is an MCP text content block.

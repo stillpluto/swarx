@@ -118,6 +118,7 @@ type Server struct {
 	mu           sync.Mutex
 	listener     net.Listener
 	httpServer   *http.Server
+	views        *taskViews
 	lockFile     *os.File
 	shutdownCh   chan struct{}
 	serveDone    chan struct{}
@@ -365,6 +366,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.shuttingDown = true
 	wasStarted := s.started
 	httpSrv := s.httpServer
+	views := s.views
 	ln := s.listener
 	lockFile := s.lockFile
 	s.lockFile = nil
@@ -374,6 +376,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	close(s.shutdownCh)
 
 	var errs []error
+	if views != nil {
+		if err := views.server.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		_ = views.client.Close()
+	}
 	if s.cfg.OnShutdown != nil {
 		s.cfg.OnShutdown(ctx)
 	}

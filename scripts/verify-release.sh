@@ -103,7 +103,7 @@ done
   jq -e --arg id "$revision" '.ok and .data.daemon_running and .data.daemon_health.build_id == $id' >/dev/null
 
 # Exercise a real task lifecycle against the packaged daemon.
-lead=("${clean[@]}" HOME="$scratch/cli-home" SWARX_LEAD_SOURCE="verify:smoke" "$cli" --json)
+lead=("${clean[@]}" HOME="$scratch/cli-home" SWARX_LEAD_SOURCE="verify:smoke" SWARX_VIEW=off "$cli" --json)
 task_id=$("${lead[@]}" create-task --workspace "$PWD" --lead-agent agy --title "Release smoke" --goal "Verify packaged runtime" |
   jq -er 'select(.ok) | .data.task.id')
 "${lead[@]}" status --task "$task_id" | jq -e --arg id "$task_id" '.ok and .data.task.id == $id and .data.task.status == "active"' >/dev/null

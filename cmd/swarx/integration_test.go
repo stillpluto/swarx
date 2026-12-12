@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +49,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		"SWARX_STATE_DIR="+stateDir,
 		"SWARX_CONFIG_DIR="+cfgDir,
 		"SWARX_LEAD_SOURCE=e2e-foreground",
+		"SWARX_VIEW=panel",
 	)
 	command := func(ctx context.Context, taskID string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binPath, args...)
@@ -132,6 +134,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 			t.Fatalf("expected only self/codex, got %+v", list.Profiles)
 		}
 	}
+	links := map[string]string{}
 	assertCodexTask := func(raw json.RawMessage, reusedID string) string {
 		t.Helper()
 		var created protocol.CreateTaskResponse
@@ -141,6 +144,21 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		}
 		if reusedID != "" && created.Task.ID != reusedID {
 			t.Fatalf("expected task %q to be reused, got %q", reusedID, created.Task.ID)
+		}
+		if created.View == nil || created.View.Target != "panel" || created.View.URL == "" {
+			t.Fatal("task creation did not return a side panel URL")
+		}
+		if previous := links[created.Task.ID]; previous != "" && previous != created.View.URL {
+			t.Fatal("reusing a task changed its view URL")
+		}
+		links[created.Task.ID] = created.View.URL
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(created.View.URL + "api/task")
+		testutil.NoError(t, err, "load the view after the creating process exits")
+		defer resp.Body.Close()
+		var view struct{ Task protocol.Task }
+		testutil.NoError(t, json.NewDecoder(resp.Body).Decode(&view), "decode presented task")
+		if view.Task.ID != created.Task.ID || view.Task.Title != created.Task.Title {
+			t.Fatal("the task view did not follow the creating client and task")
 		}
 		return created.Task.ID
 	}

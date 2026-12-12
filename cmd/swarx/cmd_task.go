@@ -109,9 +109,13 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 	}
 
 	resp, err := a.client().CreateTask(ctx, req)
+	if err == nil {
+		resp.View = a.openTaskView(ctx, resp.Task.ID, a.viewMode)
+	}
 	return a.result(resp, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Created task %s: %s (status=%s, approval=%s, allow_lead_merge=%v)\n",
 			resp.Task.ID, resp.Task.Title, resp.Task.Status, resp.Task.LeadApprovalMode, resp.Task.AllowLeadMerge)
+		printView(w, resp.View)
 	})
 }
 
@@ -910,8 +914,12 @@ func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
 	}
 
 	snap, err := a.client().ReopenTask(ctx, taskID, req)
+	if err == nil {
+		snap.View = a.openTaskView(ctx, snap.Task.ID, a.viewMode)
+	}
 	return a.result(snap, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Reopened task %s (status=%s, round=%d)\n", snap.Task.ID, snap.Task.Status, snap.Task.Round)
+		printView(w, snap.View)
 	})
 }
 
