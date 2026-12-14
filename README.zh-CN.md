@@ -90,6 +90,8 @@ swarx models --refresh
 
 接入命令会链接 Swarx 技能。接入 Codex 时还会注册全局 MCP 服务。v0.1.0 在接入 Codex 和 Claude Code 时，默认还会安装会话启动钩子。运行 `swarx setup --help` 可查看当前版本的选项。
 
+用 agy 规划时，可以显式启用[共享测试证据](skills/swarx/references/task-context.md)，让 Pi 或 OpenCode 成员在本轮任务中按需查阅前台测试结果。
+
 后台成员使用独立的驱动。Antigravity 使用 `agy acp`，Codex 使用 [`codex-acp`](https://github.com/agentclientprotocol/codex-acp)。`npx` 可以作为启动 Codex 的备用方式，但查询模型需要本地的 `codex-acp`。其他驱动需要显式配置和授权。用 `swarx doctor --json` 检查安装情况，在项目目录运行 `swarx models` 查看可用选项。
 
 ## 修复没有通过验收时会发生什么？

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -160,6 +161,24 @@ var systemCredentialPaths = []string{
 	"/private/etc/sudoers.d",
 	"/private/etc/master.passwd",
 }
+
+// ContainsCredentialPath screens unstructured tool output without treating
+// untrusted strings as filesystem inputs. Use the same protected paths as
+// the permission engine, including paths printed for a different home.
+func ContainsCredentialPath(text string) bool {
+	return credentialPathPattern.MatchString(strings.ReplaceAll(text, `\`, "/"))
+}
+
+var credentialPathPattern = func() *regexp.Regexp {
+	var paths []string
+	for _, sub := range homeCredentialSubpaths {
+		paths = append(paths, regexp.QuoteMeta(filepath.ToSlash(sub)))
+	}
+	for _, p := range systemCredentialPaths {
+		paths = append(paths, regexp.QuoteMeta(strings.TrimPrefix(p, "/")))
+	}
+	return regexp.MustCompile(`(?i)(?:^|[/\s"':=])(?:` + strings.Join(paths, "|") + `)(?:[^a-z0-9_-]|$)`)
+}()
 
 // isCredentialPath checks whether a resolved path falls inside a sensitive
 // credential directory or file (~/.ssh, ~/.aws, ~/.gnupg, etc.).

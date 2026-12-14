@@ -70,19 +70,3 @@ func normalizeCodexMCPCall(norm NormalizedToolCall) (NormalizedToolCall, bool) {
 	norm.MCPServer = identity.Server
 	return norm, true
 }
-
-func (s *ACPSession) rememberCodexMCPCall(call NormalizedToolCall) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.codexMCPCalls == nil {
-		s.codexMCPCalls = make(map[string]NormalizedToolCall)
-	}
-	s.codexMCPCalls[call.ToolCallID] = call
-}
-
-func (s *ACPSession) lookupCodexMCPCall(callID string) (NormalizedToolCall, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	call, ok := s.codexMCPCalls[callID]
-	return call, ok
-}

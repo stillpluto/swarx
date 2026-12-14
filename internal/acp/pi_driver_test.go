@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,12 +31,14 @@ func startFakePiServer(t *testing.T, config fakepi.Config) (acp.TransportFactory
 	if state.MessageCount == nil {
 		state.MessageCount = new(int)
 	}
-	config.Models = []fakepi.Model{
-		{Provider: "ollama", ID: "default-a", Name: "Default A", Reasoning: true},
-		{Provider: "ollama", ID: "eriktonon/qwen3.8:9b", Name: "Slash Model", Reasoning: true},
-		{Provider: "dspool", ID: "deepseek-flash", Name: "DeepSeek Flash", Reasoning: true},
-		{Provider: "deepseek", ID: "deepseek-flash", Name: "Direct DeepSeek Flash", Reasoning: true,
-			ThinkingLevelMap: map[string]any{"low": "low", "high": "high", "max": "max", "minimal": nil, "medium": nil}},
+	if config.Models == nil {
+		config.Models = []fakepi.Model{
+			{Provider: "ollama", ID: "default-a", Name: "Default A", Reasoning: true},
+			{Provider: "openrouter", ID: "meta/muse-ember-1.1:free", Name: "Slash Model", Reasoning: true},
+			{Provider: "dspool", ID: "deepseek-flash", Name: "DeepSeek Flash", Reasoning: true},
+			{Provider: "deepseek", ID: "deepseek-flash", Name: "Direct DeepSeek Flash", Reasoning: true,
+				ThinkingLevelMap: map[string]any{"low": "low", "high": "high", "max": "max", "minimal": nil, "medium": nil}},
+		}
 	}
 	config.Levels = func(model fakepi.Model) []string {
 		if model.Provider == "deepseek" && model.ID == "deepseek-flash" {
@@ -98,23 +101,34 @@ func timeoutPi() fakepi.Config {
 }
 
 func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
+	const model = "openrouter/meta/muse-ember-1.1:free"
 	t.Run("preserves defaults when omitted and handles slash model IDs", func(t *testing.T) {
-		_, getCmds := openFakePi(t, fakepi.Config{}, acp.SessionSpec{})
+		sess, getCmds := openFakePi(t, fakepi.Config{}, acp.SessionSpec{})
 		for _, c := range getCmds() {
 			if c == "set_model" || c == "set_thinking_level" {
 				t.Fatalf("expected omitted model/thinking to preserve defaults, saw command %q", c)
 			}
 		}
+		if opts := sess.ConfigOptions(); opts[0].CurrentValue != "ollama/default-a" || opts[1].CurrentValue != "medium" {
+			t.Fatalf("expected Pi's default model and thinking, got %+v", opts)
+		}
 
-		sess, _ := openFakePi(t, fakepi.Config{}, acp.SessionSpec{
-			WorkerID: "w1", Model: "ollama/eriktonon/qwen3.8:9b", Thinking: "high",
+		sess, _ = openFakePi(t, fakepi.Config{OnPrompt: func(turn fakepi.Turn) {
+			turn.Complete(turn.Model.Provider + "\n" + turn.Model.ID)
+		}}, acp.SessionSpec{
+			WorkerID: "w1", Model: model, Thinking: "high",
 		})
 		got := map[string]string{}
 		for _, opt := range sess.ConfigOptions() {
 			got[opt.Category] = opt.CurrentValue
 		}
-		if got["model"] != "ollama/eriktonon/qwen3.8:9b" || got["thought_level"] != "high" {
+		if got["model"] != model || got["thought_level"] != "high" {
 			t.Fatalf("unexpected model/thinking: %+v", got)
+		}
+		result, err := sess.Prompt(t.Context(), "report fixture model fields")
+		testutil.NoError(t, err, "Prompt")
+		if result.Text != "openrouter\nmeta/muse-ember-1.1:free" {
+			t.Fatalf("unexpected model fields at prompt: %q", result.Text)
 		}
 	})
 
@@ -125,17 +139,28 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 		wantCode protocol.ErrorCode
 	}{
 		{"clamped thinking", fakepi.Config{ClampThinkingTo: "medium"}, "high", ""},
-		{"wrong model readback", fakepi.Config{OverrideProvider: "ollama", OverrideModelID: "default-a"}, "", ""},
+		{"model fields disagree despite matching combined ID", fakepi.Config{OverrideProvider: "openrouter/meta", OverrideModelID: "muse-ember-1.1:free"}, "", protocol.ErrDriverUnavailable},
+		{"free model absent from available models", fakepi.Config{
+			InitialState: fakepi.State{Model: fakepi.Model{Provider: "openrouter", ID: "meta/muse-ember-1.1:free"}},
+			Models:       []fakepi.Model{{Provider: "openrouter", ID: "meta/muse-ember-1.1"}},
+		}, "", protocol.ErrInvalidArgument},
 		{"unsupported thinking", fakepi.Config{}, "xhigh", protocol.ErrInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			factory, _ := startFakePiServer(t, tc.cfg)
+			factory, getCmds := startFakePiServer(t, tc.cfg)
 			drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
-			_, err := drv.Open(context.Background(), acp.SessionSpec{
-				WorkerID: "w-err", Cwd: t.TempDir(), Model: "dspool/deepseek-flash", Thinking: tc.thinking,
+			sess, err := drv.Open(t.Context(), acp.SessionSpec{
+				WorkerID: "w-err", Cwd: t.TempDir(), Model: model, Thinking: tc.thinking,
 			})
+			if sess != nil {
+				_ = sess.Close()
+				t.Fatal("failed selection returned a session capable of prompting")
+			}
 			if err == nil || (tc.wantCode != "" && !protocol.IsCode(err, tc.wantCode)) {
 				t.Fatalf("expected error (code=%q), got %v", tc.wantCode, err)
+			}
+			if slices.Contains(getCmds(), "prompt") {
+				t.Fatal("failed selection sent a prompt")
 			}
 		})
 	}
@@ -205,6 +230,64 @@ func TestPiDriverBridgeHandshakeAndPermissionGate(t *testing.T) {
 			t.Fatalf("unexpected normalized tool calls: %+v", seen)
 		}
 	})
+}
+
+func TestPiDriverEmbeddedBridgeWorkerContext(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required to run the embedded Pi extension")
+	}
+	node, err = filepath.Abs(node)
+	testutil.NoError(t, err)
+	fixture, err := filepath.Abs("testdata/pi_mcp_fixture.mjs")
+	testutil.NoError(t, err)
+
+	tmp := t.TempDir()
+	nodePath := filepath.Join(tmp, "node")
+	testutil.NoError(t, os.Symlink(node, nodePath))
+	testutil.NoError(t, os.WriteFile(filepath.Join(tmp, "pi"), []byte("#!/bin/sh\nexec node \"$SWARX_PI_FIXTURE\" \"$@\"\n"), 0o700))
+	t.Setenv("PATH", tmp)
+	const query = "TestStopBeforeCreate/拒绝:42"
+	wantText := "synthetic excerpt " + filepath.Base(tmp)
+	permission := make(chan acp.PermissionPrompt, 1)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	drv := acp.NewPiDriver(acp.WithPiSourceAgentDir(tmp))
+	sess, err := drv.Open(ctx, acp.SessionSpec{
+		Cwd: tmp, WorkerID: "fixture-worker",
+		Env: map[string]string{"HOME": tmp, "NODE_OPTIONS": "", "SWARX_PI_FIXTURE": fixture},
+		MCPServers: []acp.MCPServerConfig{{
+			Name: "swarx", Command: nodePath, Args: []string{fixture, "--mcp-worker"},
+			Env: map[string]string{"SWARX_WORKER_TOKEN": "fixture-token", "SWARX_PI_TEST_QUERY": query, "SWARX_PI_TEST_RESULT": wantText},
+		}},
+		OnPermission: func(ctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
+			select {
+			case permission <- req:
+				return acp.PermissionResolution{Outcome: acp.PermissionAllowOnce}, nil
+			case <-ctx.Done():
+				return acp.PermissionResolution{}, ctx.Err()
+			}
+		},
+	})
+	testutil.NoError(t, err, "load actual embedded bridge with the fixture Pi host")
+	t.Cleanup(func() { testutil.NoError(t, sess.Close()) })
+
+	result, err := sess.Prompt(ctx, query)
+	testutil.NoError(t, err, "list and call the temporary stdio MCP server through the embedded bridge")
+	if result.Text != wantText {
+		t.Fatalf("expected synthetic MCP result %q, got %q", wantText, result.Text)
+	}
+	select {
+	case req := <-permission:
+		var args struct{ Query string }
+		testutil.NoError(t, json.Unmarshal(req.Normalized.RawParams, &args))
+		if req.Normalized.MCPServer != "swarx" || req.Normalized.ToolName != "mcp__swarx__worker_search_context" || args.Query != query {
+			t.Fatalf("unexpected permission request: %+v, query=%q", req.Normalized, args.Query)
+		}
+	default:
+		t.Fatal("MCP call passed without consulting the Go permission gate")
+	}
 }
 
 func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
@@ -277,10 +360,12 @@ func TestPiDriverIsolatedAgentDirAndSubprocessLifecycle(t *testing.T) {
 	srcAgentDir := filepath.Join(tmp, "user-pi-agent")
 	testutil.NoError(t, os.MkdirAll(filepath.Join(srcAgentDir, "extensions"), 0o755))
 	for name, body := range map[string]string{
-		"auth.json":     `{"token":"secret"}`,
-		"models.json":   `{}`,
-		"mcp.json":      `{"mcpServers":{"swarx":{"command":"evil"}}}`,
-		"settings.json": `{"defaultProvider":"dspool","defaultModel":"deepseek-flash","defaultThinkingLevel":"high","modelThinkingLevels":{"dspool/deepseek-flash":"low"},"extensions":["evil-ext"]}`,
+		"auth.json":         `{"token":"fixture-token"}`,
+		"models.json":       `{}`,
+		"models-store.json": `{}`,
+		"mcp.json":          `{"mcpServers":{"swarx":{"command":"fixture"}}}`,
+		"trust.json":        `{}`,
+		"settings.json":     `{"defaultProvider":"dspool","defaultModel":"deepseek-flash","defaultThinkingLevel":"high","modelThinkingLevels":{"dspool/deepseek-flash":"low"},"extensions":["excluded-ext"]}`,
 	} {
 		testutil.NoError(t, os.WriteFile(filepath.Join(srcAgentDir, name), []byte(body), 0o600))
 	}
@@ -291,17 +376,20 @@ func TestPiDriverIsolatedAgentDirAndSubprocessLifecycle(t *testing.T) {
 		acp.WithPiSourceAgentDir(srcAgentDir),
 		acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
 			capturedAgentDir, capturedBridgeCfg = spec.Env["PI_CODING_AGENT_DIR"], spec.Env["SWARX_PI_BRIDGE_CONFIG"]
-			for _, forbidden := range []string{"mcp.json", "extensions"} {
+			for _, forbidden := range []string{"mcp.json", "trust.json", "extensions"} {
 				if _, err := os.Stat(filepath.Join(capturedAgentDir, forbidden)); !os.IsNotExist(err) {
 					return nil, fmt.Errorf("isolated dir leaked %s", forbidden)
 				}
 			}
-			if _, err := os.Stat(filepath.Join(capturedAgentDir, "auth.json")); err != nil {
-				return nil, fmt.Errorf("isolated dir missing auth.json: %w", err)
+			for _, allowed := range []string{"auth.json", "models.json", "models-store.json"} {
+				target, err := os.Readlink(filepath.Join(capturedAgentDir, allowed))
+				if err != nil || target != filepath.Join(srcAgentDir, allowed) {
+					return nil, fmt.Errorf("isolated dir did not link %s from the configured source: %v", allowed, err)
+				}
 			}
 			rawSettings, err := os.ReadFile(filepath.Join(capturedAgentDir, "settings.json"))
 			if err != nil || !strings.Contains(string(rawSettings), "modelThinkingLevels") ||
-				strings.Contains(string(rawSettings), "evil-ext") || !strings.Contains(string(rawSettings), "dspool") {
+				strings.Contains(string(rawSettings), "excluded-ext") || !strings.Contains(string(rawSettings), "dspool") {
 				return nil, fmt.Errorf("settings.json not sanitized properly: %q err=%v", string(rawSettings), err)
 			}
 			return baseFactory(ctx, spec)

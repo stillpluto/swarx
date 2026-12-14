@@ -183,6 +183,28 @@ CREATE TABLE thread_activity (
 CREATE INDEX idx_thread_activity_task ON thread_activity(task_id, id);
 `,
 	},
+	{
+		version: 3,
+		name:    "context_observations",
+		sql: `
+CREATE TABLE context_observations (
+	id                     TEXT PRIMARY KEY,
+	task_id                TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	round                  INTEGER NOT NULL,
+	source_conversation_id TEXT NOT NULL,
+	tool_call_id           TEXT NOT NULL,
+	tool_name              TEXT NOT NULL,
+	observed_at            TEXT NOT NULL,
+	revision               TEXT NOT NULL,
+	version_status         TEXT NOT NULL,
+	body                   TEXT NOT NULL,
+	truncated              INTEGER NOT NULL,
+	UNIQUE(task_id, round, source_conversation_id, tool_call_id)
+);
+CREATE INDEX idx_context_observations_round
+	ON context_observations(task_id, round, observed_at DESC, id DESC);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -58,7 +58,8 @@ type Coordinator struct {
 	closed              bool
 	runners             map[string]*workerRunner                         // workerID -> active runner
 	reviving            map[string]bool                                  // workerID -> async revival in progress
-	workerTokens        map[string]string                                // workerID -> bearer secret
+	contextBindings     map[string]contextBinding                        // foreground agy owner -> task and step boundary
+	workerGrants        map[string]workerGrant                           // workerID -> bearer secret
 	pendingPerms        map[string]chan protocol.PermissionRequest       // permID -> blocked worker chan
 	waitingMerges       map[string]map[string]protocol.MergeConflictInfo // taskID -> workerID -> conflict
 	taskActivityAt      map[string]time.Time                             // taskID -> last activity timestamp
@@ -107,7 +108,8 @@ func New(cfg Config) (*Coordinator, error) {
 		baseCancel:          baseCancel,
 		runners:             make(map[string]*workerRunner),
 		reviving:            make(map[string]bool),
-		workerTokens:        make(map[string]string),
+		contextBindings:     make(map[string]contextBinding),
+		workerGrants:        make(map[string]workerGrant),
 		pendingPerms:        make(map[string]chan protocol.PermissionRequest),
 		waitingMerges:       make(map[string]map[string]protocol.MergeConflictInfo),
 		taskActivityAt:      make(map[string]time.Time),
@@ -1799,6 +1801,7 @@ func (c *Coordinator) clearTaskTracking(taskID string) {
 }
 
 func (c *Coordinator) clearTaskMemory(taskID string) {
+	c.UnbindContext(taskID)
 	c.mu.Lock()
 	delete(c.taskActivityAt, taskID)
 	delete(c.monitorPinged, taskID)

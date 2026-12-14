@@ -110,6 +110,7 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		TaskID:               taskID,
 		WorkerID:             workerID,
 		WorkerToken:          token,
+		ContextEnabled:       mode == mcp.ModeWorker && os.Getenv(protocol.EnvContextEnabled) == "1",
 		DefaultWorkspacePath: workspace,
 		DefaultLeadAgent:     leadAgent,
 		ServerVersion:        Version,

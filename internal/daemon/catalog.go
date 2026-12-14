@@ -37,7 +37,7 @@ func catalogFromOptions(agent string, options []acp.ConfigOption) protocol.Model
 		case opt.Category == "model" || opt.ID == "model":
 			choices = &result.Models
 			result.DefaultModel = opt.CurrentValue
-		case opt.Category == "thought_level" || opt.ID == "reasoning_effort" || opt.ID == "thought_level":
+		case opt.Category == "thought_level" || opt.ID == "reasoning_effort" || opt.ID == "thought_level" || (agent == protocol.AgentOpenCode && opt.ID == "effort"):
 			choices = &result.Thinking
 			result.DefaultThinking = opt.CurrentValue
 		default:

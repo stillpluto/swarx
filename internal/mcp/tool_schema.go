@@ -121,6 +121,8 @@ type textField struct {
 
 func schemaType(t reflect.Type) map[string]any {
 	switch t.Kind() {
+	case reflect.Pointer:
+		return schemaType(t.Elem())
 	case reflect.String:
 		return map[string]any{"type": "string"}
 	case reflect.Int, reflect.Int64:

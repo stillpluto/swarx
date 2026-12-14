@@ -80,6 +80,7 @@ type SessionSpec struct {
 	Mode               string // optional ACP session mode
 	ResumeSessionID    string // non-empty triggers cross-process session/load
 	MCPServers         []MCPServerConfig
+	ScopedMCPServer    string // Worker server verified by the runtime before injection.
 	Env                map[string]string
 	OnEvent            EventHandler
 	OnPermission       PermissionHandler

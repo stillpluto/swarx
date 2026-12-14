@@ -348,7 +348,7 @@ type ReplyRequest struct {
 // SubmitVerifyRequest is used by a worker (worker_submit_verify) to commit its
 // worktree branch, anchor HEAD SHA, and notify verifier(s).
 type SubmitVerifyRequest struct {
-	AssignmentSeq  int64    `json:"assignment_seq,omitempty" mcp:"For a formally assigned implementation, use its board sequence. Reuse that sequence when resubmitting fixes."`
+	AssignmentSeq  int64    `json:"assignment_seq,omitempty" mcp:"Omit for a brief. Only use the board sequence of a formal implementation assignment, including resubmissions."`
 	WorkerID       string   `json:"worker_id"`
 	Summary        string   `json:"summary" mcp:"Summary of changes made and tests run." required:"nonblank"`
 	CommitMessage  string   `json:"commit_message,omitempty" mcp:"Optional commit message for the worker's branch."`

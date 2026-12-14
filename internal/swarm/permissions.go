@@ -345,11 +345,17 @@ func (c *Coordinator) ValidateWorkerToken(workerID, token string) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	expected, ok := c.workerTokens[workerID]
-	if !ok || expected == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(expected), []byte(token)) == 1
+	grant, ok := c.workerGrants[workerID]
+	return ok && subtle.ConstantTimeCompare([]byte(grant.token), []byte(token)) == 1
+}
+
+// WorkerCanReadContext checks the grant issued to this MCP instance, not
+// just the presence of a tool in the caller's advertised tool list.
+func (c *Coordinator) WorkerCanReadContext(workerID, token string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	grant := c.workerGrants[workerID]
+	return grant.contextEnabled && subtle.ConstantTimeCompare([]byte(grant.token), []byte(token)) == 1
 }
 
 // WorkerToken returns the issued secret token for workerID (intended for
@@ -357,6 +363,6 @@ func (c *Coordinator) ValidateWorkerToken(workerID, token string) bool {
 func (c *Coordinator) WorkerToken(workerID string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tok, ok := c.workerTokens[workerID]
-	return tok, ok && tok != ""
+	grant, ok := c.workerGrants[workerID]
+	return grant.token, ok && grant.token != ""
 }

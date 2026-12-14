@@ -360,13 +360,17 @@ func TestNativeDriverInDoctorAndProfiles(t *testing.T) {
 }
 
 func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
+	t.Setenv("SWARX_CONFIG_DIR", t.TempDir())
 	// 1. Stopped daemon: must NOT auto-start, reports daemon_running=false and detected CLIs via LookPath only.
 	rep := runAppJSON[DoctorReport](t, "/tmp/definitely-missing-osw.sock", "--json", "doctor", "--lead-agent", "codex")
-	if rep.DaemonRunning || !rep.GitAvailable || len(rep.DetectedCLIs) != 4 {
+	if rep.DaemonRunning || !rep.GitAvailable || len(rep.DetectedCLIs) != 5 {
 		t.Fatalf("unexpected stopped doctor report: %+v", rep)
 	}
-	var codexFound bool
+	var codexFound, openCodeFound bool
 	for _, c := range rep.DetectedCLIs {
+		if c.Agent == protocol.AgentOpenCode {
+			openCodeFound = c.ACPBinary == "opencode" && !c.Authorized
+		}
 		if c.Agent == protocol.AgentCodex {
 			codexFound = true
 			if !c.Authorized || !c.ACPAvailable || !c.ViaFallback {
@@ -374,8 +378,8 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 			}
 		}
 	}
-	if !codexFound {
-		t.Fatal("expected codex entry in doctor DetectedCLIs")
+	if !codexFound || !openCodeFound {
+		t.Fatal("expected codex and opt-in opencode entries in doctor DetectedCLIs")
 	}
 
 	// 2. Running daemon: includes daemon health & profile validation.

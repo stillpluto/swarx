@@ -55,6 +55,7 @@ func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) error {
 	if err := s.store.ChangeLeadOwner(r.Context(), id, *req.ExpectedOwner, source); err != nil {
 		return err
 	}
+	s.coord.UnbindContext(id)
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
 		return err

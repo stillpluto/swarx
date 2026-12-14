@@ -87,6 +87,13 @@ var knownDrivers = map[string]DriverCapability{
 			"off": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
 		},
 	},
+	protocol.AgentOpenCode: {
+		Agent:            protocol.AgentOpenCode,
+		CLIBinary:        "opencode",
+		ACPBinary:        "opencode",
+		ACPArgs:          []string{"acp"},
+		SupportsThinking: true,
+	},
 	protocol.AgentClaude: {
 		Agent:            protocol.AgentClaude,
 		CLIBinary:        "claude",
@@ -99,6 +106,7 @@ var candidateOrder = []string{
 	protocol.AgentAntigravity,
 	protocol.AgentCodex,
 	protocol.AgentPi,
+	protocol.AgentOpenCode,
 	protocol.AgentClaude,
 }
 

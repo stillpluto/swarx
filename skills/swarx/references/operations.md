@@ -60,7 +60,7 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 - 收到 `permission_requested` 时按上述审批边界处理。用 `swarm_inbox` 查漏待处理的权限和澄清请求。
 - 收到 `clarification_requested` 时，前台按已有约定处理实现细节。遇到未明确的业务决策，先在原对话询问用户，再把问题的 `post.seq` 作为 `swarm_reply` 的 `reply_to_seq` 回填答案。
 - `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
-- `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。
+- `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。对于 agy 指定单一预设的[证据共享任务](task-context.md)，先报告失败原因，只有用户明确选择后才能切换。
 - `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；原交付需要修订时用 `swarm_post` 通知原成员，并保留原工单号；独立的后续交付用 `swarm_assign` 派工。只读任务可根据成员回帖直接验收。
 
 ## 主题与公开时机

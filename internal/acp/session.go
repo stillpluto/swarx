@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ type sessionState struct {
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
 	closeOnce     sync.Once
+	closeRemote   func() error
 	done          chan struct{}
 
 	mu            sync.RWMutex
@@ -137,8 +139,11 @@ func (s *sessionState) close(after func()) error {
 	s.closeOnce.Do(func() {
 		s.sessionCancel()
 		s.cancelAllPermissions()
+		if s.closeRemote != nil {
+			closeErr = s.closeRemote()
+		}
 		if s.transport != nil {
-			closeErr = s.transport.Close()
+			closeErr = errors.Join(closeErr, s.transport.Close())
 		}
 		if after != nil {
 			after()

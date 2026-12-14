@@ -1,0 +1,202 @@
+package acp_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	sdk "github.com/coder/acp-go-sdk"
+	"github.com/stillpluto/swarx/internal/acp"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/tests/fakeacp"
+)
+
+func TestOpenCodeWorkerSelectsAdvertisedConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, thinking, wantModel, wantThinking string
+		ignoreModel, ignoreMode                        bool
+		wantError                                      protocol.ErrorCode
+	}{
+		{name: "inherit defaults", wantModel: "opencode/fixture-default", wantThinking: "minimal"},
+		{name: "effort only", thinking: "high", wantModel: "opencode/fixture-default", wantThinking: "high"},
+		{name: "select model and effort", model: fakeacp.OpenCodeFixtureModel, thinking: "high", wantModel: fakeacp.OpenCodeFixtureModel, wantThinking: "high"},
+		{name: "model without effort", model: "openrouter/org/fixture-no-effort", wantModel: "openrouter/org/fixture-no-effort"},
+		{name: "unadvertised model", model: "opencode/not-found", wantError: protocol.ErrInvalidArgument},
+		{name: "effort unavailable after changing model", model: "openrouter/org/fixture-no-effort", thinking: "high", wantError: protocol.ErrInvalidArgument},
+		{name: "driver returns different model", model: fakeacp.OpenCodeFixtureModel, ignoreModel: true, wantError: protocol.ErrDriverUnavailable},
+		{name: "driver keeps unprotected mode", ignoreMode: true, wantError: protocol.ErrDriverUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			turns := make(chan map[string]string, 1)
+			env := map[string]string{"OPENCODE_CONFIG_CONTENT": `{"agent":{"custom":{"mode":"primary"},"compaction":{"model":"other/small","temperature":0.3}},"model":"opencode/fixture-default","small_model":"other/small"}`}
+			var openedSpec acp.SessionSpec
+			driver := acp.NewOpenCodeDriver(acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+				openedSpec = spec
+				return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
+					Dialect: fakeacp.DialectOpenCode, OpenCodeMode: spec.Mode,
+					IgnoreModelChanges: tc.ignoreModel, IgnoreModeChanges: tc.ignoreMode,
+					OnTurn: func(_ context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+						turns <- turn.Config
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					},
+				})), nil
+			}))
+			sess, err := driver.Open(ctx, acp.SessionSpec{
+				WorkerID: "worker", Cwd: t.TempDir(), Model: tc.model, Thinking: tc.thinking,
+				VerifySelection: true, Env: env,
+			})
+			if tc.wantError != "" {
+				if !protocol.IsCode(err, tc.wantError) || sess != nil || len(turns) != 0 {
+					t.Fatalf("expected %s before prompting, got session %t with error %v", tc.wantError, sess != nil, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			var config struct {
+				Model      string
+				SmallModel string `json:"small_model"`
+				Agent      map[string]struct {
+					Model, Mode string
+					Temperature float64
+					Permission  map[string]string
+				}
+			}
+			if err := json.Unmarshal([]byte(openedSpec.Env["OPENCODE_CONFIG_CONTENT"]), &config); err != nil {
+				t.Fatal("cannot parse injected OpenCode configuration")
+			}
+			if config.Model != "opencode/fixture-default" || config.Agent["custom"].Mode != "primary" || config.Agent["compaction"].Temperature != 0.3 || config.Agent[openedSpec.Mode].Permission["*"] != "ask" || config.Agent[openedSpec.Mode].Permission["task"] != "deny" {
+				t.Fatal("worker permission mode or caller configuration was lost")
+			}
+			if tc.model == "" {
+				if config.SmallModel != "other/small" || config.Agent["compaction"].Model != "other/small" || config.Agent["title"].Model != "" {
+					t.Fatal("a worker without an explicit model lost the provider defaults")
+				}
+			} else if config.SmallModel != tc.model || config.Agent["title"].Model != tc.model || config.Agent["compaction"].Model != tc.model || config.Agent["summary"].Model != tc.model {
+				t.Fatal("an auxiliary request could use a different provider")
+			}
+			if _, err := sess.Prompt(ctx, "Inspect the fixture"); err != nil {
+				t.Fatal(err)
+			}
+			turn := <-turns
+			if turn["mode"] != openedSpec.Mode || turn["model"] != tc.wantModel {
+				t.Fatalf("prompt ran with different mode or model: mode=%s, model=%s", turn["mode"], turn["model"])
+			}
+			var effort, selectedGroup string
+			for _, opt := range sess.ConfigOptions() {
+				if opt.ID == "effort" {
+					effort = opt.CurrentValue
+				}
+				if opt.ID == "model" {
+					for _, ch := range opt.Choices {
+						if ch.Value == tc.wantModel {
+							selectedGroup = ch.Group
+						}
+					}
+				}
+			}
+			if effort != tc.wantThinking || selectedGroup == "" {
+				t.Fatalf("effort=%q (want %q) for model group %q", effort, tc.wantThinking, selectedGroup)
+			}
+		})
+	}
+}
+
+func TestOpenCodeCancelReleasesPendingPermissionAndTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	permissionStarted := make(chan struct{})
+	permissionCancelled := make(chan struct{})
+	turnDone := make(chan struct{})
+	var server *fakeacp.Server
+	driver := acp.NewOpenCodeDriver(acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+		server = fakeacp.NewServer(fakeacp.Config{
+			Dialect: fakeacp.DialectOpenCode, OpenCodeMode: spec.Mode,
+			OnTurn: func(ctx context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+				defer close(turnDone)
+				_, _ = turn.RequestPermission(ctx, "pending", "", sdk.ToolKindOther, "external_tool", map[string]string{})
+				<-ctx.Done()
+				return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+			},
+		})
+		return fakeacp.NewPipeTransport(server), nil
+	}))
+	sess, err := driver.Open(ctx, acp.SessionSpec{
+		WorkerID: "worker", Cwd: t.TempDir(), Env: map[string]string{"OPENCODE_CONFIG_CONTENT": "{}"},
+		OnPermission: func(ctx context.Context, _ acp.PermissionPrompt) (acp.PermissionResolution, error) {
+			close(permissionStarted)
+			<-ctx.Done()
+			close(permissionCancelled)
+			return acp.PermissionResolution{}, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	type turnResult struct {
+		stop string
+		err  error
+	}
+	promptResult := make(chan turnResult, 1)
+	go func() {
+		res, err := sess.Prompt(ctx, "Inspect the fixture")
+		promptResult <- turnResult{res.StopReason, err}
+	}()
+	select {
+	case <-permissionStarted:
+	case <-ctx.Done():
+		t.Fatal("worker did not reach pending permission")
+	}
+	if err := sess.Cancel(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-promptResult:
+		if result.stop != "cancelled" || result.err != nil {
+			t.Fatalf("prompt cancel: %+v", result)
+		}
+	case <-ctx.Done():
+		t.Fatal("worker prompt did not terminate")
+	}
+	for name, done := range map[string]<-chan struct{}{"permission": permissionCancelled, "fake turn": turnDone} {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			t.Fatalf("%s did not terminate", name)
+		}
+	}
+	if !server.HasActiveSession(sess.NativeSessionID()) {
+		t.Fatal("cancel ended the session before close")
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if server.HasActiveSession(sess.NativeSessionID()) {
+		t.Fatal("transport closed with an active MCP binding")
+	}
+	select {
+	case <-sess.Done():
+	case <-ctx.Done():
+		t.Fatal("worker transport did not close")
+	}
+}
+
+func TestOpenCodeFailureKeepsCategoryWithoutDriverOutput(t *testing.T) {
+	const marker = "fixture-private-value"
+	err := acp.ClassifyError(protocol.AgentOpenCode, &sdk.RequestError{
+		Code: -32603, Message: "rate limit " + marker, Data: json.RawMessage(`{"value":"` + marker + `"}`),
+	}, marker)
+	wire, marshalErr := json.Marshal(err)
+	if marshalErr != nil || err.Code != protocol.ErrQuotaExhausted || !err.Retryable || err.Details["rpc_code"] != -32603 {
+		t.Fatal("expected a structured retryable quota error")
+	}
+	if strings.Contains(string(wire), marker) || strings.Contains(err.Error(), marker) {
+		t.Fatal("OpenCode error exposed raw driver diagnostics")
+	}
+}

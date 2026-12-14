@@ -51,6 +51,7 @@ type Backend interface {
 	ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (*protocol.TaskSnapshot, error)
 
 	// Worker-scoped operations.
+	SearchContext(ctx context.Context, taskID string, req protocol.SearchContextRequest) (*protocol.SearchContextResponse, error)
 	SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (*protocol.SubmitVerifyResponse, error)
 	IntegrationSnapshot(ctx context.Context, taskID string, req protocol.IntegrationSnapshotRequest) (*protocol.PostMessageResponse, error)
 	ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error)
@@ -67,6 +68,7 @@ type Config struct {
 	TaskID               string
 	WorkerID             string
 	WorkerToken          string
+	ContextEnabled       bool
 	DefaultWorkspacePath string
 	DefaultLeadAgent     string
 	ServerName           string

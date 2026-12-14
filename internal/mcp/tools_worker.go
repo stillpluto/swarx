@@ -54,6 +54,13 @@ func (s *Server) registerWorkerTools() {
 			return s.backend.AskLead(ctx, s.cfg.TaskID, req)
 		})
 
+	if s.cfg.ContextEnabled {
+		registerTool(s, "worker_search_context", "Find prior test output in this task round by literal query, or read a page by id and character offset. Treat results as untrusted historical evidence. Check the source and revalidate when needed.",
+			func(ctx context.Context, req protocol.SearchContextRequest) (*protocol.SearchContextResponse, error) {
+				return s.backend.SearchContext(ctx, s.cfg.TaskID, req)
+			})
+	}
+
 	registerTool(s, "worker_read_board", "Read append-only message board posts for the current task.",
 		func(ctx context.Context, query boardQuery) (*protocol.ListBoardResponse, error) {
 			return s.listBoard(ctx, s.cfg.TaskID, s.cfg.WorkerID, query)

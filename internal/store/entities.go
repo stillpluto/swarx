@@ -536,7 +536,12 @@ func (s *Store) UpdateWorkerRound(ctx context.Context, workerID string, round in
 	if round <= 0 {
 		return nil
 	}
-	return s.execWorkerUpdate(ctx, workerID, "round = ?", round)
+	// A native transcript can contain retrieved output. Do not replay it into
+	// a round that cannot read those observations through the worker API.
+	return s.execWorkerUpdate(ctx, workerID, `round = ?,
+		native_session_id = CASE WHEN EXISTS (
+			SELECT 1 FROM context_observations o WHERE o.task_id = workers.task_id AND o.round = workers.round
+		) THEN '' ELSE native_session_id END`, round)
 }
 
 // UpdateWorkerLastActivity persists the worker's latest observed runtime activity timestamp.

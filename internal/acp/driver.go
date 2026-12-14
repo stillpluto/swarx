@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -68,6 +69,15 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "session cwd is required")
 	}
 
+	isOpenCode := d.Name() == protocol.AgentOpenCode
+	if isOpenCode {
+		var err error
+		spec, err = prepareOpenCodeSession(spec)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	transport, err := openTransport(ctx, d.Name(), d.transportFactory, spec, func() (CommandSpec, error) {
 		return d.adapter.ResolveCommand(d.lookPath)
 	}, nil)
@@ -78,6 +88,10 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 	s := &ACPSession{
 		sessionState: newSessionState(d.Name(), transport, spec),
 		adapter:      d.adapter,
+	}
+	if isOpenCode {
+		s.openCodeMCPServer = spec.ScopedMCPServer
+		s.openCodeWorkerMode = spec.Mode
 	}
 	conn := sdk.NewClientSideConnection(&clientBridge{session: s}, transport.Stdin(), transport.Stdout())
 	s.conn = conn
@@ -111,6 +125,9 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		caps.AgentVersion = initResp.AgentInfo.Version
 	}
 	s.caps = caps
+	if isOpenCode && initResp.AgentCapabilities.SessionCapabilities.Close != nil {
+		s.closeRemote = s.closeOpenCodeSession
+	}
 
 	mcpServers := buildMCPServers(spec.MCPServers)
 	if resumeID := strings.TrimSpace(spec.ResumeSessionID); resumeID != "" {
@@ -153,7 +170,11 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 	}
 
-	if mode := strings.TrimSpace(spec.Mode); mode != "" {
+	if isOpenCode && spec.WorkerID != "" {
+		if err := s.setOpenCodeOption(ctx, "mode", "mode", spec.Mode); err != nil {
+			return fail(err)
+		}
+	} else if mode := strings.TrimSpace(spec.Mode); mode != "" {
 		if _, err := conn.SetSessionMode(ctx, sdk.SetSessionModeRequest{
 			SessionId: s.sessionID,
 			ModeId:    sdk.SessionModeId(mode),
@@ -184,12 +205,14 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 	}
 	if spec.VerifySelection {
-		if selected, _ := s.findConfigOption("model", s.adapter.ModelConfigID()); selected.CurrentValue != spec.Model {
-			return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported model %q after selecting %q", selected.CurrentValue, spec.Model))
+		if model := strings.TrimSpace(spec.Model); model != "" {
+			if selected, _ := s.findConfigOption("model", s.adapter.ModelConfigID()); selected.CurrentValue != model {
+				return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported model %q after selecting %q", selected.CurrentValue, model))
+			}
 		}
-		if spec.Thinking != "" {
-			if selected, _ := s.findConfigOption("thought_level", s.adapter.ThoughtConfigID()); selected.CurrentValue != spec.Thinking {
-				return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported thinking %q after selecting %q", selected.CurrentValue, spec.Thinking))
+		if thinking := strings.TrimSpace(spec.Thinking); thinking != "" {
+			if selected, _ := s.findConfigOption("thought_level", s.adapter.ThoughtConfigID()); selected.CurrentValue != thinking {
+				return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported thinking %q after selecting %q", selected.CurrentValue, thinking))
 			}
 		}
 	}
@@ -199,6 +222,9 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 	}
 
+	if isOpenCode && spec.WorkerID != "" {
+		s.openCodeWorkerReady.Store(true)
+	}
 	return s, nil
 }
 
@@ -209,8 +235,12 @@ type ACPSession struct {
 	conn      *sdk.ClientSideConnection
 	sessionID sdk.SessionId
 
-	turnBuf       *strings.Builder
-	codexMCPCalls map[string]NormalizedToolCall
+	turnBuf         *strings.Builder
+	permissionCalls map[string]NormalizedToolCall
+
+	openCodeWorkerReady atomic.Bool
+	openCodeMCPServer   string
+	openCodeWorkerMode  string
 }
 
 func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
@@ -218,18 +248,19 @@ func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
 // Prompt sends one user turn to the ACP session and returns the stop reason
 // plus accumulated streamed agent text.
 func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, error) {
+	if s.driverName == protocol.AgentOpenCode {
+		mode, _ := s.findConfigOption("mode", "mode")
+		if !s.openCodeWorkerReady.Load() || mode.CurrentValue != s.openCodeWorkerMode {
+			return PromptResult{}, protocol.NewError(protocol.ErrForbidden, "OpenCode prompts require a protected worker session")
+		}
+		if strings.HasPrefix(strings.TrimSpace(text), "/") {
+			return PromptResult{}, protocol.NewError(protocol.ErrInvalidArgument, "OpenCode worker prompts cannot begin with a slash command")
+		}
+	}
 	var buf strings.Builder
 	s.mu.Lock()
 	s.turnBuf = &buf
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		if s.turnBuf == &buf {
-			s.turnBuf = nil
-			clear(s.codexMCPCalls)
-		}
-		s.mu.Unlock()
-	}()
 
 	resp, err := s.conn.Prompt(ctx, sdk.PromptRequest{
 		SessionId: s.sessionID,
@@ -239,6 +270,7 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 	s.mu.Lock()
 	if s.turnBuf == &buf {
 		s.turnBuf = nil
+		clear(s.permissionCalls)
 	}
 	outText := buf.String()
 	s.mu.Unlock()
@@ -272,6 +304,9 @@ func (s *ACPSession) SetModel(ctx context.Context, model string) error {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return nil
+	}
+	if s.driverName == protocol.AgentOpenCode {
+		return s.setOpenCodeOption(ctx, "model", s.adapter.ModelConfigID(), model)
 	}
 	configID := s.adapter.ModelConfigID()
 	if opt, found := s.findConfigOption(string(sdk.SessionConfigOptionCategoryModel), configID); found {
@@ -342,6 +377,9 @@ func (s *ACPSession) SetThinking(ctx context.Context, level string) error {
 	if level == "" {
 		return nil
 	}
+	if s.driverName == protocol.AgentOpenCode {
+		return s.setOpenCodeOption(ctx, "thought_level", s.adapter.ThoughtConfigID(), level)
+	}
 	opt, found := s.findConfigOption(string(sdk.SessionConfigOptionCategoryThoughtLevel), s.adapter.ThoughtConfigID())
 	if !found {
 		s.recordWarning(string(s.sessionID), fmt.Sprintf(
@@ -406,6 +444,22 @@ func findConfigOption(options []ConfigOption, category, preferredID string) (Con
 	return ConfigOption{}, false
 }
 
+func (s *ACPSession) rememberPermissionCall(call NormalizedToolCall) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.permissionCalls == nil {
+		s.permissionCalls = make(map[string]NormalizedToolCall)
+	}
+	s.permissionCalls[call.ToolCallID] = call
+}
+
+func (s *ACPSession) lookupPermissionCall(callID string) (NormalizedToolCall, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	call, ok := s.permissionCalls[callID]
+	return call, ok
+}
+
 // clientBridge implements sdk.Client for a single ACPSession.
 type clientBridge struct {
 	session *ACPSession
@@ -414,10 +468,16 @@ type clientBridge struct {
 func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.RequestPermissionRequest) (sdk.RequestPermissionResponse, error) {
 	s := b.session
 	norm := s.adapter.NormalizeToolCall(params.ToolCall)
+	if s.driverName == protocol.AgentOpenCode {
+		if !s.openCodeWorkerReady.Load() || s.sessionCtx.Err() != nil || params.SessionId != s.sessionID {
+			return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionRejectOnce}), nil
+		}
+		norm = s.normalizeOpenCodePermission(params.ToolCall, norm)
+	}
 	if _, isCodex := s.adapter.(*CodexAdapter); isCodex && string(params.Meta[codexMCPApprovalMarker]) == "true" {
 		call, ok := normalizeCodexMCPCall(norm)
 		if !ok {
-			call, ok = s.lookupCodexMCPCall(string(params.ToolCall.ToolCallId))
+			call, ok = s.lookupPermissionCall(string(params.ToolCall.ToolCallId))
 		}
 		if !ok || params.SessionId != s.sessionID {
 			s.recordWarning(string(s.sessionID), "Codex ACP approval cancelled because the request lacks a matching MCP tool identity.")
@@ -491,7 +551,7 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 		if _, isCodex := s.adapter.(*CodexAdapter); isCodex && params.SessionId == s.sessionID {
 			if call, ok := normalizeCodexMCPCall(norm); ok {
 				norm = call
-				s.rememberCodexMCPCall(call)
+				s.rememberPermissionCall(call)
 			}
 		}
 		event.Type, event.ToolCall, event.ToolStatus, event.RawOutput = EventToolCall, &norm, string(u.ToolCall.Status), u.ToolCall.RawOutput
@@ -509,7 +569,7 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 		status := string(st)
 		if st == sdk.ToolCallStatusCompleted || st == sdk.ToolCallStatusFailed {
 			s.mu.Lock()
-			delete(s.codexMCPCalls, string(u.ToolCallUpdate.ToolCallId))
+			delete(s.permissionCalls, string(u.ToolCallUpdate.ToolCallId))
 			s.mu.Unlock()
 		}
 		rawOut, _ := u.ToolCallUpdate.RawOutput.Value()
@@ -525,11 +585,16 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 	default:
 		return nil
 	}
+	if event.ToolCall != nil && s.openCodeWorkerReady.Load() && params.SessionId == s.sessionID {
+		s.rememberOpenCodeTarget(*event.ToolCall, event.ToolStatus)
+	}
 	s.emit(event)
 	return nil
 }
 
-func (b *clientBridge) CompleteElicitation(context.Context, sdk.CompleteElicitationNotification) error { return nil }
+func (b *clientBridge) CompleteElicitation(context.Context, sdk.CompleteElicitationNotification) error {
+	return nil
+}
 func (b *clientBridge) CreateElicitation(context.Context, sdk.CreateElicitationRequest) (sdk.CreateElicitationResponse, error) {
 	return sdk.CreateElicitationResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodElicitationCreate)
 }

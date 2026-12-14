@@ -27,8 +27,11 @@ type Dialect string
 const (
 	DialectAntigravity Dialect = "antigravity"
 	DialectCodex       Dialect = "codex"
+	DialectOpenCode    Dialect = "opencode"
 	DialectNoThinking  Dialect = "no_thinking"
 )
+
+const OpenCodeFixtureModel = "opencode/fixture-free"
 
 // Scenario selects a built-in deterministic behavior for Prompt turns.
 type Scenario string
@@ -46,6 +49,8 @@ type Config struct {
 	DisableLoadSession    bool     `json:"disable_load_session,omitempty"`
 	InitialMode           string   `json:"initial_mode,omitempty"`
 	IgnoreModelChanges    bool     `json:"ignore_model_changes,omitempty"`
+	IgnoreModeChanges     bool     `json:"ignore_mode_changes,omitempty"`
+	OpenCodeMode          string   `json:"open_code_mode,omitempty"`
 	StateFile             string   `json:"state_file,omitempty"`
 	QuotaTurn             int      `json:"quota_turn,omitempty"`
 	PermissionToolName    string   `json:"permission_tool_name,omitempty"`
@@ -64,6 +69,7 @@ type TurnContext struct {
 	PromptText string
 	History    []string
 	Config     map[string]string
+	MCPServers []sdk.McpServer
 	Conn       *sdk.AgentSideConnection
 	Server     *Server
 }
@@ -83,17 +89,28 @@ func (tc *TurnContext) SendToolCall(ctx context.Context, id, name string, kind s
 
 func (tc *TurnContext) RequestPermission(ctx context.Context, id, name string, kind sdk.ToolKind, title string, rawInput any) (sdk.RequestPermissionResponse, error) {
 	raw, _ := json.Marshal(rawInput)
-	return tc.Conn.RequestPermission(ctx, sdk.RequestPermissionRequest{
+	request := sdk.RequestPermissionRequest{
 		SessionId: tc.SessionID,
 		ToolCall: sdk.ToolCallUpdate{
 			ToolCallId: sdk.ToolCallId(id),
-			Name:       sdk.PatchSet(name),
 			Kind:       sdk.PatchSet(kind),
 			Title:      sdk.PatchSet(title),
 			RawInput:   sdk.PatchSet(json.RawMessage(raw)),
 		},
 		Options: defaultPermissionOptions(),
-	})
+	}
+	if name != "" {
+		request.ToolCall.Name = sdk.PatchSet(name)
+	}
+	if tc.Server.cfg.Dialect == DialectOpenCode {
+		request.ToolCall.Status = sdk.PatchSet(sdk.ToolCallStatusPending)
+		request.Options = []sdk.PermissionOption{
+			{OptionId: "once", Kind: sdk.PermissionOptionKindAllowOnce, Name: "Allow once"},
+			{OptionId: "always", Kind: sdk.PermissionOptionKindAllowAlways, Name: "Always allow"},
+			{OptionId: "reject", Kind: sdk.PermissionOptionKindRejectOnce, Name: "Reject"},
+		}
+	}
+	return tc.Conn.RequestPermission(ctx, request)
 }
 
 // SessionRecord captures durable session state for cross-process session/load.
@@ -229,6 +246,9 @@ type Server struct {
 	activeCancel map[sdk.SessionId]context.CancelFunc
 
 	toolSeq atomic.Uint64
+
+	// Stdio configurations can carry credentials. Keep them out of SessionStore snapshots.
+	mcpServers sync.Map // sdk.SessionId -> []sdk.McpServer
 }
 
 func NewServer(cfg Config) *Server {
@@ -261,6 +281,12 @@ func (s *Server) connection() *sdk.AgentSideConnection {
 }
 
 func (s *Server) Snapshot() map[string]SessionRecord { return s.store.snapshot() }
+
+// HasActiveSession distinguishes a live binding from its persisted history.
+func (s *Server) HasActiveSession(id string) bool {
+	_, ok := s.mcpServers.Load(sdk.SessionId(id))
+	return ok
+}
 
 // PipeTransport implements internal/acp.Transport backed by in-process io.Pipes.
 type PipeTransport struct {
@@ -313,6 +339,9 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error
 
 func (s *Server) Initialize(_ context.Context, _ sdk.InitializeRequest) (sdk.InitializeResponse, error) {
 	caps := sdk.AgentCapabilities{LoadSession: !s.cfg.DisableLoadSession}
+	if s.cfg.Dialect == DialectOpenCode {
+		caps.SessionCapabilities.Close = &sdk.SessionCloseCapabilities{}
+	}
 	if !s.cfg.DisableLoadSession {
 		caps.SessionCapabilities.Resume = &sdk.SessionResumeCapabilities{}
 	}
@@ -334,6 +363,7 @@ func (s *Server) Logout(_ context.Context, _ sdk.LogoutRequest) (sdk.LogoutRespo
 
 func (s *Server) NewSession(_ context.Context, params sdk.NewSessionRequest) (sdk.NewSessionResponse, error) {
 	rec := s.store.create(params.Cwd, s.defaultConfigValues(), extractMCPNames(params.McpServers))
+	s.mcpServers.Store(sdk.SessionId(rec.ID), slices.Clone(params.McpServers))
 	return sdk.NewSessionResponse{
 		SessionId:     sdk.SessionId(rec.ID),
 		ConfigOptions: s.buildConfigOptions(rec.Config),
@@ -356,6 +386,7 @@ func (s *Server) LoadSession(ctx context.Context, params sdk.LoadSessionRequest)
 	if !ok {
 		return sdk.LoadSessionResponse{}, sdk.NewInvalidParams(map[string]any{"sessionId": string(params.SessionId), "error": "session not found"})
 	}
+	s.mcpServers.Store(params.SessionId, slices.Clone(params.McpServers))
 	for _, h := range rec.History {
 		s.sendUpdate(ctx, params.SessionId, sdk.UpdateUserMessageText(h))
 	}
@@ -370,11 +401,13 @@ func (s *Server) ResumeSession(_ context.Context, params sdk.ResumeSessionReques
 	if !ok {
 		return sdk.ResumeSessionResponse{}, sdk.NewInvalidParams(map[string]any{"sessionId": string(params.SessionId), "error": "session not found"})
 	}
+	s.mcpServers.Store(params.SessionId, slices.Clone(params.McpServers))
 	return sdk.ResumeSessionResponse{ConfigOptions: s.buildConfigOptions(rec.Config)}, nil
 }
 
 func (s *Server) CloseSession(_ context.Context, params sdk.CloseSessionRequest) (sdk.CloseSessionResponse, error) {
 	s.cancelSession(params.SessionId)
+	s.mcpServers.Delete(params.SessionId)
 	return sdk.CloseSessionResponse{}, nil
 }
 
@@ -414,6 +447,9 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 		if cid == "model" && s.cfg.IgnoreModelChanges {
 			return
 		}
+		if cid == "mode" && s.cfg.IgnoreModeChanges {
+			return
+		}
 		if r.Config == nil {
 			r.Config = make(map[string]string)
 		}
@@ -448,6 +484,9 @@ func (s *Server) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.Prom
 		SessionID: params.SessionId, Cwd: rec.Cwd, Turn: rec.TurnCount,
 		PromptText: promptText, History: priorHist, Config: rec.Config,
 		Conn: s.connection(), Server: s,
+	}
+	if configured, ok := s.mcpServers.Load(params.SessionId); ok {
+		tc.MCPServers = slices.Clone(configured.([]sdk.McpServer))
 	}
 	if s.cfg.OnTurn != nil {
 		return s.cfg.OnTurn(turnCtx, tc)
@@ -573,6 +612,8 @@ func (s *Server) defaultConfigValues() map[string]string {
 	switch s.cfg.Dialect {
 	case DialectCodex:
 		return map[string]string{"model": "gpt-5-codex", "reasoning_effort": "medium", "mode": s.cfg.InitialMode}
+	case DialectOpenCode:
+		return map[string]string{"model": "opencode/fixture-default", "effort": "minimal", "mode": "build"}
 	case DialectNoThinking:
 		return map[string]string{"model": "basic-model"}
 	default:
@@ -586,6 +627,8 @@ func (s *Server) allowedConfigValues(configID string) []string {
 		switch s.cfg.Dialect {
 		case DialectCodex:
 			return []string{"gpt-5-codex", "gpt-5.4-codex", "o4-mini"}
+		case DialectOpenCode:
+			return []string{"opencode/fixture-default", OpenCodeFixtureModel, "openrouter/org/fixture-no-effort"}
 		case DialectNoThinking:
 			return []string{"basic-model", "fast-model"}
 		default:
@@ -599,7 +642,17 @@ func (s *Server) allowedConfigValues(configID string) []string {
 		if s.cfg.Dialect == DialectCodex {
 			return []string{"low", "medium", "high", "xhigh"}
 		}
+	case "effort":
+		if s.cfg.Dialect == DialectOpenCode {
+			return []string{"minimal", "high", "default"}
+		}
 	case "mode":
+		if s.cfg.Dialect == DialectOpenCode {
+			if s.cfg.OpenCodeMode != "" {
+				return []string{"build", s.cfg.OpenCodeMode}
+			}
+			return []string{"build"}
+		}
 		if s.cfg.Dialect == DialectCodex && s.cfg.InitialMode != "" {
 			return []string{"agent", "workspace-write", "read-only"}
 		}
@@ -618,13 +671,21 @@ func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConf
 		for _, v := range values {
 			choices = append(choices, sdk.SessionConfigSelectOption{Value: sdk.SessionConfigValueId(v), Name: v})
 		}
+		options := sdk.SessionConfigSelectOptions{Ungrouped: &choices}
+		if s.cfg.Dialect == DialectOpenCode && id == "model" {
+			groups := sdk.SessionConfigSelectOptionsGrouped{
+				{Group: "opencode", Name: "OpenCode", Options: choices[:2]},
+				{Group: "openrouter", Name: "OpenRouter", Options: choices[2:]},
+			}
+			options = sdk.SessionConfigSelectOptions{Grouped: &groups}
+		}
 		opts = append(opts, sdk.SessionConfigOption{
 			Select: &sdk.SessionConfigOptionSelect{
 				Id:           sdk.SessionConfigId(id),
 				Name:         name,
 				Category:     &category,
 				CurrentValue: sdk.SessionConfigValueId(cmp.Or(current[id], values[0])),
-				Options:      sdk.SessionConfigSelectOptions{Ungrouped: &choices},
+				Options:      options,
 				Type:         "select",
 			},
 		})
@@ -632,6 +693,9 @@ func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConf
 	add("model", "Model", sdk.SessionConfigOptionCategoryModel)
 	add("thought_level", "Thought Level", sdk.SessionConfigOptionCategoryThoughtLevel)
 	add("reasoning_effort", "Reasoning Effort", sdk.SessionConfigOptionCategoryThoughtLevel)
+	if current["model"] != "openrouter/org/fixture-no-effort" {
+		add("effort", "Effort", sdk.SessionConfigOptionCategoryThoughtLevel)
+	}
 	add("mode", "Mode", sdk.SessionConfigOptionCategoryMode)
 	return opts
 }

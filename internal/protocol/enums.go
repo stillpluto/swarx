@@ -302,6 +302,7 @@ const (
 	AgentAntigravity = "agy"
 	AgentCodex       = "codex"
 	AgentPi          = "pi"
+	AgentOpenCode    = "opencode"
 	AgentClaude      = "claude"
 )
 

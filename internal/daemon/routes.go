@@ -40,6 +40,11 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST "+protocol.PathProfilesValidate, userJSONHandler(s, http.StatusOK, true, s.coord.ValidateProfiles))
 	mux.HandleFunc("GET "+protocol.PathPolicyDefaults, s.userAPI(s.handlePolicyDefaults))
 
+	// Task evidence has no board or event-stream side effects.
+	mux.HandleFunc("POST "+protocol.PathContextIngest, s.userAPI(s.handleContextIngest))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/context", s.taskRoute(false, leadNone, s.handleContext))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/context/search", s.taskRoute(true, leadNone, s.handleSearchContext))
+
 	// Tasks collection & subroutes
 	mux.HandleFunc("GET "+protocol.PathTasks, s.userAPI(s.handleListTasks))
 	mux.HandleFunc("POST "+protocol.PathTasks, s.userAPI(s.handleCreateTask))
@@ -581,12 +586,22 @@ func (s *Server) readTaskPost(r *http.Request, taskID string, req any) (string, 
 }
 
 func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (string, bool, error) {
+	scope, isWorker, err := s.workerScope(r, taskID)
+	return scope.worker.ID, isWorker, err
+}
+
+type workerScope struct {
+	worker protocol.Worker
+	task   protocol.Task
+}
+
+func (s *Server) workerScope(r *http.Request, taskID string) (workerScope, bool, error) {
 	workerID, token, isWorker := extractWorkerAuth(r)
 	if !isWorker {
-		return "", false, nil
+		return workerScope{}, false, nil
 	}
 	if workerID == "" {
-		return "", true, protocol.NewError(protocol.ErrUnauthorized, "missing X-Swarx-Worker-ID header")
+		return workerScope{}, true, protocol.NewError(protocol.ErrUnauthorized, "missing X-Swarx-Worker-ID header")
 	}
 	w, err := s.store.GetWorker(r.Context(), workerID)
 	if err != nil {
@@ -597,23 +612,23 @@ func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (stri
 			}
 		}
 		if err != nil {
-			return "", true, protocol.Errorf(protocol.ErrUnauthorized, "unknown worker %q", workerID)
+			return workerScope{}, true, protocol.Errorf(protocol.ErrUnauthorized, "unknown worker %q", workerID)
 		}
 	}
 	if !s.coord.ValidateWorkerToken(w.ID, token) {
-		return "", true, protocol.NewError(protocol.ErrUnauthorized, "invalid or missing worker bearer token")
+		return workerScope{}, true, protocol.NewError(protocol.ErrUnauthorized, "invalid or missing worker bearer token")
 	}
 	if taskID != "" && w.TaskID != taskID {
-		return "", true, protocol.Errorf(protocol.ErrForbidden, "worker %q is not authorized for task %q", w.ID, taskID)
+		return workerScope{}, true, protocol.Errorf(protocol.ErrForbidden, "worker %q is not authorized for task %q", w.ID, taskID)
 	}
 	task, err := s.store.GetTask(r.Context(), w.TaskID)
 	if err != nil {
-		return "", true, err
+		return workerScope{}, true, err
 	}
 	if task.Round != w.Round {
-		return "", true, protocol.NewError(protocol.ErrForbidden, "worker credentials belong to a previous round")
+		return workerScope{}, true, protocol.NewError(protocol.ErrForbidden, "worker credentials belong to a previous round")
 	}
-	return w.ID, true, nil
+	return workerScope{worker: w, task: task}, true, nil
 }
 
 func (s *Server) withShutdownCancel(ctx context.Context) (context.Context, context.CancelFunc) {

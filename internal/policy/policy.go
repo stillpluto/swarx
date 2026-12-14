@@ -25,11 +25,12 @@ import (
 type ActionKind string
 
 const (
-	ActionFileRead  ActionKind = "file_read"
-	ActionFileWrite ActionKind = "file_write"
-	ActionCommand   ActionKind = "command"
-	ActionMCPTool   ActionKind = "mcp_tool"
-	ActionUnknown   ActionKind = "unknown"
+	ActionFileRead         ActionKind = "file_read"
+	ActionFileWrite        ActionKind = "file_write"
+	ActionCommand          ActionKind = "command"
+	ActionMCPTool          ActionKind = "mcp_tool"
+	ActionUnknown          ActionKind = "unknown"
+	ActionUnresolvedTarget ActionKind = "unresolved_target"
 )
 
 // Request carries the trusted, normalized parameters of an ACP permission
@@ -443,6 +444,8 @@ func (e *Engine) ruleMatches(r Rule, req Request, baseDir string) (bool, string)
 
 func (e *Engine) evaluateBaseline(req Request, baseDir string, allowedRoots []string) Evaluation {
 	switch req.Action {
+	case ActionUnresolvedTarget:
+		return baseline(protocol.VerdictDeny, "unresolved-target", "driver did not identify the command or file to authorize")
 	case ActionFileRead, ActionFileWrite:
 		return e.evaluateBaselineFile(req, baseDir, allowedRoots)
 	case ActionCommand:
@@ -510,6 +513,7 @@ var allowedWorkerMCPTools = map[string]bool{
 	"worker_integration_snapshot": true,
 	"worker_ask_lead":             true,
 	"worker_read_board":           true,
+	"worker_search_context":       true,
 	"worker_thread":               true,
 	"worker_diff":                 true,
 }

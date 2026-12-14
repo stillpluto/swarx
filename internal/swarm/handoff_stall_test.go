@@ -750,6 +750,9 @@ func TestExplicitRecipientsInitialPromptCostDisciplineAndUserOnlyApproval(t *tes
 	verifierInit := prompts["verifier"]
 	pmu.Unlock()
 
+	if !strings.Contains(fixerInit, "Brief (#") || strings.Contains(fixerInit, "Assignment (#") || strings.Contains(fixerInit, "worker_search_context") {
+		t.Fatal("ordinary startup must identify the brief without advertising a formal assignment or evidence access")
+	}
 	for _, tool := range []string{"worker_post", "worker_submit_verify", "worker_report_verify", "worker_ask_lead", "worker_read_board", "worker_diff"} {
 		if !strings.Contains(fixerInit, tool) || !strings.Contains(verifierInit, tool) {
 			t.Fatalf("initial prompt missing tool %q", tool)

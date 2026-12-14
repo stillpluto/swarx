@@ -253,7 +253,16 @@ func (c *Coordinator) warmCatalogs(taskID string) {
 	c.mu.Lock()
 	if !c.closed {
 		c.wg.Go(func() {
-			_, _ = c.ListProfiles(c.baseCtx, protocol.ListProfilesRequest{TaskID: taskID, IncludeModels: true})
+			set, cwd, err := c.resolveProfiles(c.baseCtx, "", taskID, "", nil)
+			if err != nil {
+				return
+			}
+			// Concurrent first starts can collide in OpenCode's own database.
+			// Let a worker populate the cache, or probe on an explicit models request.
+			set.Candidates = slices.DeleteFunc(set.Candidates, func(cli protocol.DetectedCLI) bool {
+				return cli.Agent == protocol.AgentOpenCode
+			})
+			_, _ = c.listCatalogs(c.baseCtx, cwd, set, false)
 		})
 	}
 	c.mu.Unlock()

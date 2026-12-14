@@ -307,6 +307,8 @@ func TestWorkerToolsAndPrivilegeIsolation(t *testing.T) {
 			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ThreadsSupported: true})
 		case "POST /v1/tasks/t-9/board":
 			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 1, AuthorID: "w-9"}})
+		case "POST /v1/tasks/t-9/context/search":
+			testutil.WriteJSON(w, http.StatusOK, protocol.SearchContextResponse{Results: []protocol.ContextResult{}})
 		case "POST /v1/tasks/t-9/threads":
 			testutil.WriteJSON(w, http.StatusOK, protocol.ThreadResponse{Isolated: true})
 		case "POST /v1/tasks/t-9/submit-verify":
@@ -337,7 +339,7 @@ func TestWorkerToolsAndPrivilegeIsolation(t *testing.T) {
 		t.Fatal("expected error when TaskID missing in worker mode")
 	}
 
-	srv, err := NewServer(workerCli, Config{Mode: ModeWorker, TaskID: "t-9", WorkerID: "w-9", WorkerToken: "worker-tok-9"})
+	srv, err := NewServer(workerCli, Config{Mode: ModeWorker, TaskID: "t-9", WorkerID: "w-9", WorkerToken: "worker-tok-9", ContextEnabled: true})
 	testutil.NoError(t, err, "NewServer worker")
 	h := startStdioServer(t, srv)
 
@@ -397,6 +399,9 @@ func TestWorkerToolsAndPrivilegeIsolation(t *testing.T) {
 		// Non-git shared workspace: allow empty ref_sha and pass submit_post_seq.
 		{"worker_report_verify", map[string]any{"target_id": "w-1", "result": "fail", "summary": "test failed", "submit_post_seq": 12}, "/v1/tasks/t-9/report-verify", func(r testutil.RecordedRequest) bool { return r.Body["submit_post_seq"] == float64(12) }},
 		{"worker_ask_lead", map[string]any{"question": "preserve CRLF?", "options": []string{"LF", "CRLF"}}, "/v1/tasks/t-9/ask-lead", func(r testutil.RecordedRequest) bool { return r.Body["worker_id"] == "w-9" }},
+		{"worker_search_context", map[string]any{"query": "错误:42%"}, "/v1/tasks/t-9/context/search", func(r testutil.RecordedRequest) bool {
+			return r.Headers.Get(client.HeaderWorkerID) == "w-9" && len(r.Body) == 1 && r.Body["query"] == "错误:42%"
+		}},
 		{"worker_read_board", map[string]any{"since_seq": 2, "limit": 10}, "/v1/tasks/t-9/board", func(r testutil.RecordedRequest) bool { return strings.Contains(r.Query, "member_id=w-9") }},
 		{"worker_read_board", map[string]any{"seqs": []int64{2, 5}}, "/v1/tasks/t-9/board", func(r testutil.RecordedRequest) bool {
 			return strings.Contains(r.Query, "seqs=2%2C5") || strings.Contains(r.Query, "seqs=2,5")
@@ -430,6 +435,13 @@ func TestWorkerToolsAndPrivilegeIsolation(t *testing.T) {
 		name string
 		args map[string]any
 	}{
+		{"worker_search_context", map[string]any{"query": " "}},
+		{"worker_search_context", map[string]any{"query": "test", "id": "obs_fixture"}},
+		{"worker_search_context", map[string]any{"query": "test", "offset": 0}},
+		{"worker_search_context", map[string]any{"id": "obs_fixture", "offset": -1}},
+		{"worker_search_context", map[string]any{"id": "obs_fixture", "round": 1}},
+		{"worker_search_context", map[string]any{"query": "test", "worker_id": "w-9"}},
+		{"worker_search_context", map[string]any{"query": "test", "task_id": "t-9"}},
 		{"worker_read_board", map[string]any{"seqs": []int64{0}}},
 		{"worker_read_board", map[string]any{"seqs": []int64{1}, "since_seq": 2}},
 		{"worker_report_verify", map[string]any{"target_id": "w-1", "result": "pass", "summary": "ok", "submit_post_seq": -1}},

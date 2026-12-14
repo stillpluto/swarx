@@ -142,6 +142,7 @@ var commands = []struct {
 	{"policy", "Inspect effective default approval and merge policy (show)", (*invocation).cmdPolicy},
 	{"create", "Create a new swarm task (alias: create-task)", (*invocation).cmdCreate},
 	{"view", "Open the read-only view for a single task", (*invocation).cmdView},
+	{"context", "Manage agy test evidence (enable | status | disable | clear | ingest)", (*invocation).cmdContext},
 	{"current-model", "Read the model ID of the active foreground turn", (*invocation).cmdCurrentModel},
 	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},
 	{"assign", "Give one existing member an implementation or review assignment", (*invocation).cmdAssign},

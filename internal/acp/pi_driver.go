@@ -228,9 +228,21 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 	// Avoid redundant set_model when the session is already on the requested model
 	// because Pi's set_model recalculates thinking level and would clobber resumed history.
 	requestedModel := cmp.Or(strings.TrimSpace(spec.ForegroundModel), strings.TrimSpace(spec.Model))
-	if requestedModel != "" && formatPiModelID(state.Model) != requestedModel {
-		if err := s.SetModel(ctx, requestedModel); err != nil {
+	var requestedProvider, requestedModelID string
+	if requestedModel != "" {
+		requestedProvider, requestedModelID, err = splitPiModelID(requestedModel)
+		if err != nil {
 			return fail(err)
+		}
+		if !slices.ContainsFunc(models, func(model piModelInfo) bool {
+			return model.matches(requestedProvider, requestedModelID)
+		}) {
+			return fail(protocol.Errorf(protocol.ErrInvalidArgument, "pi model %q is not in the available model catalog", requestedModel))
+		}
+		if !state.Model.matches(requestedProvider, requestedModelID) {
+			if err := s.SetModel(ctx, requestedModel); err != nil {
+				return fail(err)
+			}
 		}
 	}
 	requestedThinking := strings.TrimSpace(spec.Thinking)
@@ -247,9 +259,8 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 		}
 		s.updateStateOptions(finalState)
 		if requestedModel != "" {
-			if actualModel := formatPiModelID(finalState.Model); actualModel != requestedModel {
-				return fail(protocol.Errorf(protocol.ErrDriverUnavailable,
-					"driver reported model %q after selecting %q", actualModel, requestedModel))
+			if err := finalState.Model.verifySelection(requestedProvider, requestedModelID); err != nil {
+				return fail(err)
 			}
 		}
 		if requestedThinking != "" && !strings.EqualFold(strings.TrimSpace(finalState.ThinkingLevel), requestedThinking) {
@@ -828,6 +839,22 @@ func splitPiModelID(full string) (provider, modelID string, err error) {
 	return provider, modelID, nil
 }
 
+func (m *piModelInfo) matches(provider, modelID string) bool {
+	return m != nil && strings.TrimSpace(m.Provider) == provider && strings.TrimSpace(m.ID) == modelID
+}
+
+func (m *piModelInfo) verifySelection(provider, modelID string) error {
+	if m.matches(provider, modelID) {
+		return nil
+	}
+	var actualProvider, actualModelID string
+	if m != nil {
+		actualProvider, actualModelID = m.Provider, m.ID
+	}
+	return protocol.Errorf(protocol.ErrDriverUnavailable,
+		"pi reported provider %q and model ID %q after selecting %q", actualProvider, actualModelID, provider+"/"+modelID)
+}
+
 // derivePiModelThinkingLevels mirrors Pi 1.5.2's model thinking level derivation
 // for catalog reporting before a model is selected.
 func derivePiModelThinkingLevels(m piModelInfo) []string {
@@ -875,9 +902,8 @@ func (s *PiSession) SetModel(ctx context.Context, model string) error {
 	if err != nil {
 		return s.classifyErr(err)
 	}
-	if actual := formatPiModelID(state.Model); actual != provider+"/"+modelID {
-		return protocol.Errorf(protocol.ErrDriverUnavailable,
-			"pi reported model %q after set_model %q", actual, provider+"/"+modelID)
+	if err := state.Model.verifySelection(provider, modelID); err != nil {
+		return err
 	}
 	s.updateStateOptions(state)
 	if len(levels) > 0 {

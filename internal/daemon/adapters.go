@@ -49,6 +49,10 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	}
 
 	scopedWorkerMCP := hasScopedWorkerMCP(cfg, mcpServers)
+	scopedMCPServer := ""
+	if scopedWorkerMCP && cfg.Profile.Agent == protocol.AgentOpenCode {
+		scopedMCPServer = mcpServers[0].Name
+	}
 	needPiDir := cfg.Profile.Agent == protocol.AgentPi && a.piSessionDir != "" && strings.TrimSpace(env["SWARX_PI_SESSION_DIR"]) == ""
 	needCodexMCP := cfg.Profile.Agent == protocol.AgentCodex && scopedWorkerMCP
 	if needPiDir || needCodexMCP {
@@ -73,9 +77,10 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		Thinking:        cfg.Profile.Thinking,
 		ResumeSessionID: cfg.ResumeSessionID,
 		MCPServers:      mcpServers,
+		ScopedMCPServer: scopedMCPServer,
 		Env:             env,
 		VerifySelection: cfg.Profile.Source == "catalog" ||
-			(cfg.Profile.Agent == protocol.AgentPi && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != "")),
+			((cfg.Profile.Agent == protocol.AgentPi || cfg.Profile.Agent == protocol.AgentOpenCode) && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != "")),
 		OnEvent: func(ev acp.Event) {
 			if cfg.OnActivity != nil {
 				if act := ev.ToWorkerActivity(cfg.TaskID, cfg.WorkerID, cfg.WorkerName); act != nil {
@@ -89,7 +94,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			userApprovalReason, defaultUserApprovalReason := workerUserApprovalReasons(req, scopedWorkerMCP)
 			prompt := swarm.PermissionPrompt{
 				ToolName:                  req.Normalized.ToolName,
-				Action:                    classifyNormalizedAction(req.Normalized),
+				Action:                    classifyNormalizedAction(req),
 				Command:                   req.Normalized.Command,
 				Paths:                     req.Normalized.Paths,
 				Cwd:                       req.Normalized.Cwd,
@@ -128,7 +133,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 }
 
 func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
-	if (cfg.Profile.Agent != protocol.AgentCodex && cfg.Profile.Agent != protocol.AgentPi) || len(servers) != 1 {
+	if len(servers) != 1 || (cfg.Profile.Agent != protocol.AgentCodex && cfg.Profile.Agent != protocol.AgentPi && cfg.Profile.Agent != protocol.AgentOpenCode) {
 		return false
 	}
 	server := servers[0]
@@ -138,7 +143,7 @@ func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) 
 }
 
 func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
-	if req.Driver != protocol.AgentCodex && req.Driver != protocol.AgentPi {
+	if req.Driver != protocol.AgentCodex && req.Driver != protocol.AgentPi && req.Driver != protocol.AgentOpenCode {
 		return "", ""
 	}
 	if req.Driver == protocol.AgentCodex && req.Normalized.ToolName == "request_permissions" {
@@ -146,6 +151,9 @@ func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (
 	}
 	if server := req.Normalized.MCPServer; server != "" && !(scopedWorkerMCP && server == "swarx") {
 		return "", "This MCP tool is outside the task's scoped Swarx server and has no matching policy rule. User approval is required."
+	}
+	if req.Driver == protocol.AgentOpenCode && req.Normalized.ToolKind == "other" && req.Normalized.MCPServer == "" {
+		return "", "OpenCode reported an unclassified tool with no matching policy rule. User approval is required."
 	}
 	return "", ""
 }
@@ -162,7 +170,20 @@ func (s *acpSessionAdapter) Prompt(ctx context.Context, text string) (swarm.Turn
 	return swarm.TurnResult{StopReason: res.StopReason, Text: res.Text}, nil
 }
 
-func classifyNormalizedAction(tc acp.NormalizedToolCall) policy.ActionKind {
+func classifyNormalizedAction(req acp.PermissionPrompt) policy.ActionKind {
+	tc := req.Normalized
+	if req.Driver == protocol.AgentOpenCode {
+		switch tc.ToolKind {
+		case "read", "edit", "search":
+			if len(tc.Paths) == 0 {
+				return policy.ActionUnresolvedTarget
+			}
+		case "execute":
+			if tc.Command == "" {
+				return policy.ActionUnresolvedTarget
+			}
+		}
+	}
 	name := strings.ToLower(strings.TrimSpace(tc.ToolName))
 	kind := strings.ToLower(strings.TrimSpace(tc.ToolKind))
 	if tc.MCPServer != "" || strings.HasPrefix(name, "mcp_") || strings.HasPrefix(name, "worker_") || strings.HasPrefix(name, "swarm_") {

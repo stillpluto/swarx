@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +18,26 @@ import (
 	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/worktree"
 )
+
+// Context readers and OpenCode's injected services belong to one process.
+// Keep the existing retry behavior for other worker credentials.
+type workerGrant struct {
+	token          string
+	contextEnabled bool
+	processScoped  bool
+}
+
+func (c *Coordinator) grantWorker(id, driver string, shared bool) workerGrant {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := c.workerGrants[id]
+	grant := workerGrant{token: prev.token, contextEnabled: shared, processScoped: shared || driver == protocol.AgentOpenCode}
+	if grant.token == "" || prev.processScoped || grant.processScoped {
+		grant.token = generateSecret()
+	}
+	c.workerGrants[id] = grant
+	return grant
+}
 
 type workerRunner struct {
 	coord    *Coordinator
@@ -36,7 +57,7 @@ type workerRunner struct {
 	profile                 profile.Profile
 	resumeID                string
 	workingDir              string
-	workerToken             string
+	grant                   workerGrant
 	needsVerificationOutput bool
 }
 
@@ -111,6 +132,10 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		return protocol.SpawnWorkerResponse{}, err
 	}
 
+	shareContext, err := c.hasWorkerContext(ctx, task)
+	if err != nil {
+		return protocol.SpawnWorkerResponse{}, err
+	}
 	foregroundModel := ""
 	if prof.ID == "self" && prof.Source == "synthesized" {
 		foregroundModel = strings.TrimSpace(req.ForegroundModel)
@@ -229,10 +254,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		return protocol.SpawnWorkerResponse{}, err
 	}
 
-	token := generateSecret()
-	c.mu.Lock()
-	c.workerTokens[worker.ID] = token
-	c.mu.Unlock()
+	grant := c.grantWorker(worker.ID, prof.Agent, shareContext)
 
 	preBriefSeq, _ := c.store.LatestBoardSeq(ctx, taskID)
 	if preBriefSeq > 0 {
@@ -293,7 +315,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 			roster = append(existingWorkers, worker)
 		}
 		initialPrompt := buildInitialWorkerPrompt(task, worker, briefPost, roster)
-		c.launchWorkerRunner(worker, prof, "", initialPrompt, briefPost.Seq, nil, token)
+		c.launchWorkerRunner(worker, prof, "", initialPrompt, briefPost.Seq, nil, grant)
 	}
 
 	return protocol.SpawnWorkerResponse{
@@ -370,7 +392,10 @@ func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, promp
 		if uerr := c.store.UpdateWorkerRound(ctx, worker.ID, task.Round); uerr != nil {
 			return protocol.WorkerActionResponse{}, uerr
 		}
-		worker.Round = task.Round
+		worker, err = c.store.GetWorker(ctx, worker.ID)
+		if err != nil {
+			return protocol.WorkerActionResponse{}, err
+		}
 	}
 
 	return c.resolveAndResumeWorker(ctx, task, ws, worker, switchProfile, prompt, reason)
@@ -410,6 +435,10 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	extraPrompt string,
 	reason string,
 ) (protocol.WorkerActionResponse, error) {
+	shareContext, err := c.hasWorkerContext(ctx, task)
+	if err != nil {
+		return protocol.WorkerActionResponse{}, err
+	}
 	// Stop any active runner for this worker cleanly before re-opening.
 	c.stopWorkerRunner(worker.ID)
 
@@ -420,18 +449,12 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	}
 	// A restored session can retain its last model or thinking level. Clear
 	// explicit bindings in a fresh session when switching to a driver default.
-	needsDefaultModel := targetProf.Model == "" && (clearBinding || ((targetProf.Agent == protocol.AgentCodex || targetProf.Agent == protocol.AgentPi) && profileChanged))
-	needsDefaultThinking := targetProf.Agent == protocol.AgentPi && profileChanged && targetProf.Thinking == ""
+	needsDefaultModel := targetProf.Model == "" && (clearBinding || ((targetProf.Agent == protocol.AgentCodex || targetProf.Agent == protocol.AgentPi || targetProf.Agent == protocol.AgentOpenCode) && profileChanged))
+	needsDefaultThinking := (targetProf.Agent == protocol.AgentPi || targetProf.Agent == protocol.AgentOpenCode) && profileChanged && targetProf.Thinking == ""
 	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel && !needsDefaultThinking && !(profileChanged && worker.Model != "")
 	handoff := "context_injection"
 
-	c.mu.Lock()
-	token := c.workerTokens[worker.ID]
-	if token == "" {
-		token = generateSecret()
-		c.workerTokens[worker.ID] = token
-	}
-	c.mu.Unlock()
+	grant := c.grantWorker(worker.ID, targetProf.Agent, shareContext)
 
 	cwd := worker.WorktreePath
 	if cwd == "" {
@@ -446,7 +469,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 		// Same driver: prefer cross-process session/load first; fall back to
 		// context injection if session/load is unsupported or fails.
 		if canLoad {
-			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, worker.NativeSessionID, token)
+			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, worker.NativeSessionID, grant)
 			if openErr == nil {
 				preOpened = sess
 				resumeID = sess.NativeSessionID()
@@ -466,7 +489,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 		// Cross-profile / cross-driver OR session/load fallback: open fresh session
 		// and inject task goal, conventions, key board history, and latest diff!
 		if preOpened == nil {
-			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, "", token)
+			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, "", grant)
 			if openErr != nil {
 				_ = c.setWorkerStatus(ctx, task.ID, worker.ID, protocol.WorkerFailed, openErr.Error())
 				return protocol.WorkerActionResponse{}, openErr
@@ -509,7 +532,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	c.touchTaskActivity(task.ID)
 
 	if c.runtime != nil {
-		c.launchWorkerRunner(updated, targetProf, resumeID, promptText, 0, preOpened, token)
+		c.launchWorkerRunner(updated, targetProf, resumeID, promptText, 0, preOpened, grant)
 	}
 
 	return protocol.WorkerActionResponse{
@@ -1161,8 +1184,11 @@ func (c *Coordinator) launchWorkerRunner(
 	initPrompt string,
 	initBriefSeq int64,
 	preOpened WorkerSession,
-	token string,
+	grant workerGrant,
 ) {
+	if grant.contextEnabled && initBriefSeq > 0 {
+		initPrompt += "\n需要复用先前的实验或调查结果时，可用 worker_search_context 查询本任务证据。核对来源和版本，必要时重新验证。\n"
+	}
 	rctx, cancel := context.WithCancel(context.Background())
 	runner := &workerRunner{
 		coord:                   c,
@@ -1179,7 +1205,7 @@ func (c *Coordinator) launchWorkerRunner(
 		profile:                 prof,
 		resumeID:                resumeID,
 		workingDir:              worker.WorktreePath,
-		workerToken:             token,
+		grant:                   grant,
 		needsVerificationOutput: worker.Role == protocol.RoleVerifier && worker.BranchName == "",
 	}
 
@@ -1207,6 +1233,9 @@ func (c *Coordinator) launchWorkerRunner(
 func (c *Coordinator) stopWorkerRunner(workerID string) {
 	c.mu.Lock()
 	r, ok := c.runners[workerID]
+	if c.workerGrants[workerID].processScoped {
+		delete(c.workerGrants, workerID)
+	}
 	if ok {
 		delete(c.runners, workerID)
 	}
@@ -1235,11 +1264,18 @@ func (c *Coordinator) openSessionForWorker(
 	prof profile.Profile,
 	cwd string,
 	resumeSessionID string,
-	workerToken string,
+	grant workerGrant,
 ) (WorkerSession, error) {
 	var mcpServers []MCPServerConfig
 	if c.cfg.WorkerMCPConfig != nil {
-		mcpServers = c.cfg.WorkerMCPConfig(worker.TaskID, worker.ID, workerToken)
+		mcpServers = c.cfg.WorkerMCPConfig(worker.TaskID, worker.ID, grant.token)
+		if grant.contextEnabled && len(mcpServers) == 1 && mcpServers[0].Name == "swarx" {
+			mcpServers = slices.Clone(mcpServers)
+			env := make(map[string]string, len(mcpServers[0].Env)+1)
+			maps.Copy(env, mcpServers[0].Env)
+			env[protocol.EnvContextEnabled] = "1"
+			mcpServers[0].Env = env
+		}
 	}
 	return c.runtime.OpenSession(ctx, SessionConfig{
 		TaskID:          worker.TaskID,
@@ -1299,6 +1335,9 @@ func (r *workerRunner) run() {
 		r.coord.mu.Lock()
 		if cur, ok := r.coord.runners[r.workerID]; ok && cur == r {
 			delete(r.coord.runners, r.workerID)
+			if r.grant.processScoped && r.coord.workerGrants[r.workerID] == r.grant {
+				delete(r.coord.workerGrants, r.workerID)
+			}
 		}
 		r.coord.mu.Unlock()
 	}()
@@ -1313,7 +1352,7 @@ func (r *workerRunner) run() {
 		if err != nil {
 			return
 		}
-		opened, err := r.coord.openSessionForWorker(r.ctx, w, r.profile, r.workingDir, r.resumeID, r.workerToken)
+		opened, err := r.coord.openSessionForWorker(r.ctx, w, r.profile, r.workingDir, r.resumeID, r.grant)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -1658,7 +1697,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 		b.WriteString(workerHandoffPrompt)
 	}
 
-	fmt.Fprintf(&b, "Assignment (#%d):\n%s\n", brief.Seq, brief.Body)
+	fmt.Fprintf(&b, "Brief (#%d):\n%s\n", brief.Seq, brief.Body)
 	return b.String()
 }
 

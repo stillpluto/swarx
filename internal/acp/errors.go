@@ -51,11 +51,24 @@ func ClassifyError(driver string, err error, stderr string) *protocol.Error {
 		details["driver"] = driver
 	}
 	trimmedStderr := strings.TrimSpace(stderr)
-	if trimmedStderr != "" {
+	// OpenCode may echo inline provider configuration or an injected MCP
+	// environment in its own diagnostics. Classify those errors before exposing
+	// only their status and category to the caller.
+	exposeDriverOutput := driver != protocol.AgentOpenCode
+	if exposeDriverOutput && trimmedStderr != "" {
 		details["stderr"] = trimmedStderr
 	}
+	cause := err
+	if !exposeDriverOutput {
+		cause = nil
+		if errors.Is(err, context.Canceled) {
+			cause = context.Canceled
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			cause = context.DeadlineExceeded
+		}
+	}
 	wrap := func(code protocol.ErrorCode, msg string, retryable bool) *protocol.Error {
-		return protocol.WrapError(code, msg, err).WithRetryable(retryable).WithDetails(details)
+		return protocol.WrapError(code, msg, cause).WithRetryable(retryable).WithDetails(details)
 	}
 
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -66,17 +79,21 @@ func ClassifyError(driver string, err error, stderr string) *protocol.Error {
 	var reqErr *sdk.RequestError
 	if errors.As(err, &reqErr) {
 		details["rpc_code"] = reqErr.Code
-		if len(reqErr.Data) > 0 {
+		if exposeDriverOutput && len(reqErr.Data) > 0 {
 			details["rpc_data"] = string(reqErr.Data)
+		}
+		message := ""
+		if exposeDriverOutput {
+			message = ": " + reqErr.Message
 		}
 		combined := strings.ToLower(reqErr.Message + " " + string(reqErr.Data) + " " + trimmedStderr)
 		switch {
 		case reqErr.Code == 429 || reqErr.Code == -32029 || matchesQuota(combined):
-			return wrap(protocol.ErrQuotaExhausted, fmt.Sprintf("driver %q quota exhausted: %s", driver, reqErr.Message), true)
+			return wrap(protocol.ErrQuotaExhausted, fmt.Sprintf("driver %q quota exhausted%s", driver, message), true)
 		case reqErr.Code == -32000: // ACP auth_required
-			return wrap(protocol.ErrUnauthorized, fmt.Sprintf("driver %q authentication required: %s", driver, reqErr.Message), false)
+			return wrap(protocol.ErrUnauthorized, fmt.Sprintf("driver %q authentication required%s", driver, message), false)
 		default:
-			return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q rpc error (%d): %s", driver, reqErr.Code, reqErr.Message), reqErr.Code == -32603)
+			return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q rpc error (%d)%s", driver, reqErr.Code, message), reqErr.Code == -32603)
 		}
 	}
 
