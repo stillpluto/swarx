@@ -1,83 +1,112 @@
-# 协作操作
+# Swarx operations
 
-## 前台标识和模型读取
+Use the section that matches the next decision. For CLI syntax, run `swarx <command> --help` in the foreground terminal. Put flags before positional text.
 
-使用当前客户端在 Swarx 中的标识。例如，内置的 Codex 读取适配使用 `codex`，Antigravity 使用 `agy`。其他已接入的宿主若能直接提供本回合模型 ID，可在派工请求中传入该值，无需调用本地读取命令。后台执行仍需相应的可用驱动。
+## Task continuity
 
-## CLI 派工速查
+Check the task ID, workspace, round, and `lead_owner` with `swarm_status` or `swarx status`. If several conversations share an MCP server without distinct session identities, use each conversation's foreground terminal with its host session ID or a distinct `SWARX_LEAD_SOURCE`.
 
-首次派工时在项目目录查询名册。将示例中的任务 ID、成员名、模型、档位和职责替换为实际值；模型和档位使用该驱动返回的精确 ID。已设置 `SWARX_TASK_ID` 的环境会沿用当前任务。
+| Task state | Action |
+| --- | --- |
+| Open with workers | Continue the current round. Inspect existing assignments before adding work. |
+| Open without workers | Use `reuse_task_id` on `swarm_create_task` or `create --reuse-task` to update the task in place. |
+| Completed | Use `swarm_reopen` or `swarx reopen` to start a new round. Restore any isolation rules before dispatch. |
+| Failed or cancelled | Create a new task. |
 
-```sh
-swarx --json profiles list --lead-agent agy
-swarx --json create-task --lead-agent agy --title "任务标题" --goal "验收目标"
-swarx --json spawn --task TASK_ID --name MEMBER --agent codex --model MODEL_ID --thinking LEVEL --brief "负责范围、产物及验收条件"
-swarx --json wait --task TASK_ID
-swarx --json board --task TASK_ID --seqs 16
-```
+Spawning, posting an ordinary message, or reusing a completed task can reopen it. Use read-only status and board queries for inspection. A retry can reopen a round only if it had no isolation or threads. A reused name identifies a new worker in the new round.
 
-名册包含已授权的预设和驱动报告的模型选项。一次性选择可通过 `--agent`、`--model` 和可选的 `--thinking` 派工；MCP 的对应字段是 `agent`、`model`、`thinking`。用户需要刷新驱动目录时使用 `swarx models --refresh`。项目或任务限定预设时，直选也须符合该限制。查询失败时按返回的驱动和错误处理，避免将配置全文写入日志。
+For an ownership conflict, identify the current owner first. Transfer control only at the user's request, from the receiving session, using `swarx takeover --task <id> --from <lead_owner>`.
 
-共享目录默认核对整仓版本。若本次验收只涉及明确的源码、目录和依赖，可在派工时重复传 `--verify-path`（MCP 使用 `verify_paths`）列出全部验收输入。临时脚本、截图和日志写入验证员首轮提示提供的证据目录。需要交付的测试脚本应作为送验版本的一部分。
+## Profiles and models
 
-## 共享目录整体验收
+Model discovery can start local drivers. Restrict both discovery and dispatch to the user's authorized choices. An installed or signed-in client alone grants no permission.
 
-多名成员在同一共享工作区（Git 仓库或普通目录）交付、且需要一次整体验收时，先收齐各自的 `submit_verify` 帖，再派一名在共享目录中的独立验证员。派工说明应给出需覆盖的送验序号和验收条件。验证员在共享目录运行时，临时验证脚本、截图和日志只写入证据目录（正常结单时会自动清理），需要交付的测试代码应由执行成员或负责人纳入送验版本。
+| Operation | MCP | CLI |
+| --- | --- | --- |
+| Discover profiles | `swarm_list_profiles` with `task_id` or workspace and lead | `profiles list` with `--task` or `--workspace` and `--lead-agent` |
+| Limit discovery | `task_allowlist` | `--allow` |
+| Limit a new task | `allowed_profiles` | `create --allow-profile` |
+| Use a named profile | `swarm_spawn` with `profile_id` | `spawn --profile` |
+| Make a one-time selection | `agent`, `model`, optional `thinking` | `--agent`, `--model`, optional `--thinking` |
 
-1. 验证员读取送验帖，在测试前调用 `worker_integration_snapshot(covered_submit_seqs=[...])`。Git 目录默认覆盖整仓并纳入各项送验声明的验证路径；非 Git 目录汇总各项送验与 `verify_paths` 指定的路径（未指定时覆盖整个工作区，自动排除 `.swarx-verify-*`）。若整体验收还依赖其他被 Git 忽略或新生成的集成产物，可以通过 `verify_paths` 补充。
-2. 在回执中的 `worktree_path` 运行验收。用 `worker_report_verify` 提交 `integration_snapshot_seq`（快照帖序号）、`result` 和 `summary`。失败时提供 `failed_tests` 和 `repro_steps`。
-3. 负责人收到整体验收通过的正式 `verify_pass` 后，使用普通 `swarm_complete` 或 `swarx complete`。Swarx 会重新核对测试使用的工作区版本，按序号核销已列出的共享送验，并在结单帖记录被较新送验替代的覆盖项。未覆盖的最新送验和隔离分支仍各自走验收。工作区发生变化时，取新快照并重新验证。
+Use exact IDs from the authorized catalog. Leave unspecified settings unchanged. For the generated `self` profile, obtain the active turn's model from the host or `swarx current-model --lead-agent <client>`. Supported CLI clients can resolve it with `--foreground-model current`. If a required choice cannot be verified, explain what is missing. Never print the environment, credentials, or raw session history.
 
-## 成员预设
+For a new pair, `swarm_team` takes a `goal`, a `profile` for the first worker (default `self`), and a `reviewer` for the second (default the first profile). The CLI uses `swarx team` with `--agent` for the lead and `--profile` and `--reviewer` for the workers. Preview with `dry_run=true` or `--dry-run`. If setup must precede dispatch, create the task and spawn workers separately.
 
-用户要求新增或调整预设时，用 `swarx profiles set`；需要收窄项目白名单时，用 `swarx profiles allow`。只填写用户指定的模型和推理档位。运行 `swarx profiles validate`，说明不兼容的档位，再查名册确认结果。发现本机装有某个 CLI 不代表用户已授权使用它的订阅。
+Change persistent settings only when requested. `swarx profiles set` replaces the named profile and defaults to global scope. For project changes, use `--scope repo` and preserve existing fields the user wants to keep. Use `swarx profiles allow` to narrow project access. Validate with `swarx profiles validate --allow <profile>` and confirm the effective selection. Refresh a specific catalog with `swarx models --allow <profile> --refresh`.
 
-## 审批和合入
+## Task views
 
-- 新任务未指定策略时使用 `always_allow`，自动放行所有可委托的 `ask`。代合入默认关闭。用 `swarx policy show` 查看新任务的默认值，用 `swarm_status` 核实已有任务的实际权限。项目设置优先于全局设置。
-- 硬拒绝直接生效，不能通过审批解除。对 `non_delegable` 或 `manual` 下的待决请求，由前台向用户说明范围、原因和影响，请用户本人执行 `swarx approve --task TASK --id ID --allow` 或将末尾改为 `--deny`。前台不得以用户身份执行该命令。
-- 用户选择 `lead_delegated` 时，前台通过 `swarm_approve` 或 `swarx approve --as-lead` 处理可委托请求。业务取舍始终走澄清流程。
-- 多人改动有冲突风险时，可用 `worktree=auto` 或 `on`。独立 worktree 的改动送验时用成员分支的提交 SHA 标识版本，遵守项目的提交授权。合入前核对送验 SHA、验证结论和用户的合入授权。缺少授权、版本变化或发生冲突时，保留分支和现场供用户处理。
-- 用 `swarm_merge` 处理获授权的合入。审批模式只能由用户配置或通过 `swarx approve-mode` CLI 切换。使用消息板或 API 沟通。
+Honor explicit browser or disabled settings. If the host has a visible preview tool, request `view=panel` on team launch, task creation, or explicit reopen. The CLI flag is `--view panel`. Otherwise omit the option and let Swarx choose.
 
-前台 CLI 连接本地 Swarx socket 时也要遵守宿主的沙箱权限。若出现连接权限错误，按宿主的正常授权流程处理。
+Read `view` from the result or `data.view` from CLI JSON. For `target=panel`, immediately open that response's `view.url` beside the conversation. In Codex, use `open_in_codex` with `placement=right`, `target.type=browser`, and `target.url` set to that URL. If the preview fails, use `swarx view --task <id> --view browser` in the same environment.
 
-Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的用户审批模式，使驱动转交的请求进入任务策略和审计。沙箱内可直接执行的动作仍由驱动处理。扩大沙箱权限（`request_permissions`）默认及项目级配置下须由用户决定，仅当用户在全局 `~/.config/swarx/policy.yaml` 显式配置放行规则（且未被项目级规则拒绝）时自动放行。有明确项目或全局规则的第三方 MCP 工具遵从有效策略（`rules` 不得绕过后台成员禁止调用 `swarm_*` 的限制）；没有匹配规则时，需用户审批。完整配置项与示例见 `docs/policy.md`；诊断应检查实际生效模式、工具调用结果及权限记录。
+For `link`, relay the warning and link to the user. For `app`, `browser`, `existing`, or an absent view, take no further display action. Keep local URLs out of worker messages. A display failure leaves the task intact.
 
-## 查看与运维控制
+## Assignments and submissions
 
-- 查看任务快照与成员状态用 `swarm_status`（CLI 对应 `status`）；只读消息板用 `swarm_board`（CLI 对应 `board`，支持传 `seqs` 拉取指定序号帖子），不会推进前台阅读游标。
-- 成员运维统一使用 `swarm_worker`（`action` 取 `stop`、`retry` 或 `switch_profile`）：停止异常或不再需要的成员传 `action="stop"`（CLI 对应 `stop`）；对失败、已停止或配额恢复后的成员续跑传 `action="retry"`（CLI 对应 `retry`）；切换成员预设传 `action="switch_profile"` 并附 `profile_id`（CLI 对应 `switch-profile`）。
+Set file ownership and the expected deliverable in each brief. For a new formal assignment, use `swarm_assign` or `swarx assign` with one available current-round `member`, an `assignment_type`, and a `body` that states the acceptance criteria. Serialize formal implementation assignments in the same workspace. Keep the original assignment for rework.
 
-## 等待事件
+| Work issued | Required response |
+| --- | --- |
+| Ordinary brief | Report findings on the board. For changes, use `worker_submit_verify` and **omit** `assignment_seq`. |
+| Implementation assignment | Use `worker_submit_verify` with the original assignment's board sequence as `assignment_seq` on every submission. |
+| Review assignment | Inspect the recorded workspace version. Use `worker_post` with `assignment_seq`, `result` (`pass` or `fail`), and supporting evidence in `body`. On recheck, keep the assignment number and set `review_seq` to the new notice's sequence. |
 
-- 普通的 `swarm_post` 和 `worker_post` 消息按 `recipients` 投递，CLI 对应 `swarx post --to`。普通消息支持本轮成员名或 ID、`lead`、`all` 及角色组。后台成员不能发给 `user`。省略或传空列表仅留记录，正文中的 `@name` 不会唤醒成员。负责人追加交付时使用 `swarm_assign`（CLI 对应 `swarx assign`），指定一名本轮可行动的成员，并填写 `assignment_type="implementation"` 或 `"review"`。
-- 实施成员送验时，将工单序号传给 `worker_submit_verify(assignment_seq=...)`。Swarx 自动选择验证员，缺少验证员时交负责人签收。验证员打回时，原成员按原工单号复交；专人验收或返工期间，同一共享目录的下一份正式实施须等复验通过。
-- 复核工单发布时记录任务目录及工作区指纹。复核成员检查该目录，通过 `worker_post(assignment_seq=..., result="pass"|"fail", body=...)` 提交结论和证据，回执自动通知负责人。如果收到重查通知，按通知绑定的版本重新检查，使用原 `assignment_seq`，并传 `review_seq` 指明该通知的消息板序号（CLI 对应 `swarx post --assignment-seq SEQ --review-seq RECHECK_SEQ --result pass|fail`）。
-- `swarm_status` 的 `pending_assignments` 列出未交付的实施工单和未通过的复核工单。提交回执和普通完工都会核对工作区指纹。如果版本已变化，系统拒绝将旧复核用于当前工作区，并向原复核成员发布重查通知。重复尝试会复用仍有效的通知。
-- `board_message`：收到直接发给 `@lead` 的消息板新帖，核对发件人、内容和关联 SHA，按需回复、调度成员或直接采纳结果。
-- `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办，或通过 `swarm_worker` 执行 `stop`、`retry` 或 `switch_profile`。
-- 收到 `permission_requested` 时按上述审批边界处理。用 `swarm_inbox` 查漏待处理的权限和澄清请求。
-- 收到 `clarification_requested` 时，前台按已有约定处理实现细节。遇到未明确的业务决策，先在原对话询问用户，再把问题的 `post.seq` 作为 `swarm_reply` 的 `reply_to_seq` 回填答案。
-- `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
-- `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。对于 agy 指定单一预设的[证据共享任务](task-context.md)，先报告失败原因，只有用户明确选择后才能切换。
-- `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；原交付需要修订时用 `swarm_post` 通知原成员，并保留原工单号；独立的后续交付用 `swarm_assign` 派工。只读任务可根据成员回帖直接验收。
+For coordination, use `recipients` or `post --to` to notify current workers or role groups directly. Text mentions have no routing effect. Without recipients, matching thread subscriptions can still notify readers.
 
-## 主题与公开时机
+## Independent reviews
 
-1. 负责人在本轮首次派工前调用 `swarm_thread(task_id=..., action="isolate")`，限制普通消息和成员差异查询。工作树隔离需要单独设置并核对。先让成员按约定待命，拿到本轮 ID 后再建主题。
-2. 例如 `swarm_thread(task_id=..., action="create", name="cause", topology="mesh", members=["a","b"], mode="barrier", share="evidence", subscribers=["a","b"])`。用普通 `swarm_post` 分别通知两人开始。成员在 `worker_post(thread="cause", content="hypothesis", body=..., evidence=...)` 中把判断和可公开的样本分开。首份冻结后不可重写。全部到齐时系统追加证据副本。用 `worker_read_board(thread="cause")` 拉取，原帖引用仍遵循原权限。修正判断另开主题并用 `cites` 记录依据。
-3. `immediate` 即时共享，`barrier` 交齐后公开，`late_fusion` 将冻结的首稿仅交负责人。通路选 `star`（负责人与各成员）、`peer`（固定双人）、`mesh`（组内共享）、`pipeline`（依次单向传递）或 `custom`（分别给出 `writers` 和 `readers`）。只读可省略订阅。需要行动时指定有权读取的具体收件人，或者用 `worker_thread(action="subscribe", name=..., events=["evidence"])` 订阅。取消订阅只停止后续通知。负责人通过 `swarm_thread(action="audit", task_id=...)` 区分路由、成员回合完成、读取与引用。
-4. 屏障未齐时，先检查阻塞。决定提前公开时由负责人 `advance`，写明 `reason`，缺席者不参与公开。放弃交流用 `close`。验收仍走原有工单、送验和复核机制。隔离轮仅由负责人显式配对的验证员接收成员送验，未配对的直接交负责人。
+For independent first judgments, call `swarm_thread` with `action=isolate` or `swarx thread isolate` before the first spawn. Give workers equivalent source material. Check their actual worktrees and starting revisions separately. Shared files and prior sessions can reveal another reviewer's conclusions.
 
-## 处理结单冲突
+If reviewers need a named thread, have them wait until you can create it with current worker IDs. Choose `star` for lead-to-worker communication, `peer` for a pair, `mesh` for a group, `pipeline` for ordered delivery, or `custom` for explicit writers and readers.
 
-`complete` 返回仍在工作的成员或待验帖时，先按序号读取原帖及之后的正式回执。指定给验证员的送验由验证员完成。直接路由给负责人的送验，经实际核验可用 `--accept-submit SEQ --reason "依据"` 签收，多份可重复传参。同一共享目录连续送验时，逐条签收已核验的交付。较新的全仓送验可作为最终版本依据，结单记录保留它覆盖的送验序号；旧交付声明的输入范围单独校验。存在遗留且明确决定中断时，用 `--interrupt --reason "中断原因与遗留事项"` 并向用户披露。`--force-cleanup` 独立控制工作树清理。
+- `immediate` shares each post as it arrives.
+- `barrier` freezes each writer's first post and releases copies when all have responded. With `share=evidence`, only the dedicated `evidence` field is released. Use a new thread and `cites` for revised judgments.
+- `late_fusion` keeps each submission visible only to its author and the lead.
 
-## 重开已完工任务（第 N 轮协作）
+Specify subscribers for notifications. Use `audit` to distinguish delivery, reading, and citation. Investigate missing submissions before using `advance` with a reason to release an incomplete barrier. Use `close` to end the exchange. In an isolated round, only explicitly paired verifiers receive submissions. Unpaired submissions go to the lead.
 
-用户在同一会话对已完工任务追加需求时，无需放弃原任务：
+## Permissions and merges
 
-- 使用 `swarm_reopen`（CLI 对应 `swarx reopen --task TASK_ID [--reason ...] [--goal ...]`）开启下一轮协作，`task.round` 递增并在消息板写入 `task_reopened` 分隔帖；也可对已完工任务执行 `swarm_spawn` / 普通 `swarm_post` 或 `reuse_task_id` 自动重开。仅未配置隔离和主题的轮次可以通过 `retry` 自动重开。涉及主题或隔离时，明确重开，重新配置隔离并派出新成员。调用 `swarm_assign` 前，先让收件人成为当前轮成员。
-- 新轮次允许重新派出与上一轮同名的成员（如 `@fixer`、`@verifier`），上一轮历史记录与已停止成员保留在原轮次，不会被 `@all`、收件箱或送验签名交叉污染。
-- 失败（`failed`）或已取消（`cancelled`）的任务属于不可逆终态，须另建新任务。
+Check new-task defaults with `swarx policy show` and the active task with `swarm_status`. Project settings override global defaults. Hard denials apply in every mode.
+
+- In `always_allow` mode (the default), Swarx automatically approves delegable requests that would otherwise require confirmation.
+- In `lead_delegated` mode, use `swarm_approve` or `swarx approve --as-lead` only within the delegated scope.
+- For `manual` or `non_delegable` requests, explain the operation and impact. Give the user the task and request IDs so they can run `swarx approve --task <task> --id <request>` with `--allow` or `--deny`. Never act as the user or change the approval mode.
+
+Follow the host's permission process for local socket access. Driver sandbox permissions and task approvals apply separately. Codex sandbox expansion requires a user decision unless an effective global rule explicitly allows it. External MCP tools without a matching rule require user approval. Workers cannot call lead tools.
+
+Check the repository's commit policy before dispatching changes to isolated worktrees. Submitting from a worktree can create a commit. For a merge, confirm explicit authorization, `allow_lead_merge`, and a passing verdict on the exact branch tip before using `swarm_merge`. Preserve the branch and worktree if authorization is missing, the revision changes, or conflicts arise.
+
+## Monitoring and recovery
+
+Use `swarm_wait` or `swarx --json wait` when you need a worker event. Inspect `swarm_inbox` for pending requests and `swarm_board` with `seqs` for original posts. Board reads leave the lead cursor unchanged.
+
+| Signal | Response |
+| --- | --- |
+| `board_message` or `ready_for_lead` | Check the author, revision, and pending assignments. Distinguish progress from a formal verdict. |
+| `clarification_requested` | Resolve routine details or ask the user, then reply to the original post sequence. |
+| `permission_requested` | Apply the [active approval policy](#permissions-and-merges). |
+| `heartbeat` or `monitor_ping` | Check status, inbox, and recent posts. Read-only findings may already be available. |
+| `rework_escalated` or `merge_conflict` | Preserve the submission, inspect the diff and failed checks, and identify the decision or correction needed. |
+
+Use `swarm_worker` to stop an unneeded worker, retry a stopped or failed worker after resolving the cause, or switch profiles with `action=switch_profile` and `profile_id`. Respect any explicit model restriction. Switch only to an authorized fallback or a choice confirmed by the user.
+
+## Integration verification
+
+For shared workspaces, verification covers the whole workspace by default. Narrow it with `verify_paths` or repeated `--verify-path` only when the full input set, including dependencies, is known. Keep temporary artifacts in the verifier's evidence directory. Include deliverable tests in the submitted version.
+
+When several workers need a single combined verdict, collect the relevant `submit_verify` posts and designate an independent verifier in the shared workspace.
+
+1. Before testing, the verifier calls `worker_integration_snapshot` with `covered_submit_seqs`. Include any additional inputs in `verify_paths`. Git snapshots include the repository and declared paths. Other workspaces combine the submission scopes.
+2. Test in the returned `worktree_path`. Use `worker_report_verify` with `integration_snapshot_seq`, `result`, and `summary`. For failures, include `failed_tests` and `repro_steps`.
+3. After a formal `verify_pass`, complete normally. If inputs changed, take a fresh snapshot and rerun the checks. Uncovered submissions and isolated branches still need their own verdicts.
+
+## Completion
+
+Before closing, check for active or blocked workers, `pending_assignments`, and unresolved submissions. Compare the original submissions with subsequent verdicts. Follow any recheck notice for changed inputs. A dedicated verifier must resolve submissions routed to that verifier.
+
+For each pending submission routed to the lead, verify the actual work and supply its sequence in `accept_submits` with a `reason` on `swarm_complete`. The CLI accepts repeated `--accept-submit` with `--reason`. Check the declared inputs even if a later submission covers the entire workspace.
+
+Use `interrupt` with a reason only for a deliberate early stop. Report unresolved work to the user. Forced worktree cleanup is a separate decision.
