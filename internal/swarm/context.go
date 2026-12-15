@@ -57,6 +57,7 @@ type contextBinding struct {
 	servers                               []string
 	lastSkip                              string
 	background                            map[string]evidence.Background
+	files                                 evidence.HostFiles
 }
 
 func (c *Coordinator) binding(owner string) contextBinding {
@@ -121,6 +122,7 @@ func (c *Coordinator) enableContext(ctx context.Context, task protocol.Task, own
 		taskID: task.ID, host: host, root: root, scope: scope, round: task.Round,
 		after: max(prev.after, after), generation: rand.Text(), servers: req.MCPServers,
 		background: make(map[string]evidence.Background),
+		files:      evidence.HostFiles{Home: c.cfg.HomeDir, EnabledAt: time.Now()},
 	}
 	return nil
 }
@@ -218,12 +220,22 @@ func (c *Coordinator) IngestContext(ctx context.Context, taskID, generation stri
 			return res, nil
 		}
 	}
-	o, skip := evidence.Prepare(event, b.root, b.scope, b.servers)
+	o, skip := b.files.Prepare(event, b.root, b.scope, b.servers)
 	if skip == "" {
 		o.TaskID, o.Round, o.SourceConversationID, o.ToolCallID = b.taskID, b.round, event.ConversationID, event.ToolCallID
 		o.ObservedAt = time.Now().UTC()
 		o.Revision, o.VersionStatus = observationRevision(ctx, b.root)
 		res.Stored, err = c.store.AppendObservation(ctx, o)
+		// A larger copy may not fit in the remaining round budget. Preserve
+		// the original preview when possible, without opening the file again.
+		if protocol.IsCode(err, protocol.ErrQuotaExhausted) && o.RecoveredFrom != "" {
+			event.Output = nil
+			preview, reason := b.files.Prepare(event, b.root, b.scope, b.servers)
+			if reason == "" && preview.Truncated {
+				o.Body, o.Completeness, o.Missing, o.Truncated, o.RecoveredFrom = preview.Body, preview.Completeness, preview.Missing, true, ""
+				res.Stored, err = c.store.AppendObservation(ctx, o)
+			}
+		}
 		if protocol.IsCode(err, protocol.ErrQuotaExhausted) {
 			skip, err = "round quota reached", nil
 		}

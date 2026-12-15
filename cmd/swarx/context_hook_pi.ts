@@ -12,8 +12,8 @@ function send(event) {
       timeout: 1200,
       killSignal: "SIGKILL",
     });
-    child.once("error", () => resolve());
-    child.once("close", () => resolve());
+    child.once("error", () => resolve(undefined));
+    child.once("close", () => resolve(undefined));
     child.stdin.on("error", () => {});
     child.stdin.end(payload);
   });
@@ -39,7 +39,25 @@ export default function swarxContext(pi) {
     const input = event.input ?? {};
     const path = input.path ?? input.filePath ?? input.file_path;
     const toolInput = written ? (typeof path === "string" ? { path } : {}) : input;
-    const truncated = event.details?.truncated;
+    const clip = event.details?.truncation;
+    const truncated = clip?.truncated ?? event.details?.truncated;
+    const shell = name === "bash" || name === "powershell";
+    const result = shell ? event.structuredContent : undefined;
+    let structured;
+    // Pi renders only a tail, but exposes a separate bounded shell result.
+    // Don't read temporary paths or replace text changed by earlier handlers.
+    if (shell && truncated === true && typeof clip?.content === "string" &&
+        clip.content && output.startsWith(clip.content)) {
+      const footer = output.slice(clip.content.length);
+      if (!footer || /^\n\n\[Showing [^\n]*\](?:\n\nCommand exited with code -?\d+)?$/.test(footer)) {
+        output = clip.content;
+        if (result?.truncated === false && typeof result.output === "string" &&
+            Number.isSafeInteger(result.exit_code) && clip.totalBytes <= 1024 * 1024 &&
+            Buffer.byteLength(result.output) === clip.totalBytes) {
+          structured = { text: result.output, bytes: clip.totalBytes };
+        }
+      }
+    }
     try {
       await send({
         hook_event_name: "PostToolUse",
@@ -50,6 +68,8 @@ export default function swarxContext(pi) {
         tool_response: output,
         cwd: ctx.cwd,
         ...(event.isError ? { is_error: true } : {}),
+        ...(Number.isSafeInteger(result?.exit_code) ? { exit_code: result.exit_code } : {}),
+        ...(structured ? { structured_output: structured } : {}),
         ...(typeof truncated === "boolean" ? { truncated } : {}),
       });
     } catch {

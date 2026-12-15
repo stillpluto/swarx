@@ -6,7 +6,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -141,13 +140,7 @@ func supportsScopedMCP(driver string) bool {
 }
 
 func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
-	if len(servers) != 1 || !supportsScopedMCP(cfg.Profile.Agent) {
-		return false
-	}
-	server := servers[0]
-	socketPath := server.Env[client.EnvSocketPath]
-	return server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env[client.EnvWorkerToken] != "" &&
-		slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID))
+	return supportsScopedMCP(cfg.Profile.Agent) && swarm.IsScopedWorkerMCP(servers, cfg.TaskID, cfg.WorkerID)
 }
 
 func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
@@ -368,21 +361,12 @@ func DefaultWorkerMCPConfig(socketPath string, binaryPath string) swarm.WorkerMC
 			{
 				Name:    "swarx",
 				Command: binaryPath,
-				Args:    swarxWorkerMCPArgs(socketPath, taskID, workerID),
+				Args:    swarm.WorkerMCPArgs(socketPath, taskID, workerID),
 				Env: map[string]string{
 					client.EnvSocketPath:  socketPath,
 					client.EnvWorkerToken: workerToken,
 				},
 			},
 		}
-	}
-}
-
-func swarxWorkerMCPArgs(socketPath, taskID, workerID string) []string {
-	return []string{
-		"--socket", socketPath,
-		"mcp", "--mode=worker",
-		"--task", taskID,
-		"--worker", workerID,
 	}
 }

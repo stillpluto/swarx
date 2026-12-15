@@ -234,12 +234,44 @@ func TestWorkspacesTasksAndWorkersCRUD(t *testing.T) {
 
 	w.HeadSHA = "bbbb"
 	testutil.NoError(t, s.SetWorkerWorkspace(ctx, w))
-	testutil.NoError(t, s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, ""))
+	testutil.NoError(t, s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, "", false))
 	gotW, err := s.GetWorkerByName(ctx, task.ID, "fixer")
 	testutil.NoError(t, err)
 	if gotW.HeadSHA != "bbbb" || gotW.NativeSessionID != "sess-123" || gotW.ProfileID != "codex" {
 		t.Fatalf("unexpected worker state: %+v", gotW)
 	}
+}
+
+func TestWorkerContextHintDeliveryTracksNativeHistory(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	ws := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, ws.ID, "Test hint delivery", "Track the actual conversation")
+	w := createTestWorker(t, ctx, s, task.ID, "reader", protocol.RoleGeneral)
+	const sessionID = "native-history"
+	setSession := func(driver string, restored bool) {
+		t.Helper()
+		testutil.NoError(t, s.UpdateWorkerSession(ctx, w.ID, sessionID, w.ProfileID, driver, "", restored))
+	}
+	check := func(driver string, want bool) {
+		t.Helper()
+		got, err := s.WorkerContextHintDelivered(ctx, w.ID, w.Round, driver, sessionID)
+		testutil.NoError(t, err)
+		if got != want {
+			t.Fatalf("context hint delivery = %v, want %v", got, want)
+		}
+	}
+	setSession(w.Driver, false)
+	testutil.NoError(t, s.MarkWorkerContextHintDelivered(ctx, w.ID, w.Round+1, w.Driver, sessionID))
+	check(w.Driver, false)
+	testutil.NoError(t, s.MarkWorkerContextHintDelivered(ctx, w.ID, w.Round, w.Driver, sessionID))
+	setSession(w.Driver, true)
+	check(w.Driver, true)
+	setSession(w.Driver, false) // A fresh runtime can return the same raw ID.
+	check(w.Driver, false)
+	testutil.NoError(t, s.MarkWorkerContextHintDelivered(ctx, w.ID, w.Round, w.Driver, sessionID))
+	setSession(protocol.AgentCodex, true)
+	check(protocol.AgentCodex, false)
 }
 
 func TestBoardCursorsPreventDuplicateWakeup(t *testing.T) {

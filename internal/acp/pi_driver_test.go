@@ -34,14 +34,14 @@ func startFakePiServer(t *testing.T, config fakepi.Config) (acp.TransportFactory
 	if config.Models == nil {
 		config.Models = []fakepi.Model{
 			{Provider: "ollama", ID: "default-a", Name: "Default A", Reasoning: true},
-			{Provider: "openrouter", ID: "meta/muse-ember-1.1:free", Name: "Slash Model", Reasoning: true},
-			{Provider: "dspool", ID: "deepseek-flash", Name: "DeepSeek Flash", Reasoning: true},
-			{Provider: "deepseek", ID: "deepseek-flash", Name: "Direct DeepSeek Flash", Reasoning: true,
+			{Provider: "catalog", ID: "vendor/example-1.1:free", Name: "Slash Model", Reasoning: true},
+			{Provider: "relay", ID: "example-fast", Name: "Example Fast", Reasoning: true},
+			{Provider: "direct", ID: "example-fast", Name: "Direct Example Fast", Reasoning: true,
 				ThinkingLevelMap: map[string]any{"low": "low", "high": "high", "max": "max", "minimal": nil, "medium": nil}},
 		}
 	}
 	config.Levels = func(model fakepi.Model) []string {
-		if model.Provider == "deepseek" && model.ID == "deepseek-flash" {
+		if model.Provider == "direct" && model.ID == "example-fast" {
 			return []string{"off", "low", "high", "max"}
 		}
 		return []string{"off", "minimal", "low", "medium", "high"}
@@ -101,7 +101,7 @@ func timeoutPi() fakepi.Config {
 }
 
 func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
-	const model = "openrouter/meta/muse-ember-1.1:free"
+	const model = "catalog/vendor/example-1.1:free"
 	t.Run("preserves defaults when omitted and handles slash model IDs", func(t *testing.T) {
 		sess, getCmds := openFakePi(t, fakepi.Config{}, acp.SessionSpec{})
 		for _, c := range getCmds() {
@@ -127,7 +127,7 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 		}
 		result, err := sess.Prompt(t.Context(), "report fixture model fields")
 		testutil.NoError(t, err, "Prompt")
-		if result.Text != "openrouter\nmeta/muse-ember-1.1:free" {
+		if result.Text != "catalog\nvendor/example-1.1:free" {
 			t.Fatalf("unexpected model fields at prompt: %q", result.Text)
 		}
 	})
@@ -139,10 +139,10 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 		wantCode protocol.ErrorCode
 	}{
 		{"clamped thinking", fakepi.Config{ClampThinkingTo: "medium"}, "high", ""},
-		{"model fields disagree despite matching combined ID", fakepi.Config{OverrideProvider: "openrouter/meta", OverrideModelID: "muse-ember-1.1:free"}, "", protocol.ErrDriverUnavailable},
+		{"model fields disagree despite matching combined ID", fakepi.Config{OverrideProvider: "catalog/vendor", OverrideModelID: "example-1.1:free"}, "", protocol.ErrDriverUnavailable},
 		{"free model absent from available models", fakepi.Config{
-			InitialState: fakepi.State{Model: fakepi.Model{Provider: "openrouter", ID: "meta/muse-ember-1.1:free"}},
-			Models:       []fakepi.Model{{Provider: "openrouter", ID: "meta/muse-ember-1.1"}},
+			InitialState: fakepi.State{Model: fakepi.Model{Provider: "catalog", ID: "vendor/example-1.1:free"}},
+			Models:       []fakepi.Model{{Provider: "catalog", ID: "vendor/example-1.1"}},
 		}, "", protocol.ErrInvalidArgument},
 		{"unsupported thinking", fakepi.Config{}, "xhigh", protocol.ErrInvalidArgument},
 	} {
@@ -197,7 +197,7 @@ func TestPiDriverBridgeHandshakeAndPermissionGate(t *testing.T) {
 			OnPrompt: func(turn fakepi.Turn) {
 				turn.BridgePermission("perm-1", "tc-1", "bash", "/repo", map[string]any{"command": "echo hi"})
 				permRespCh <- turn.ReceiveUI()
-				turn.BridgePermission("perm-2", "tc-2", "read", "/repo", map[string]any{"path": "/Users/pluto/.ssh/id_rsa"})
+				turn.BridgePermission("perm-2", "tc-2", "read", "/repo", map[string]any{"path": "/Users/example/.ssh/id_rsa"})
 				permRespCh <- turn.ReceiveUI()
 				turn.Send(map[string]any{
 					"type": "extension_ui_request", "id": "unknown-1", "method": "confirm", "title": "unexpected_dialog", "message": "approve?",
@@ -226,7 +226,7 @@ func TestPiDriverBridgeHandshakeAndPermissionGate(t *testing.T) {
 		if r1, r2, r3 := <-permRespCh, <-permRespCh, <-unknownRespCh; r1["confirmed"] != true || r2["confirmed"] != false || r3["cancelled"] != true {
 			t.Fatalf("unexpected UI responses: r1=%+v r2=%+v r3=%+v", r1, r2, r3)
 		}
-		if len(seen) != 2 || seen[0].Command != "echo hi" || seen[1].Paths[0] != "/Users/pluto/.ssh/id_rsa" {
+		if len(seen) != 2 || seen[0].Command != "echo hi" || seen[1].Paths[0] != "/Users/example/.ssh/id_rsa" {
 			t.Fatalf("unexpected normalized tool calls: %+v", seen)
 		}
 	})
@@ -365,7 +365,7 @@ func TestPiDriverIsolatedAgentDirAndSubprocessLifecycle(t *testing.T) {
 		"models-store.json": `{}`,
 		"mcp.json":          `{"mcpServers":{"swarx":{"command":"fixture"}}}`,
 		"trust.json":        `{}`,
-		"settings.json":     `{"defaultProvider":"dspool","defaultModel":"deepseek-flash","defaultThinkingLevel":"high","modelThinkingLevels":{"dspool/deepseek-flash":"low"},"extensions":["excluded-ext"]}`,
+		"settings.json":     `{"defaultProvider":"relay","defaultModel":"example-fast","defaultThinkingLevel":"high","modelThinkingLevels":{"relay/example-fast":"low"},"extensions":["excluded-ext"]}`,
 	} {
 		testutil.NoError(t, os.WriteFile(filepath.Join(srcAgentDir, name), []byte(body), 0o600))
 	}
@@ -389,7 +389,7 @@ func TestPiDriverIsolatedAgentDirAndSubprocessLifecycle(t *testing.T) {
 			}
 			rawSettings, err := os.ReadFile(filepath.Join(capturedAgentDir, "settings.json"))
 			if err != nil || !strings.Contains(string(rawSettings), "modelThinkingLevels") ||
-				strings.Contains(string(rawSettings), "excluded-ext") || !strings.Contains(string(rawSettings), "dspool") {
+				strings.Contains(string(rawSettings), "excluded-ext") || !strings.Contains(string(rawSettings), "relay") {
 				return nil, fmt.Errorf("settings.json not sanitized properly: %q err=%v", string(rawSettings), err)
 			}
 			return baseFactory(ctx, spec)
@@ -568,9 +568,9 @@ func TestPiDriverReviewHardening(t *testing.T) {
 
 		resumeCount := 3
 		sess, getCmds := openFakePi(t, fakepi.Config{InitialState: fakepi.State{
-			Model: fakepi.Model{Provider: "dspool", ID: "deepseek-flash"}, Thinking: "low",
+			Model: fakepi.Model{Provider: "relay", ID: "example-fast"}, Thinking: "low",
 			MessageCount: &resumeCount, SessionID: "uuid-valid", SessionFile: validPath,
-		}}, acp.SessionSpec{WorkerID: "w-good-resume", Cwd: ws, Model: "dspool/deepseek-flash", ResumeSessionID: "uuid-valid"}, acp.WithPiSessionDir(sessDir))
+		}}, acp.SessionSpec{WorkerID: "w-good-resume", Cwd: ws, Model: "relay/example-fast", ResumeSessionID: "uuid-valid"}, acp.WithPiSessionDir(sessDir))
 		if slices.Contains(getCmds(), "set_model") {
 			t.Fatal("redundant set_model called on same-model resume; would clobber historical thinking")
 		}
@@ -599,9 +599,9 @@ for line in sys.stdin:
     req = json.loads(line)
     rid, typ = req.get("id", ""), req.get("type", "")
     if typ == "get_state":
-        data = {"model": {"provider": "dspool", "id": "deepseek-flash", "name": "DeepSeek Flash", "reasoning": True}, "thinkingLevel": "high", "sessionId": "subproc-uuid"}
+        data = {"model": {"provider": "relay", "id": "example-fast", "name": "Example Fast", "reasoning": True}, "thinkingLevel": "high", "sessionId": "subproc-uuid"}
     elif typ == "get_available_models":
-        data = {"models": [{"provider": "dspool", "id": "deepseek-flash", "name": "DeepSeek Flash", "reasoning": True}]}
+        data = {"models": [{"provider": "relay", "id": "example-fast", "name": "Example Fast", "reasoning": True}]}
     elif typ == "get_available_thinking_levels":
         data = {"levels": ["off", "low", "medium", "high"]}
     else:
@@ -618,7 +618,7 @@ with open(` + fmt.Sprintf("%q", eofSentinel) + `, "w") as sf:
 			acp.WithPiSourceAgentDir(filepath.Join(tmp, "empty-src")),
 		)
 		sess, err := drv.Open(ctx, acp.SessionSpec{
-			WorkerID: "w-subproc", Cwd: tmp, Model: "dspool/deepseek-flash", Thinking: "high",
+			WorkerID: "w-subproc", Cwd: tmp, Model: "relay/example-fast", Thinking: "high",
 			MCPServers: []acp.MCPServerConfig{{Name: "swarx", Command: "/bin/echo", Args: []string{"ok"}, Env: map[string]string{"SWARX_WORKER_TOKEN": "secret-tok"}}},
 		})
 		testutil.NoError(t, err, "Open real subprocess fake pi")

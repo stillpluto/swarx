@@ -11,8 +11,10 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"time"
 
+	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/policy"
 	"github.com/stillpluto/swarx/internal/profile"
 	"github.com/stillpluto/swarx/internal/protocol"
@@ -22,6 +24,23 @@ import (
 
 // MCPServerConfig describes a stdio MCP server injected into a worker session.
 type MCPServerConfig = protocol.MCPServerConfig
+
+// WorkerMCPArgs binds the Swarx MCP subprocess to a single worker and task.
+func WorkerMCPArgs(socketPath, taskID, workerID string) []string {
+	return []string{"--socket", socketPath, "mcp", "--mode=worker", "--task", taskID, "--worker", workerID}
+}
+
+// IsScopedWorkerMCP identifies the one server routed to this worker's daemon
+// endpoint. Drivers may apply additional rules when installing the service.
+func IsScopedWorkerMCP(servers []MCPServerConfig, taskID, workerID string) bool {
+	if len(servers) != 1 {
+		return false
+	}
+	server := servers[0]
+	socketPath := server.Env[client.EnvSocketPath]
+	return server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env[client.EnvWorkerToken] != "" &&
+		slices.Equal(server.Args, WorkerMCPArgs(socketPath, taskID, workerID))
+}
 
 // PermissionPrompt carries trusted, normalized tool parameters extracted by
 // the ACP runtime layer before executing a worker tool call.

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"encoding/json/jsontext"
@@ -72,10 +73,10 @@ func (a *invocation) contextHook(args []string) int {
 	if err != nil {
 		return a.fail(err)
 	}
-	var plugin []byte
+	var plugin, literal []byte
 	var matcher map[string]any
 	if spec.template != "" {
-		literal, err := json.Marshal(exe)
+		literal, err = json.Marshal(exe)
 		if err != nil {
 			return a.fail(err)
 		}
@@ -113,7 +114,7 @@ func (a *invocation) contextHook(args []string) int {
 		return a.fail(err)
 	}
 	defer project.Close()
-	action, err := updateContextHook(project, spec, plugin, matcher, *remove)
+	action, err := updateContextHook(project, spec, plugin, literal, matcher, *remove)
 	if err != nil {
 		return a.fail(fmt.Errorf("%s: %w", spec.path, err))
 	}
@@ -143,7 +144,7 @@ func contextHookBinary(path string) (string, error) {
 	return path, nil
 }
 
-func updateContextHook(project *os.Root, spec contextHookSpec, plugin []byte, matcher map[string]any, remove bool) (string, error) {
+func updateContextHook(project *os.Root, spec contextHookSpec, plugin, literal []byte, matcher map[string]any, remove bool) (string, error) {
 	for dir := filepath.Dir(spec.path); dir != "."; dir = filepath.Dir(dir) {
 		info, err := project.Lstat(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -173,7 +174,16 @@ func updateContextHook(project *os.Root, spec contextHookSpec, plugin []byte, ma
 	if plugin != nil {
 		if info != nil {
 			if !bytes.Equal(plugin, old) {
-				return "", protocol.NewError(protocol.ErrConflict, "existing plugin differs from the generated Swarx plugin")
+				// Only replace the exact Pi template shipped before structured output
+				// support, with the same launcher. Local changes always win.
+				const previousPi = "79e4e62c9362726ad4feefdf3cb986c56023ffeeef76b56b6b61d56c363cbe3c"
+				original := bytes.Replace(old, literal, []byte("__SWARX_BINARY__"), 1)
+				if spec.template != contextHookPi || !bytes.Contains(old, literal) || fmt.Sprintf("%x", sha256.Sum256(original)) != previousPi {
+					return "", protocol.NewError(protocol.ErrConflict, "existing plugin differs from the generated Swarx plugin")
+				}
+				if !remove {
+					return "updated", writeContextHook(project, spec.path, plugin, mode)
+				}
 			}
 			if remove {
 				return "removed", project.Remove(spec.path)

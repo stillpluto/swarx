@@ -515,10 +515,28 @@ func (s *Store) UpdateWorkerStatus(ctx context.Context, workerID string, status 
 	})
 }
 
-func (s *Store) UpdateWorkerSession(ctx context.Context, workerID, nativeSessionID, profileID, driver, foregroundModel string) error {
-	return s.execWorkerUpdate(ctx, workerID, "native_session_id = ?, profile_id = ?, driver = ?, foreground_model = ?, model = CASE WHEN ? = '' THEN model ELSE '' END, thinking = CASE WHEN ? = '' THEN thinking ELSE '' END",
+func (s *Store) UpdateWorkerSession(ctx context.Context, workerID, nativeSessionID, profileID, driver, foregroundModel string, restored bool) error {
+	return s.execWorkerUpdate(ctx, workerID, `native_session_id = ?, profile_id = ?, driver = ?, foreground_model = ?,
+		model = CASE WHEN ? = '' THEN model ELSE '' END, thinking = CASE WHEN ? = '' THEN thinking ELSE '' END,
+		context_hint_delivered = CASE WHEN ? AND native_session_id = ? AND driver = ? THEN context_hint_delivered ELSE 0 END`,
 		nativeSessionID, profileID, driver, foregroundModel, profileID, profileID,
+		restored, nativeSessionID, driver,
 	)
+}
+
+const currentWorkerSession = `id = ? AND round = ? AND driver = ? AND native_session_id = ? AND native_session_id != ''`
+
+func (s *Store) WorkerContextHintDelivered(ctx context.Context, workerID string, round int, driver, sessionID string) (bool, error) {
+	var delivered bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM workers WHERE context_hint_delivered != 0 AND `+currentWorkerSession+`)`,
+		workerID, round, driver, sessionID).Scan(&delivered)
+	return delivered, err
+}
+
+func (s *Store) MarkWorkerContextHintDelivered(ctx context.Context, workerID string, round int, driver, sessionID string) error {
+	return s.execWrite(ctx, `UPDATE workers SET context_hint_delivered = 1 WHERE `+currentWorkerSession,
+		workerID, round, driver, sessionID)
 }
 
 // SetWorkerWorkspace records the prepared directory and its selection together.
@@ -538,10 +556,10 @@ func (s *Store) UpdateWorkerRound(ctx context.Context, workerID string, round in
 	}
 	// A native transcript can contain retrieved output. Do not replay it into
 	// a round that cannot read those observations through the worker API.
+	const hadEvidence = `EXISTS (SELECT 1 FROM context_observations o WHERE o.task_id = workers.task_id AND o.round = workers.round)`
 	return s.execWorkerUpdate(ctx, workerID, `round = ?,
-		native_session_id = CASE WHEN EXISTS (
-			SELECT 1 FROM context_observations o WHERE o.task_id = workers.task_id AND o.round = workers.round
-		) THEN '' ELSE native_session_id END`, round)
+		native_session_id = CASE WHEN `+hadEvidence+` THEN '' ELSE native_session_id END,
+		context_hint_delivered = CASE WHEN `+hadEvidence+` THEN 0 ELSE context_hint_delivered END`, round)
 }
 
 // UpdateWorkerLastActivity persists the worker's latest observed runtime activity timestamp.

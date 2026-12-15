@@ -156,7 +156,7 @@ async function servePi() {
     },
   };
   await handlers.get("session_start")?.({}, ctx);
-  const models = [{ provider: "fixture", id: "model" }, { provider: "openrouter", id: "meta/muse-ember-1.1:free" }];
+  const models = [{ provider: "fixture", id: "model" }, { provider: "catalog", id: "vendor/example-1.1:free" }];
   let model = models[0];
   let toolCallCount = 0;
   for await (const line of requests) {

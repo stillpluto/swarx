@@ -62,6 +62,8 @@ type ContextResult struct {
 	Source               string    `json:"source,omitempty"`
 	ExitCode             *int      `json:"exit_code,omitempty"`
 	Completeness         string    `json:"completeness,omitempty"`
+	Missing              string    `json:"missing,omitempty"`
+	RecoveredFrom        string    `json:"recovered_from,omitempty"`
 	Range                string    `json:"range,omitempty"`
 	Host                 string    `json:"host,omitempty"`
 	SourceConversationID string    `json:"source_conversation_id"`
@@ -113,31 +115,42 @@ type ContextStatus struct {
 	Imports      []ContextImportResult `json:"imports,omitempty"`
 }
 
+// HostOutput contains only host-specific candidates for a truncated shell
+// result. It is ephemeral, never returned to workers or written to SQLite.
+// The daemon independently validates each field after checking the binding.
+type HostOutput struct {
+	ArtifactDir   string `json:"artifact_dir,omitempty"`
+	PersistedPath string `json:"persisted_path,omitempty"`
+	Bytes         int64  `json:"bytes,omitempty"`
+	Text          string `json:"text,omitempty"`
+}
+
 // ContextIngestRequest is a projection of one tool completion. Host and tool
 // default to agy/run_command only for older Hook clients. Argument objects,
 // transcripts and caller-selected task IDs are never forwarded.
 type ContextIngestRequest struct {
-	Host               string `json:"host,omitempty"`
-	ConversationID     string `json:"conversation_id"`
-	RootConversationID string `json:"root_conversation_id,omitempty"`
-	Root               string `json:"root"`
-	Cwd                string `json:"cwd,omitempty"`
-	Step               int    `json:"step"`
-	ToolCallID         string `json:"tool_call_id"`
-	ToolName           string `json:"tool_name,omitempty"`
-	Command            string `json:"command,omitempty"`
-	Path               string `json:"path,omitempty"`
-	Start              *int   `json:"start,omitempty"`
-	End                *int   `json:"end,omitempty"`
-	ByteOffset         *int   `json:"byte_offset,omitempty"`
-	Server             string `json:"server,omitempty"`
-	Tool               string `json:"tool,omitempty"`
-	Action             string `json:"action,omitempty"`
-	BackgroundID       string `json:"background_id,omitempty"`
-	ExitCode           *int   `json:"exit_code,omitempty"`
-	Preview            bool   `json:"preview,omitempty"`
-	Result             string `json:"result"`
-	Failed             bool   `json:"failed,omitempty"`
+	Host               string      `json:"host,omitempty"`
+	ConversationID     string      `json:"conversation_id"`
+	RootConversationID string      `json:"root_conversation_id,omitempty"`
+	Root               string      `json:"root"`
+	Cwd                string      `json:"cwd,omitempty"`
+	Step               int         `json:"step"`
+	ToolCallID         string      `json:"tool_call_id"`
+	ToolName           string      `json:"tool_name,omitempty"`
+	Command            string      `json:"command,omitempty"`
+	Path               string      `json:"path,omitempty"`
+	Start              *int        `json:"start,omitempty"`
+	End                *int        `json:"end,omitempty"`
+	ByteOffset         *int        `json:"byte_offset,omitempty"`
+	Server             string      `json:"server,omitempty"`
+	Tool               string      `json:"tool,omitempty"`
+	Action             string      `json:"action,omitempty"`
+	BackgroundID       string      `json:"background_id,omitempty"`
+	ExitCode           *int        `json:"exit_code,omitempty"`
+	Preview            bool        `json:"preview,omitempty"`
+	Output             *HostOutput `json:"host_output,omitempty"`
+	Result             string      `json:"result"`
+	Failed             bool        `json:"failed,omitempty"`
 }
 
 type ContextIngestResponse struct {

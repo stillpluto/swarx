@@ -29,7 +29,7 @@ func TestHostToolProjections(t *testing.T) {
 			if !ok {
 				t.Fatal("host completion not recognized")
 			}
-			got, skip := Prepare(e, e.Root, ScopeTools, []string{"demo", "demo/get_report"})
+			got, skip := (HostFiles{}).Prepare(e, e.Root, ScopeTools, []string{"demo", "demo/get_report"})
 			if skip != "" || got.Host != tc.host || got.Body != tc.want || got.Source != tc.source {
 				t.Fatalf("wrong result: %#v, %q", got, skip)
 			}
@@ -111,7 +111,7 @@ func TestToolsCoverage(t *testing.T) {
 				t.Fatal(err)
 			}
 			e, ok := DecodeHook("agy", raw)
-			o, skip := Prepare(e, root, ScopeTools, []string{"demo", "demo/get_report"})
+			o, skip := (HostFiles{}).Prepare(e, root, ScopeTools, []string{"demo", "demo/get_report"})
 			if tc.reject {
 				if ok && skip == "" {
 					t.Fatal("accepted excluded event")
@@ -127,7 +127,7 @@ func TestToolsCoverage(t *testing.T) {
 			if tc.name == "read_file" && tc.group == "C03" && (o.Range != "byte 0" || o.Completeness != "range") {
 				t.Fatal("zero offset treated as missing")
 			}
-			if _, why := Prepare(e, root, ScopeTests, nil); why == "" {
+			if _, why := (HostFiles{}).Prepare(e, root, ScopeTests, nil); why == "" {
 				t.Fatal("tools-only event accepted by legacy scope")
 			}
 		})
@@ -139,13 +139,13 @@ func TestGenericProgramsAndFeedback(t *testing.T) {
 	e := protocol.ContextIngestRequest{Host: "agy", ToolName: "run_command", ConversationID: "c", ToolCallID: "a", Root: root, Result: "Command exited with code 0.\n\nCommand output:\nok"}
 	for _, program := range strings.Fields("pytest cargo npm make gradlew gradle mvnw mvn sbt cat head tail sed less jq bat more ls tree find rg grep git docker sqlite3 sh pwsh node tsx python custom-command") {
 		e.Command = program + " --flag input"
-		if o, why := Prepare(e, root, ScopeTools, nil); why != "" || o.Source != program {
+		if o, why := (HostFiles{}).Prepare(e, root, ScopeTools, nil); why != "" || o.Source != program {
 			t.Errorf("program %s missing (%s)", program, why)
 		}
 	}
 	for _, line := range []string{"swarx board", "cd dir && /tmp/swarx --json context status", "sh -c 'swarx post'", "command swarx context import --path .", "go run ./cmd/swarx context enable", "cat .env", "curl -u user:pass https://example.org", "python -c 'print(os.environ)'"} {
 		e.Command = line
-		if _, why := Prepare(e, root, ScopeTools, nil); why == "" {
+		if _, why := (HostFiles{}).Prepare(e, root, ScopeTools, nil); why == "" {
 			t.Errorf("should have excluded %s", line)
 		}
 	}

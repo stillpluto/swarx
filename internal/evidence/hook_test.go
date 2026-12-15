@@ -15,7 +15,7 @@ func TestLegacyScopeOnlyAcceptsForegroundTests(t *testing.T) {
 		if !ok {
 			return e, false
 		}
-		_, skip := Prepare(e, e.Root, ScopeTests, nil)
+		_, skip := (HostFiles{}).Prepare(e, e.Root, ScopeTests, nil)
 		return e, skip == ""
 	}
 	const raw = `{"hookEventName":"PostToolUse","stepIdx":5,"conversationId":"a","rootConversationId":"a","cwd":"/tmp/a","workspacePaths":["/tmp/a"],"result":"Command exited with code 1.\n\nCommand output:\nFAIL","toolCall":{"id":"call_1","name":"run_command","args":{"CommandLine":"go test ./...","toolSummary":"private description"}},"lastUserInput":"private message","error":"private error","environment":{"example":"private data"}}`
@@ -46,7 +46,7 @@ func TestLegacyScopeOnlyAcceptsForegroundTests(t *testing.T) {
 func TestHookOnlyCompletedOutputAndBoundedPreview(t *testing.T) {
 	testOutput := func(s string) (string, bool, string) {
 		e := protocol.ContextIngestRequest{Root: "/project", ConversationID: "c", ToolCallID: "tool", Command: "go test", Result: s}
-		o, skip := Prepare(e, e.Root, ScopeTests, nil)
+		o, skip := (HostFiles{}).Prepare(e, e.Root, ScopeTests, nil)
 		return o.Body, o.Truncated, skip
 	}
 	const failed = "Command exited with code 1.\n\nThere were sandbox errors.\n\nCommand output:\n"

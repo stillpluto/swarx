@@ -241,7 +241,7 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	testutil.NoError(t, os.WriteFile(readme, []byte(original), 0o600))
 	rig.startDaemon(t)
 	const profile = "pi-context-fixture"
-	const model = "openrouter/meta/muse-ember-1.1:free"
+	const model = "catalog/vendor/example-1.1:free"
 	rig.run(t, nil, nil, "profiles", "set", "--scope", "repo", "--id", profile, "--agent", "pi", "--model", model)
 	const conversation = "agy-synthetic-context-pi"
 	const toolCall = "fixture-go-test"
@@ -383,7 +383,7 @@ func TestE2EContextToolsToPiAndOpenCode(t *testing.T) {
 	piDir := rig.addPiFixture(t)
 	openCodeDir := rig.addOpenCodeFixture(t)
 	rig.startDaemon(t)
-	const piProfile, piModel = "pi-context-fixture", "openrouter/meta/muse-ember-1.1:free"
+	const piProfile, piModel = "pi-context-fixture", "catalog/vendor/example-1.1:free"
 	const openCodeProfile = "opencode-context-fixture"
 	rig.run(t, nil, nil, "profiles", "set", "--scope", "repo", "--id", piProfile, "--agent", "pi", "--model", piModel)
 	rig.run(t, nil, nil, "profiles", "set", "--scope", "repo", "--id", openCodeProfile, "--agent", "opencode", "--model", fakeacp.OpenCodeFixtureModel)

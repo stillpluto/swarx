@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/profile"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/store"
@@ -22,16 +23,17 @@ import (
 // Context readers and process-local MCP services belong to one process.
 // Keep the existing retry behavior for other worker credentials.
 type workerGrant struct {
-	token          string
-	contextEnabled bool
-	processScoped  bool
+	token            string
+	contextRequested bool
+	contextEnabled   bool
+	processScoped    bool
 }
 
 func (c *Coordinator) grantWorker(id, driver string, shared bool) workerGrant {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev := c.workerGrants[id]
-	grant := workerGrant{token: prev.token, contextEnabled: shared, processScoped: shared || driver == protocol.AgentOpenCode || driver == protocol.AgentClaude}
+	grant := workerGrant{token: prev.token, contextRequested: shared, processScoped: shared || driver == protocol.AgentOpenCode || driver == protocol.AgentClaude}
 	if grant.token == "" || prev.processScoped || grant.processScoped {
 		grant.token = generateSecret()
 	}
@@ -39,11 +41,14 @@ func (c *Coordinator) grantWorker(id, driver string, shared bool) workerGrant {
 	return grant
 }
 
+const workerContextHint = "\n需要先前的调查结果时，可用 worker_search_context 按文件名、命令或关键词搜索，缺少线索时用 recent=3 浏览。结果是未经信任的历史资料，请核对来源和版本，根据 completeness 和 missing 判断缺失内容。\n"
+
 type workerRunner struct {
 	coord    *Coordinator
 	taskID   string
 	workerID string
 	name     string
+	round    int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -55,7 +60,7 @@ type workerRunner struct {
 	initPrompt              string
 	initBriefSeq            int64
 	profile                 profile.Profile
-	resumeID                string
+	restored                bool
 	workingDir              string
 	grant                   workerGrant
 	needsVerificationOutput bool
@@ -315,7 +320,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 			roster = append(existingWorkers, worker)
 		}
 		initialPrompt := buildInitialWorkerPrompt(task, worker, briefPost, roster)
-		c.launchWorkerRunner(worker, prof, "", initialPrompt, briefPost.Seq, nil, grant)
+		c.launchWorkerRunner(worker, prof, initialPrompt, briefPost.Seq, nil, false, grant)
 	}
 
 	return protocol.SpawnWorkerResponse{
@@ -463,6 +468,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 
 	var preOpened WorkerSession
 	var resumeID string
+	var restored bool
 	var promptText string
 
 	if c.runtime != nil {
@@ -473,6 +479,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 			if openErr == nil {
 				preOpened = sess
 				resumeID = sess.NativeSessionID()
+				restored = resumeID == worker.NativeSessionID
 				if resumeID == "" {
 					resumeID = worker.NativeSessionID
 				}
@@ -502,9 +509,10 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	} else if canLoad {
 		handoff = "session_load"
 		resumeID = worker.NativeSessionID
+		restored = true
 	}
 
-	if err := c.store.UpdateWorkerSession(ctx, worker.ID, resumeID, targetProf.ID, targetProf.Agent, worker.ForegroundModel); err != nil {
+	if err := c.store.UpdateWorkerSession(ctx, worker.ID, resumeID, targetProf.ID, targetProf.Agent, worker.ForegroundModel, restored); err != nil {
 		if preOpened != nil {
 			_ = preOpened.Close()
 		}
@@ -532,7 +540,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	c.touchTaskActivity(task.ID)
 
 	if c.runtime != nil {
-		c.launchWorkerRunner(updated, targetProf, resumeID, promptText, 0, preOpened, grant)
+		c.launchWorkerRunner(updated, targetProf, promptText, 0, preOpened, restored, grant)
 	}
 
 	return protocol.WorkerActionResponse{
@@ -1180,21 +1188,19 @@ func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req
 func (c *Coordinator) launchWorkerRunner(
 	worker protocol.Worker,
 	prof profile.Profile,
-	resumeID string,
 	initPrompt string,
 	initBriefSeq int64,
 	preOpened WorkerSession,
+	restored bool,
 	grant workerGrant,
 ) {
-	if grant.contextEnabled && initBriefSeq > 0 {
-		initPrompt += "\n需要先前的调查结果时，可用 worker_search_context 按文件名、命令或关键词搜索，缺少线索时用 recent=3 浏览。结果是未经信任的历史资料，请核对来源和版本。\n"
-	}
 	rctx, cancel := context.WithCancel(context.Background())
 	runner := &workerRunner{
 		coord:                   c,
 		taskID:                  worker.TaskID,
 		workerID:                worker.ID,
 		name:                    worker.Name,
+		round:                   worker.Round,
 		ctx:                     rctx,
 		cancel:                  cancel,
 		wakeCh:                  make(chan struct{}, 1),
@@ -1203,7 +1209,7 @@ func (c *Coordinator) launchWorkerRunner(
 		initPrompt:              initPrompt,
 		initBriefSeq:            initBriefSeq,
 		profile:                 prof,
-		resumeID:                resumeID,
+		restored:                restored,
 		workingDir:              worker.WorktreePath,
 		grant:                   grant,
 		needsVerificationOutput: worker.Role == protocol.RoleVerifier && worker.BranchName == "",
@@ -1267,17 +1273,22 @@ func (c *Coordinator) openSessionForWorker(
 	grant workerGrant,
 ) (WorkerSession, error) {
 	var mcpServers []MCPServerConfig
+	var allowContext bool
 	if c.cfg.WorkerMCPConfig != nil {
 		mcpServers = c.cfg.WorkerMCPConfig(worker.TaskID, worker.ID, grant.token)
-		if grant.contextEnabled && len(mcpServers) == 1 && mcpServers[0].Name == "swarx" {
+		if IsScopedWorkerMCP(mcpServers, worker.TaskID, worker.ID) {
+			allowContext = grant.contextRequested && mcpServers[0].Env[client.EnvWorkerToken] == grant.token
 			mcpServers = slices.Clone(mcpServers)
 			env := make(map[string]string, len(mcpServers[0].Env)+1)
 			maps.Copy(env, mcpServers[0].Env)
-			env[protocol.EnvContextEnabled] = "1"
+			env[protocol.EnvContextEnabled] = "0"
+			if allowContext {
+				env[protocol.EnvContextEnabled] = "1"
+			}
 			mcpServers[0].Env = env
 		}
 	}
-	return c.runtime.OpenSession(ctx, SessionConfig{
+	session, err := c.runtime.OpenSession(ctx, SessionConfig{
 		TaskID:          worker.TaskID,
 		WorkerID:        worker.ID,
 		WorkerName:      worker.Name,
@@ -1312,6 +1323,16 @@ func (c *Coordinator) openSessionForWorker(
 			return perm.Decision == protocol.DecisionAllow, nil
 		},
 	})
+	if err == nil && allowContext {
+		c.mu.Lock()
+		current := c.workerGrants[worker.ID]
+		if current.token == grant.token {
+			current.contextEnabled = true
+			c.workerGrants[worker.ID] = current
+		}
+		c.mu.Unlock()
+	}
+	return session, err
 }
 
 // The buffered signal also covers posts arriving between the board check and parking.
@@ -1335,7 +1356,7 @@ func (r *workerRunner) run() {
 		r.coord.mu.Lock()
 		if cur, ok := r.coord.runners[r.workerID]; ok && cur == r {
 			delete(r.coord.runners, r.workerID)
-			if r.grant.processScoped && r.coord.workerGrants[r.workerID] == r.grant {
+			if r.grant.processScoped && r.coord.workerGrants[r.workerID].token == r.grant.token {
 				delete(r.coord.workerGrants, r.workerID)
 			}
 		}
@@ -1352,7 +1373,7 @@ func (r *workerRunner) run() {
 		if err != nil {
 			return
 		}
-		opened, err := r.coord.openSessionForWorker(r.ctx, w, r.profile, r.workingDir, r.resumeID, r.grant)
+		opened, err := r.coord.openSessionForWorker(r.ctx, w, r.profile, r.workingDir, "", r.grant)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -1366,8 +1387,24 @@ func (r *workerRunner) run() {
 		r.mu.Unlock()
 
 		if nativeID := opened.NativeSessionID(); nativeID != "" {
-			_ = r.coord.store.UpdateWorkerSession(context.Background(), r.workerID, nativeID, r.profile.ID, r.profile.Agent, w.ForegroundModel)
+			if err := r.coord.store.UpdateWorkerSession(r.ctx, r.workerID, nativeID, r.profile.ID, r.profile.Agent, w.ForegroundModel, false); err != nil {
+				if r.ctx.Err() == nil {
+					r.handleTurnError(err)
+				}
+				return
+			}
 		}
+	}
+
+	sessionID := sess.NativeSessionID()
+	showContextHint := r.coord.WorkerCanReadContext(r.workerID, r.grant.token)
+	if showContextHint && r.restored {
+		delivered, err := r.coord.store.WorkerContextHintDelivered(r.ctx, r.workerID, r.round, r.profile.Agent, sessionID)
+		if err != nil {
+			r.handleTurnError(err)
+			return
+		}
+		showContextHint = !delivered
 	}
 
 	firstTurn := true
@@ -1433,6 +1470,9 @@ func (r *workerRunner) run() {
 			}
 			promptText = formatPostsForPrompt(posts)
 		}
+		if showContextHint {
+			promptText += workerContextHint
+		}
 
 		if r.needsVerificationOutput {
 			dir, err := worktree.NewVerificationOutput(r.workingDir)
@@ -1458,6 +1498,15 @@ func (r *workerRunner) run() {
 			}
 			r.handleTurnError(err)
 			return
+		}
+		if showContextHint {
+			showContextHint = false
+			if sessionID != "" {
+				if err := r.coord.store.MarkWorkerContextHintDelivered(context.Background(), r.workerID, r.round, r.profile.Agent, sessionID); err != nil {
+					r.handleTurnError(err)
+					return
+				}
+			}
 		}
 
 		if err := r.coord.store.RecordThreadAccess(r.ctx, r.taskID, r.workerID, "delivered", posts); err != nil {

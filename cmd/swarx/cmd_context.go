@@ -119,6 +119,9 @@ func (a *invocation) cmdContext(ctx context.Context, args []string) int {
 			fmt.Fprintf(w, "Imported %d, skipped %d\n", stored, len(res.Imports)-stored)
 		}
 		if req.Action == "enable" {
+			if res.Scope == evidence.ScopeTools {
+				fmt.Fprintln(w, "Tools sharing includes verified full shell output when available, even if the host displayed a preview.")
+			}
 			fmt.Fprintln(w, "Use the project context hook before investigating. Retrieved output can reach the worker's model provider.")
 		}
 		if res.LastSkip != "" {

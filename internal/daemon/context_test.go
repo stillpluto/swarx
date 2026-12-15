@@ -1,14 +1,19 @@
 package daemon
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/swarm"
 	"github.com/stillpluto/swarx/internal/testutil"
 )
@@ -260,10 +265,11 @@ func TestContextRetryCannotResumeEvidenceFromCompletedRound(t *testing.T) {
 			shared := name != "ordinary"
 			ctx := t.Context()
 			configs := make(chan swarm.SessionConfig, 2)
+			prompts := make(chan string, 2)
 			h := newHarness(t, func(c *Config) {
 				c.Runtime = &callbackRuntime{onOpen: func(cfg swarm.SessionConfig) swarm.WorkerSession {
 					configs <- cfg
-					return &noopSession{id: "native-session"}
+					return &callbackSession{id: "native-session", onPrompt: func(prompt string) { prompts <- prompt }}
 				}}
 			})
 			h.lead = h.leadClient("agy:retry")
@@ -280,6 +286,9 @@ func TestContextRetryCannotResumeEvidenceFromCompletedRound(t *testing.T) {
 			resp, old, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "tester", Brief: "Inspect", Worktree: protocol.WorktreeOff})
 			h.waitIdle(task.ID, "tester", resp.BriefPost.Seq)
 			<-configs
+			if prompt := <-prompts; strings.Contains(prompt, "worker_search_context") != shared {
+				t.Fatal("initial prompt did not reflect context authorization")
+			}
 			if shared {
 				result, err := old.SearchContext(ctx, task.ID, protocol.SearchContextRequest{Query: "TestStopBeforeCreate"})
 				testutil.NoError(t, err)
@@ -299,8 +308,12 @@ func TestContextRetryCannotResumeEvidenceFromCompletedRound(t *testing.T) {
 				t.Fatal("retry did not open the next round")
 			}
 			next := <-configs
+			h.waitIdle(task.ID, "tester", 0)
+			if strings.Contains(<-prompts, "worker_search_context") {
+				t.Fatal("a new round without evidence received a context hint")
+			}
 			if shared {
-				if next.ResumeSessionID != "" || next.MCPServers[0].Env[protocol.EnvContextEnabled] != "" {
+				if next.ResumeSessionID != "" || next.MCPServers[0].Env[protocol.EnvContextEnabled] == "1" {
 					t.Fatal("previous evidence reached a new round via session/load or an enabled tool")
 				}
 				if _, err := old.SearchContext(ctx, task.ID, protocol.SearchContextRequest{Query: "TestStopBeforeCreate"}); !protocol.IsCode(err, protocol.ErrUnauthorized) {
@@ -311,6 +324,240 @@ func TestContextRetryCannotResumeEvidenceFromCompletedRound(t *testing.T) {
 			}
 		})
 	}
+}
+
+type contextPromptRuntime func(swarm.SessionConfig) (swarm.WorkerSession, error)
+
+func (r contextPromptRuntime) OpenSession(_ context.Context, cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
+	return r(cfg)
+}
+
+type contextPromptSession struct {
+	noopSession
+	prompt func(string) error
+}
+
+func (s *contextPromptSession) Prompt(_ context.Context, text string) (swarm.TurnResult, error) {
+	return swarm.TurnResult{StopReason: "end_turn"}, s.prompt(text)
+}
+
+func TestContextWorkerHintFollowsAuthorizedSession(t *testing.T) {
+	ctx := t.Context()
+	type turn struct {
+		cfg        swarm.SessionConfig
+		id, prompt string
+	}
+	turns := make(chan turn, 1)
+	failedLoads := make(chan string, 1)
+	var failLoad, failPrompt, omitMCP, mismatchMCP atomic.Bool
+	var sessionNumber atomic.Int32
+	h := newHarness(t, func(c *Config) {
+		workerMCP := DefaultWorkerMCPConfig(c.SocketPath, "/fixture/swarx")
+		c.WorkerMCPConfig = func(taskID, workerID, token string) []swarm.MCPServerConfig {
+			if omitMCP.Load() {
+				return nil
+			}
+			if mismatchMCP.Load() {
+				return workerMCP(taskID, workerID, "wrong-process")
+			}
+			return workerMCP(taskID, workerID, token)
+		}
+		c.Runtime = contextPromptRuntime(func(cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
+			id := cfg.ResumeSessionID
+			if id != "" && failLoad.Swap(false) {
+				failedLoads <- id
+				return nil, errors.New("fixture could not load the native session")
+			}
+			if id == "" {
+				id = fmt.Sprintf("native-%d", sessionNumber.Add(1))
+			}
+			return &contextPromptSession{noopSession: noopSession{id: id}, prompt: func(prompt string) error {
+				turns <- turn{cfg: cfg, id: id, prompt: prompt}
+				if failPrompt.Swap(false) {
+					return errors.New("fixture did not successfully deliver the prompt")
+				}
+				return nil
+			}}, nil
+		})
+	})
+	h.writeFile(".swarx/profiles.yaml", `profiles:
+  research: {agent: codex, model: fixture-research}
+  review: {agent: codex, model: fixture-review}
+`)
+	h.lead = h.leadClient("agy:hint")
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Inspect prior evidence", AllowedProfiles: []string{"self", "research", "review"}})
+	query := protocol.SearchContextRequest{Query: "TestStopBeforeCreate"}
+	var guidance string
+	readTurn := func(w protocol.Worker, expectedHints int, allowed bool) turn {
+		t.Helper()
+		var got turn
+		select {
+		case got = <-turns:
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for the worker prompt")
+		}
+		advertised := len(got.cfg.MCPServers) == 1 && got.cfg.MCPServers[0].Env[protocol.EnvContextEnabled] == "1"
+		if got.cfg.WorkerID != w.ID || advertised != allowed || strings.Count(got.prompt, "worker_search_context") != expectedHints || strings.Contains(got.prompt, query.Query) {
+			t.Fatalf("worker %s reported incorrect context tool or prompt for its native session", w.Name)
+		}
+		if expectedHints == 1 {
+			for line := range strings.Lines(got.prompt) {
+				if !strings.Contains(line, "worker_search_context") {
+					continue
+				}
+				if guidance == "" {
+					guidance = line
+				}
+				if line != guidance || !strings.Contains(line, "recent=3") || !strings.Contains(line, "missing") {
+					t.Fatalf("worker %s received inconsistent search guidance", w.Name)
+				}
+			}
+		}
+		return got
+	}
+	checkAccess := func(w protocol.Worker, allowed bool) {
+		t.Helper()
+		cli, _ := h.workerClient(w.ID)
+		got, err := cli.SearchContext(ctx, task.ID, query)
+		if allowed {
+			testutil.NoError(t, err)
+			if len(got.Results) != 1 || !strings.Contains(got.Results[0].Text, query.Query) {
+				t.Fatal("the worker could not retrieve the scoped observation")
+			}
+		} else if !protocol.IsCode(err, protocol.ErrForbidden) {
+			t.Fatalf("expected no search authorization, got %v", err)
+		}
+	}
+	retry := func(w protocol.Worker, handoff string) protocol.Worker {
+		t.Helper()
+		res, err := h.lead.RetryWorker(ctx, task.ID, w.ID, protocol.RetryWorkerRequest{})
+		testutil.NoError(t, err)
+		if res.Handoff != handoff {
+			t.Fatalf("wanted %s, got %s", handoff, res.Handoff)
+		}
+		return res.Worker
+	}
+	wake := func(w protocol.Worker) int64 {
+		t.Helper()
+		res, err := h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
+			AuthorID: protocol.MemberLead, Recipients: []string{w.Name}, Body: "Continue the review.",
+		})
+		testutil.NoError(t, err)
+		return res.Post.Seq
+	}
+
+	resp, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", Worktree: protocol.WorktreeOff, Brief: "Review the project."})
+	w := resp.Worker
+	first := readTurn(w, 0, false)
+	h.waitIdle(task.ID, w.Name, resp.BriefPost.Seq)
+	checkAccess(w, false)
+	_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: h.repo, Step: new(2)})
+	testutil.NoError(t, err)
+	ingested, err := h.lead.IngestContext(ctx, contextEvent(h.repo, "hint", "synthetic-test", 3))
+	testutil.NoError(t, err)
+	if !ingested.Stored {
+		t.Fatal("fixture evidence was not stored")
+	}
+	_, err = h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "disable"})
+	testutil.NoError(t, err)
+	checkAccess(w, false)
+
+	fresh, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "fresh", Worktree: protocol.WorktreeOff, Brief: "Review the project."})
+	readTurn(fresh.Worker, 1, true)
+	h.waitIdle(task.ID, fresh.Worker.Name, fresh.BriefPost.Seq)
+	checkAccess(fresh.Worker, true)
+
+	// A failed first prompt in this already-created native session must not
+	// mark the hint as delivered. Retry receives the newly authorized hint.
+	failPrompt.Store(true)
+	w = retry(w, "session_load")
+	if got := readTurn(w, 1, true); got.id != first.id || got.cfg.ResumeSessionID != first.id {
+		t.Fatal("gaining context authorization should preserve the ordinary native session")
+	}
+	deadline := time.After(4 * time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		current, err := h.srv.store.GetWorker(ctx, w.ID)
+		testutil.NoError(t, err)
+		if current.Status == protocol.WorkerFailed {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("fixture prompt failure did not reach the worker state")
+		case <-ticker.C:
+		}
+	}
+	w = retry(w, "session_load")
+	if got := readTurn(w, 1, true); got.id != first.id {
+		t.Fatal("the retried hint went to the wrong native session")
+	}
+	h.waitIdle(task.ID, w.Name, 0)
+	checkAccess(w, true)
+	seq := wake(w)
+	readTurn(w, 0, true)
+	h.waitIdle(task.ID, w.Name, seq)
+
+	// A new daemon revives the same native session on an ordinary Board wake.
+	h.restart(nil)
+	seq = wake(w)
+	if got := readTurn(w, 0, true); got.cfg.ResumeSessionID != first.id || got.id != first.id {
+		t.Fatal("daemon restart did not restore the already-informed native session")
+	}
+	h.waitIdle(task.ID, w.Name, seq)
+
+	failLoad.Store(true)
+	w = retry(w, "context_injection")
+	if got := readTurn(w, 1, true); got.cfg.ResumeSessionID != "" || got.id == first.id {
+		t.Fatal("fallback did not supply the context hint to a fresh native session")
+	}
+	select {
+	case attempted := <-failedLoads:
+		if attempted != first.id {
+			t.Fatal("fallback did not first attempt to load the old native session")
+		}
+	default:
+		t.Fatal("fixture did not exercise failed native restoration")
+	}
+	h.waitIdle(task.ID, w.Name, 0)
+
+	for _, step := range []struct {
+		profile, model, handoff string
+		hints                   int
+	}{{"research", "fixture-research", "context_injection", 1}, {"review", "fixture-review", "session_load", 0}} {
+		switched, err := h.lead.SwitchProfile(ctx, task.ID, w.ID, protocol.SwitchProfileRequest{ProfileID: step.profile, Reason: "Compare models"})
+		testutil.NoError(t, err)
+		if switched.Handoff != step.handoff {
+			t.Fatalf("unexpected handoff after switching to %s: %s", step.profile, switched.Handoff)
+		}
+		w = switched.Worker
+		if got := readTurn(w, step.hints, true); got.cfg.Profile.Model != step.model {
+			t.Fatal("worker changed to the wrong model")
+		}
+		h.waitIdle(task.ID, w.Name, 0)
+	}
+	omitMCP.Store(true)
+	w = retry(w, "session_load")
+	if got := readTurn(w, 0, false); len(got.cfg.MCPServers) != 0 {
+		t.Fatal("fixture did not exercise a session without an MCP injection")
+	}
+	h.waitIdle(task.ID, w.Name, 0)
+	checkAccess(w, false)
+	noMCP, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "no-mcp", Worktree: protocol.WorktreeOff, Brief: "Review without tools."})
+	if got := readTurn(noMCP.Worker, 0, false); len(got.cfg.MCPServers) != 0 {
+		t.Fatal("the fresh worker unexpectedly received an MCP injection")
+	}
+	h.waitIdle(task.ID, noMCP.Worker.Name, noMCP.BriefPost.Seq)
+	checkAccess(noMCP.Worker, false)
+	omitMCP.Store(false)
+	mismatchMCP.Store(true)
+	w = retry(noMCP.Worker, "session_load")
+	if got := readTurn(w, 0, false); len(got.cfg.MCPServers) != 1 {
+		t.Fatal("fixture did not exercise a configured server with mismatched credentials")
+	}
+	h.waitIdle(task.ID, w.Name, 0)
+	checkAccess(w, false)
 }
 
 func TestContextToolsBindingLifetime(t *testing.T) {
@@ -519,5 +766,110 @@ func TestContextIncompleteCountsSurviveDisable(t *testing.T) {
 	testutil.NoError(t, err)
 	if st.Previews != 1 || st.Truncated != 1 || st.Observations != 3 {
 		t.Fatalf("missing or double-counted incomplete evidence: %+v", st)
+	}
+}
+
+func TestWorkerCanDistinguishRecoveredOutputAndGaps(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	const session = "0cf87937-6422-4a6b-b87b-156fcc16e3e8"
+	h.lead = h.leadClient("agy:" + session)
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Recovered evidence"})
+	_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Scope: "tools", Step: new(1), Root: h.repo})
+	testutil.NoError(t, err)
+	dir := filepath.Join(h.srv.cfg.HomeDir, ".gemini", "antigravity-cli", "brain", session)
+	const header = "Command exited with code 1.\n\nCommand output:\n"
+	const marker = "only-in-the-hidden-middle"
+	before, after := strings.Repeat("head ", 975), strings.Repeat("tail ", 975)
+	hidden := strings.Repeat("中", 400) + marker + strings.Repeat("末", 500)
+	full := header + before + hidden + after
+	for _, step := range []int{2, 3} {
+		file := filepath.Join(dir, ".system_generated", "steps", fmt.Sprint(step), "output.txt")
+		if step == 2 {
+			testutil.NoError(t, os.MkdirAll(filepath.Dir(file), 0700))
+			testutil.NoError(t, os.WriteFile(file, []byte(full), 0600))
+			// Avoid relying on the filesystem clock's write timestamp granularity.
+			now := time.Now()
+			testutil.NoError(t, os.Chtimes(file, now, now))
+		}
+		result := fmt.Sprintf("The tool's output was truncated due to being too long. You can find the full output in a file at file://%s.\n\nHere is a preview with the middle of the output truncated:\n%s%s\n<truncated %d of %d bytes from the middle of the output>\n%s", file, header, before, len(hidden), len(full), after)
+		got, err := h.lead.IngestContext(ctx, protocol.ContextIngestRequest{Host: "agy", ToolName: "run_command", ToolCallID: fmt.Sprint("shell-", step), Step: step,
+			ConversationID: session, RootConversationID: session, Root: h.repo, Command: fmt.Sprint("./investigate-", step), Result: result, Output: &protocol.HostOutput{ArtifactDir: dir}})
+		testutil.NoError(t, err)
+		if !got.Stored {
+			t.Fatalf("missing observation %d: %s", step, got.Reason)
+		}
+	}
+	st, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "disable"})
+	testutil.NoError(t, err)
+	if st.Observations != 2 || st.Previews != 1 || st.Truncated != 0 {
+		t.Fatalf("incorrect status %+v", st)
+	}
+	testutil.NoError(t, os.RemoveAll(dir))
+	w, reader, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", Brief: "Check results", Worktree: protocol.WorktreeOff})
+	h.waitIdle(task.ID, w.Worker.Name, w.BriefPost.Seq)
+	for _, q := range []string{marker, "investigate-3"} {
+		resp, err := reader.SearchContext(ctx, task.ID, protocol.SearchContextRequest{Query: q})
+		testutil.NoError(t, err)
+		if len(resp.Results) != 1 {
+			t.Fatalf("unexpected matches for %s", q)
+		}
+		hit := resp.Results[0]
+		page, err := reader.SearchContext(ctx, task.ID, protocol.SearchContextRequest{ID: hit.ID, Offset: &hit.Offset})
+		testutil.NoError(t, err)
+		if len(page.Results) != 1 {
+			t.Fatal("missing expansion")
+		}
+		for _, r := range []protocol.ContextResult{hit, page.Results[0]} {
+			if strings.Contains(r.Text, "file://") || strings.Contains(r.Text, dir) {
+				t.Fatal("leaked local artifact path")
+			}
+			if q == marker {
+				if r.Completeness != "full" || r.Missing != "" || r.RecoveredFrom != "host_file" || r.Truncated || !strings.Contains(r.Text, marker) {
+					t.Fatal("recovered bytes not visible from the worker")
+				}
+			} else if r.Completeness != "preview" || r.Missing != "middle" || r.RecoveredFrom != "" || !r.Truncated {
+				t.Fatal("worker cannot tell the middle is unavailable")
+			}
+		}
+	}
+}
+
+func TestContextKeepsPreviewWhenRecoveryExceedsRemainingQuota(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.lead = h.leadClient("pi:quota")
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Limited remaining space", LeadAgent: "pi"})
+	_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: h.repo, Scope: "tools"})
+	testutil.NoError(t, err)
+
+	const tail = "last visible line"
+	for remaining := store.ContextRoundMaxBytes - len(tail); remaining > 0; {
+		n := min(remaining, store.ContextObservationMaxBytes)
+		_, err = h.srv.store.AppendObservation(ctx, store.ContextObservation{
+			TaskID: task.ID, Round: task.Round, SourceConversationID: "quota", ToolCallID: fmt.Sprint("prior-", remaining),
+			ToolName: "bash", ObservedAt: time.Now(), Body: strings.Repeat("x", n),
+		})
+		testutil.NoError(t, err)
+		remaining -= n
+	}
+	full := strings.Repeat("earlier\n", 7000) + tail
+	resp, err := h.lead.IngestContext(ctx, protocol.ContextIngestRequest{
+		Host: "pi", ConversationID: "quota", ToolName: "bash", ToolCallID: "last-command", Root: h.repo,
+		Command: "./investigate", ExitCode: new(0), Preview: true, Result: tail,
+		Output: &protocol.HostOutput{Text: full, Bytes: int64(len(full))},
+	})
+	testutil.NoError(t, err)
+	if !resp.Stored {
+		t.Fatalf("preview should fit the remaining budget: %s", resp.Reason)
+	}
+	hits, err := h.srv.store.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Query: tail})
+	testutil.NoError(t, err)
+	if len(hits.Results) != 1 {
+		t.Fatal("preview was not searchable")
+	}
+	hit := hits.Results[0]
+	if hit.Text != tail || hit.Completeness != "preview" || hit.Missing != "head" || !hit.Truncated || hit.RecoveredFrom != "" {
+		t.Fatal("quota fallback misreported the stored preview")
 	}
 }

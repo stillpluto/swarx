@@ -216,6 +216,19 @@ ALTER TABLE context_observations ADD COLUMN source_range TEXT NOT NULL DEFAULT '
 ALTER TABLE context_observations ADD COLUMN host TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 5,
+		name:    "worker_context_hint_delivery",
+		sql:     `ALTER TABLE workers ADD COLUMN context_hint_delivered INTEGER NOT NULL DEFAULT 0;`,
+	},
+	{
+		version: 6,
+		name:    "context_output_coverage",
+		sql: `
+ALTER TABLE context_observations ADD COLUMN missing TEXT NOT NULL DEFAULT '';
+ALTER TABLE context_observations ADD COLUMN recovered_from TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

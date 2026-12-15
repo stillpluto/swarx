@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -67,6 +68,7 @@ func decodeAgy(raw []byte, e *protocol.ContextIngestRequest) bool {
 		Event                                   string `json:"hookEventName"`
 		ConversationID, RootConversationID, Cwd string
 		WorkspacePaths                          []string
+		ArtifactDirectoryPath                   string
 		Step                                    *int `json:"stepIdx"`
 		Result, Error                           string
 		ToolCall                                struct {
@@ -95,6 +97,9 @@ func decodeAgy(raw []byte, e *protocol.ContextIngestRequest) bool {
 	switch kind(*e) {
 	case "shell":
 		e.Command, e.Cwd = a.CommandLine, a.Cwd
+		if h.ArtifactDirectoryPath != "" && len(h.WorkspacePaths) > 0 && strings.HasPrefix(h.Result, agyNotice) {
+			e.Output = &protocol.HostOutput{ArtifactDir: h.ArtifactDirectoryPath}
+		}
 	case "background":
 		e.Action, e.BackgroundID = a.Action, a.TaskID
 	case "file", "find", "diagnostic":
@@ -131,7 +136,8 @@ func decodeNative(raw []byte, e *protocol.ContextIngestRequest) bool {
 		Input      json.RawMessage `json:"tool_input"`
 		Response   json.RawMessage `json:"tool_response"`
 		Cwd, Error string
-		IsError    bool `json:"is_error"`
+		IsError    bool            `json:"is_error"`
+		Structured json.RawMessage `json:"structured_output"`
 		Truncated  bool
 		ExitCode   *int `json:"exit_code"`
 	}
@@ -153,6 +159,12 @@ func decodeNative(raw []byte, e *protocol.ContextIngestRequest) bool {
 	switch k {
 	case "shell":
 		e.Command, e.Cwd = cmp.Or(a.Command, a.Cmd), a.Workdir
+		if e.Host == protocol.AgentPi && piShell(e.ToolName) && e.Preview && len(h.Structured) != 0 {
+			var output protocol.HostOutput
+			if json.Unmarshal(h.Structured, &output) == nil {
+				e.Output = &protocol.HostOutput{Bytes: output.Bytes, Text: output.Text}
+			}
+		}
 	case "file", "diagnostic", "find":
 		e.Path = cmp.Or(a.File, a.FilePath, a.Path)
 		e.Start = a.Offset
@@ -171,6 +183,13 @@ func decodeNative(raw []byte, e *protocol.ContextIngestRequest) bool {
 	}
 	if e.Failed && h.Error != "" {
 		e.Result = h.Error
+		if e.Host == protocol.AgentClaude && e.ToolName == "Bash" {
+			if m := claudeExit.FindStringSubmatch(e.Result); m != nil {
+				if code, err := strconv.Atoi(m[1]); err == nil {
+					e.ExitCode = &code
+				}
+			}
+		}
 		return true
 	}
 	return decodeResult(h.Response, e)
@@ -203,21 +222,31 @@ func decodeResult(raw json.RawMessage, e *protocol.ContextIngestRequest) bool {
 			Content                         string
 			StartLine, NumLines, TotalLines int
 		}
-		Content   json.RawMessage
-		Filenames []string
-		Results   []struct{ Title string }
-		ExitCode  *int `json:"exit_code"`
+		PersistedOutputPath, PersistedOutputSize json.RawMessage
+		TruncatedByTokenCap                      bool
+		Content                                  json.RawMessage
+		Filenames                                []string
+		Results                                  []struct{ Title string }
+		ExitCode                                 *int `json:"exit_code"`
 	}
 	if json.Unmarshal(raw, &r) != nil || r.IsImage || r.Interrupted {
 		return false
 	}
-	e.Preview = e.Preview || r.Truncated
+	e.Preview = e.Preview || r.Truncated || r.TruncatedByTokenCap
 	if r.ExitCode != nil {
 		e.ExitCode = r.ExitCode
 	}
 	switch kind(*e) {
 	case "shell":
 		e.Result = r.Stdout
+		if e.Host == protocol.AgentClaude && e.ToolName == "Bash" && (len(r.PersistedOutputPath) != 0 || len(r.PersistedOutputSize) != 0) {
+			e.Preview = true
+			var output protocol.HostOutput
+			// Do not lose an independent stderr stream by replacing it with stdout.
+			if r.Stdout != "" && r.Stderr == "" && json.Unmarshal(r.PersistedOutputPath, &output.PersistedPath) == nil && json.Unmarshal(r.PersistedOutputSize, &output.Bytes) == nil {
+				e.Output = &output
+			}
+		}
 		if r.Stderr != "" {
 			if e.Result != "" && !strings.HasSuffix(e.Result, "\n") {
 				e.Result += "\n"

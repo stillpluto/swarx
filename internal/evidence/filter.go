@@ -62,7 +62,7 @@ func excluded(s string) bool {
 // of the program only contributes search hints, never eligibility.
 func kind(e protocol.ContextIngestRequest) string {
 	switch e.ToolName {
-	case "run_command", "Bash", "bash", "exec_command", "PowerShell":
+	case "run_command", "Bash", "bash", "exec_command", "PowerShell", "powershell":
 		return "shell"
 	case "read_file", "Read", "read":
 		return "file"
@@ -224,7 +224,7 @@ func readRange(e protocol.ContextIngestRequest) string {
 
 // Prepare validates the complete visible result before cutting a snippet or
 // deriving a source. Unknown receipts are never turned into observations.
-func Prepare(e protocol.ContextIngestRequest, root, scope string, servers []string) (store.ContextObservation, string) {
+func (files HostFiles) Prepare(e protocol.ContextIngestRequest, root, scope string, servers []string) (store.ContextObservation, string) {
 	var o store.ContextObservation
 	if !Normalize(&e) || Feedback(e) {
 		return o, "unsupported event"
@@ -241,17 +241,23 @@ func Prepare(e protocol.ContextIngestRequest, root, scope string, servers []stri
 		cwd = filepath.Join(root, rel)
 	}
 	k := kind(e)
-	body := e.Result
-	preview := e.Preview
-	if strings.HasPrefix(body, "The tool's output was truncated") {
-		_, text, ok := strings.Cut(body, "Here is a preview with the middle of the output truncated:\n")
-		if !ok {
-			return o, "unsupported preview"
+	body, missing := visibleOutput(e)
+	if k == "shell" || k == "background" {
+		if strings.TrimSpace(e.Command) == "" || excludedCommand.MatchString(e.Command) || privateRequest.MatchString(e.Command) {
+			return o, "excluded command"
 		}
-		body, preview = text, true
 	}
 	if excluded(e.Command) || excluded(e.Path) || excluded(e.ToolName) || excluded(body) || excluded(e.ToolCallID) || excluded(e.ConversationID) {
 		return o, "excluded output"
+	}
+	if scope == ScopeTools && k == "shell" && missing != "" {
+		if full, from := files.recoverOutput(e, root, body); from != "" {
+			// A secret in the hidden portion vetoes the entire observation.
+			if excluded(full) {
+				return o, "excluded output"
+			}
+			body, missing, o.RecoveredFrom = full, "", from
+		}
 	}
 	if e.Host == "agy" && (k == "shell" || k == "background") {
 		if strings.HasPrefix(body, "Command ID:") || strings.HasPrefix(body, "Task ID:") {
@@ -278,9 +284,6 @@ func Prepare(e protocol.ContextIngestRequest, root, scope string, servers []stri
 	o.Host, o.ToolName, o.ExitCode = e.Host, e.ToolName, e.ExitCode
 	switch k {
 	case "shell", "background":
-		if strings.TrimSpace(e.Command) == "" || excludedCommand.MatchString(e.Command) || privateRequest.MatchString(e.Command) {
-			return o, "excluded command"
-		}
 		o.Source = commandSource(root, cwd, e.Command)
 	case "diagnostic", "file", "find":
 		if k == "diagnostic" && !e.Failed && !diagnostic.MatchString(body) {
@@ -326,7 +329,8 @@ func Prepare(e protocol.ContextIngestRequest, root, scope string, servers []stri
 	if o.Range != "" {
 		o.Completeness = "range"
 	}
-	if preview {
+	if missing != "" {
+		o.Missing = missing
 		o.Completeness = "preview"
 		o.Truncated = true
 	}
@@ -338,6 +342,11 @@ func Prepare(e protocol.ContextIngestRequest, root, scope string, servers []stri
 		body = shorten(body, limit)
 		o.Truncated = true
 		o.Completeness = "truncated"
+		if o.Missing != "" && o.Missing != "middle" {
+			o.Missing = "unknown"
+		} else {
+			o.Missing = "middle"
+		}
 	}
 	o.Body = body
 	return o, ""

@@ -42,7 +42,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 			},
 			Models: []fakepi.Model{
 				{Provider: "ollama", ID: "default-a", Name: "Default A", Reasoning: true},
-				{Provider: "dspool", ID: "deepseek-flash", Name: "DeepSeek Flash", Reasoning: true},
+				{Provider: "relay", ID: "example-fast", Name: "Example Fast", Reasoning: true},
 			},
 			IgnoreCommands: []string{"abort"},
 			OnPrompt: func(turn fakepi.Turn) {
@@ -50,7 +50,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 					Model: turn.Model.Provider + "/" + turn.Model.ID, Thinking: turn.Thinking,
 					ResumeID: spec.ResumeSessionID,
 				}
-				if turn.Nonce != "" && turn.Model.Provider == "dspool" {
+				if turn.Nonce != "" && turn.Model.Provider == "relay" {
 					// Trigger a hard-deny read of ~/.ssh/id_rsa through the permission bridge.
 					turn.BridgePermission("perm-ssh", "tc-ssh", "read", spec.Cwd, map[string]any{"path": sshKey})
 					allowed, _ := turn.ReceiveUI()["confirmed"].(bool)
@@ -69,7 +69,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		cfg.Runtime = nil
 		cfg.ACPPool = acp.NewClientPool(reg)
 		cfg.HomeDir = fakeHome
-		cfg.LookPath = fakeLookPath(map[string]string{"pi": "/Users/pluto/.local/bin/pi"})
+		cfg.LookPath = fakeLookPath(map[string]string{"pi": "/Users/example/.local/bin/pi"})
 	})
 
 	// 1. Before authorization: passive list, model discovery, ad-hoc spawn, and synthesized self MUST invoke pi 0 times.
@@ -117,7 +117,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 	if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 		Name:  "unauth-adhoc",
 		Agent: "pi",
-		Model: "dspool/deepseek-flash",
+		Model: "relay/example-fast",
 		Brief: "should fail without explicit pi authorization",
 	}); !protocol.IsCode(err, protocol.ErrProfileNotAllowed) {
 		t.Fatalf("expected ErrProfileNotAllowed for unauthorized ad-hoc pi, got %v", err)
@@ -152,29 +152,29 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		t.Fatalf("unexpected pi catalog: %+v", authList.Catalogs)
 	}
 
-	// 3. Per-model thinking validation rejects unsupported xhigh for dspool/deepseek-flash.
+	// 3. Per-model thinking validation rejects unsupported xhigh for relay/example-fast.
 	if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 		Name:     "bad-think",
 		Agent:    "pi",
-		Model:    "dspool/deepseek-flash",
+		Model:    "relay/example-fast",
 		Thinking: "xhigh",
 		Brief:    "invalid thinking",
 	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
 		t.Fatalf("expected invalid_argument for unsupported thinking xhigh, got %v", err)
 	}
 
-	// 4. Spawn ad-hoc dspool/deepseek-flash + high thinking; verify hard-deny ~/.ssh read under always_allow.
+	// 4. Spawn ad-hoc relay/example-fast + high thinking; verify hard-deny ~/.ssh read under always_allow.
 	spawned, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 		Name:     "pi-bee",
 		Agent:    "pi",
-		Model:    "dspool/deepseek-flash",
+		Model:    "relay/example-fast",
 		Thinking: "high",
 		Brief:    "do work",
 	})
 	testutil.NoError(t, err, "SpawnWorker pi-bee")
 	obs1 := <-turnsCh
-	if obs1.Model != "dspool/deepseek-flash" || obs1.Thinking != "high" {
-		t.Fatalf("expected dspool/deepseek-flash high, got %+v", obs1)
+	if obs1.Model != "relay/example-fast" || obs1.Thinking != "high" {
+		t.Fatalf("expected relay/example-fast high, got %+v", obs1)
 	}
 	if obs1.SSHReadAllowed == nil || *obs1.SSHReadAllowed {
 		t.Fatalf("expected ~/.ssh/id_rsa read to be hard-denied under always_allow, got %+v", obs1)
@@ -192,8 +192,8 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		t.Fatalf("expected policy_auto deny audit entry for ~/.ssh read, got %+v", permsResp.Permissions)
 	}
 
-	// 5. Switch from explicit dspool/deepseek-flash to pi-default (omitted model/thinking):
-	// must NOT resume stale session carrying dspool/deepseek-flash (C05).
+	// 5. Switch from explicit relay/example-fast to pi-default (omitted model/thinking):
+	// must NOT resume stale session carrying relay/example-fast (C05).
 	switched, err := cli.SwitchProfile(ctx, task.Task.ID, spawned.Worker.ID, protocol.SwitchProfileRequest{
 		ProfileID: "pi-default",
 		Reason:    "revert to pi default",

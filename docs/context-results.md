@@ -1,12 +1,12 @@
 # 五个客户端怎样共享调查证据
 
-2026-12-15 · macOS arm64 · [项目接入与命令](../skills/swarx/references/task-context.md) · [自动复验](#自动复验)
+2026-12-15 · [项目接入与命令](../skills/swarx/references/task-context.md) · [自动复验](#自动复验)
 
-**五个客户端都在合成项目中完成了前台采集，也分别作为后台成员查回了随机诊断。** 只验证了下表中的组合。最影响体验的限制是宿主交出的文本可能已经截断。查长日志前先看 `swarx context status` 的预览数。
+**五端都能采集前台结果，获准的后台成员都能按任务检索。** 长命令被截断时，agy、Pi 和 Claude Code 在下列条件下可恢复宿主全文。Codex 和 OpenCode 保留预览。用 `swarx context status` 查看预览与再次截短的条数，查不到关键词时先看缺失范围。
 
 ## 最短路径
 
-先在项目根目录运行 `swarx context hook --host agy --install`，再打开 agy。其他客户端把 `agy` 和 `--lead-agent` 一起换成表里的宿主名。安装前可以去掉 `--install` 预览，移除用 `--remove`。仓库的 `swarx setup` 与项目钩子分开管理。
+先在项目根目录运行 `swarx context hook --host agy --install`，再打开 agy。其他客户端把 `--host` 和 `--lead-agent` 两处的值一起换成 `codex`、`opencode`、`pi` 或 `claude`。安装前可以去掉 `--install` 预览，移除用 `--remove`。仓库的 `swarx setup` 与项目钩子分开管理。
 
 在同一前台会话里，分别调用下面的命令。用实际 ID 替换 `TASK`，用一个已授权预设替换 `PROFILE`。创建和开启要通过同一宿主的 Shell 工具完成。
 
@@ -19,40 +19,37 @@ swarx context disable --task TASK
 swarx spawn --task TASK --name reader --profile PROFILE --brief "解释为什么取消先于创建，给出观察到的顺序。"
 ```
 
-未启用时不采集。省略 `--scope tools` 只兼容 agy 的有限 Go 测试共享。MCP 来源需在启用时逐个追加 `--mcp SERVER`。宿主把多个含下划线的名字拼在一起时，用 `--mcp lab/get_report` 指定完整名称。读者能看到同轮后续共享的材料，已有成员如果启动时没拿到检索工具，需要启动新成员。
+未启用时不采集。省略 `--scope tools` 只兼容 agy 的有限 Go 测试共享。MCP 来源需在启用时逐个追加 `--mcp SERVER`。宿主把多个含下划线的名字拼在一起时，用 `--mcp lab/get_report` 指定完整名称。已有检索权限的成员可以读取同轮后续共享的材料。运行中的进程不会自动增加检索工具。成员下次启动或重试时重新核对授权。
 
-成员可使用 `worker_search_context`。没有线索时传 `{"recent":3}`，有关键字时传 `{"query":"E1047"}`。下一批使用返回的 `next_skip` 作为 `skip`。展开长记录时同时使用命中返回的 `id` 和 `offset`，继续阅读用 `next_offset`。搜索按字面匹配，不重跑命令。工作结束后用 `swarx context clear --task TASK` 停采并清理该任务所有轮次和对应的会话恢复引用。
+新会话实际获准使用 `worker_search_context` 时，首条提示会说明如何检索。首次派工、换模型、重试和恢复失败后新开会话使用同一段说明。已收到说明的原会话在唤醒、恢复或原地切换模型时不重复提示。旧版会话没有投递记录，升级后首次获准恢复可能补发一次。
 
-## 实机结果
+没有线索时传 `{"recent":3}`，有关键字时传 `{"query":"E1047"}`。下一批使用返回的 `next_skip` 作为 `skip`。展开长记录时同时使用命中返回的 `id` 和 `offset`，继续阅读用 `next_offset`。搜索按字面匹配，不重跑命令。工作结束后用 `swarx context clear --task TASK` 停采并清理该任务所有轮次和对应的会话恢复引用。
 
-每个前台客户端都执行了合成项目的命令，产生一次性随机字符串。核对 SQLite 中的原文、来源及轮次。每个后台客户端都经 `swarx spawn` 启动，实际调用检索工具并报告指定的 8 位字符，逐一与原文比对。前台和后台两列各自描述一次实测，没有遍历全部 25 个组合。
+## 截断后还能拿到什么
 
-| 宿主和版本 | 前台结果来源 | 后台成员的实测路径 |
+在合成项目中，让各宿主通过原生 Shell 工具输出含首、中、尾标记的长文本。逐次核对事件、宿主原件和 SQLite 正文。下表只描述实测版本的命令结果。文件片段、MCP 和其他工具不会触发自动读盘。
+
+| 宿主 | 截断时的证据 | Worker 能检索到什么 |
 | --- | --- | --- |
-| `agy` 1.5.30 | [PostToolUse](https://antigravity.google/docs/hooks/)，原生命令、读文件、直接和懒加载 MCP | `agy acp --stdio` 查回 Pi 证据。用 `gemini-4-neon` 和单独的 `low` 档位 |
-| `codex` 0.177.4 | [项目 Hook](https://developers.openai.com/codex/hooks/)，Bash 输出，包括 `cat` 读文件 | `codex-acp`，新成员用 `gpt-6.2-sol` 查回另一会话的记录 |
-| `opencode` 1.19.6 | 项目插件 `tool.execute.after`，`shell.env` 关联会话。验证 `read`、`bash` 及退出码 | `opencode acp` 用 `opencode/deepseek-v4.1-flash-free` 查回 Claude Code 和 agy 证据 |
-| `pi` 1.10.0 | [tool_result](https://docs.pi.dev/latest/extensions#tool_result) 文本块，实测显式加载项目扩展，使用原生会话 ID | `pi --mode rpc` 用 `openrouter/meta/muse-ember-1.1:free` 查回 OpenCode 和 agy 证据 |
-| `claude` 2.1.309 | `dspool claude` 和 [项目 Hook](https://code.claude.com/docs/en/hooks)，结构化 Read、Bash | `claude-code-acp` 包装器调用同一个 dspool 通道，查回 agy 证据。无需 Claude 订阅的实测依赖已配置的 DeepSeek 服务 |
+| [agy 1.5.31](https://antigravity.google/docs/hooks/) | `PostToolUse` 返回首尾、缺口字节数、会话目录和步骤号 | 从当前根会话和步骤推导固定的 `output.txt`，校验目录、通知、长度、首尾及退出状态。实测恢复 200,371 字节的宿主正文，失败时标 `middle` |
+| [Codex 0.177.4](https://developers.openai.com/codex/hooks/) | Bash 的 `tool_response` 已删去中段，未见可核验的原件引用 | 保留首尾及宿主截断标记，实测 4,110 字节，缺 `middle` |
+| [OpenCode 1.19.6](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/tool/shell.ts#L450-L551) | `tool.execute.after` 有 `metadata.truncated` 和 `outputPath`，但文件跨会话共用目录，且可能已被截短。290,480 字节的样本只保存了 262,144 字节，另一个 140,080 字节样本只保存了 131,072 字节 | 不读该路径。保留已交付的 Bash 片段，标 `head_and_possibly_tail`，即缺开头且结尾也可能不全 |
+| [Pi 1.10.0](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/tools/bash.ts#L409-L436) | `tool_result` 的展示文本只有尾部，`structuredContent.output` 可另带未截断结果 | 核对未截断声明、退出码、`totalBytes` 和可见尾部，实测 Bash 恢复 162,187 字节。保留预览时标 `head`。不读 Pi 临时文件 |
+| [Claude Code 2.1.309](https://code.claude.com/docs/en/hooks#posttooluse) | 成功的 Bash 调用给出 30,000 字节前缀和 `persistedOutputPath`、`persistedOutputSize`。实测失败事件只有缩短的错误文本 | 校验当前项目、会话、文件名、长度和整个前缀，实测恢复 198,091 字节。未恢复时标 `tail`。失败样本保留退出码和错误预览，标 `middle_and_possibly_tail` |
 
-**盲测。** agy 在一次独立调用中运行随机命名的程序。程序只运行一次，输出 24 位随机十六进制诊断。关闭采集、确认当前任务只有一条记录、删除程序，再转交测试负责人。Pi 和 OpenCode 在两次明确派工中分别返回了末 8 位和前 8 位。二者在回答前都调用了检索。首次 Pi 回报正确后上游返回 429，导致该轮失败。重启隔离 daemon 后，另一个 Pi 成员用相同免费模型找回此前未公布的中间 8 位，正常结束。任务要求只允许用证据和协作工具，没有把查询词、调用 ID、正文或偏移给模型。这验证了受约束任务里的主动查找，普通开发中自主选择检索的频率尚未测量。
+`completeness=full` 表示宿主交付的文本完整。宿主可能已转换换行或终端格式，无法保证与原程序的字节流相同。恢复来源 `recovered_from` 为 `structured` 或 `host_file`。`range` 表示请求的文件范围，`preview` 表示宿主只给了片段，`truncated` 表示 Swarx 还需按上限截短。检索和按 ID 展开都返回已知的 `missing` 部位，无法定位时为 `unknown`。翻页只能展开已保存的内容。
+
+只在 `--scope tools` 下尝试恢复。daemon 在有效任务、轮次、项目和前台会话内核对原生事件。只接受由可信主目录及宿主固定布局限定的文件。逐层检查所有者和写权限，拒绝链接、非常规文件、旧文件、超限或读取期间变化的文件。结果中的链接不能指定读取目标。来源校验失败或剩余配额只够存预览时保留可用预览。正文或命令命中敏感信息过滤规则时整条跳过。过滤可能漏检，请仅共享获准发给成员模型的材料。
+
+## 客户端接入与检索实测
+
+安装后按宿主要求信任项目钩子，并允许前台 Shell 连接本地 daemon。Codex 通过 `/hooks` 检查配置。Pi 用户升级时在项目根目录重新运行 `swarx context hook --host pi --install` 并重新加载扩展。只有同一路径的二进制生成、内容未变的上一版模板会自动升级。手工编辑过的扩展需要先核对差异。
+
+五个客户端各自经 `swarx spawn` 完成过一次跨会话检索。agy 通过 `agy acp --stdio`，Codex 通过 `codex-acp`，OpenCode 通过 `opencode acp`，Pi 通过 `pi --mode rpc`，Claude Code 通过 `claude-code-acp`。后两者需要已授权的显式预设。后台检索与上表的前台截断验证分开进行，未遍历全部 25 种配对。OpenCode 1.19.6 的 [ACP 入口](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/acp.ts#L17-L27) 还需能直连本地服务，启动时只给子进程补齐回环地址的代理例外。
+
+**盲测。** agy 在一次独立调用中运行随机命名的程序。程序只运行一次，输出 24 位随机十六进制诊断。关闭采集、确认当前任务只有一条记录、删除程序，再转交测试负责人。Pi 和 OpenCode 在两次明确派工中分别返回了末 8 位和前 8 位。二者在回答前都调用了检索。首次 Pi 回报正确后上游返回 429，导致该轮失败。重启隔离 daemon 后，另一个 Pi 成员找回此前未公布的中间 8 位，正常结束。任务要求只允许用证据和协作工具，没有把查询词、调用 ID、正文或偏移给模型。这验证了受约束任务里的主动查找，普通开发中自主选择检索的频率尚未测量。
 
 **耗时。** 在带 Git 目录的合成项目里，各投递 32 次 1 KiB 命令结果。计时包括启动 CLI、读取 stdin、与本地 daemon 通信及返回。开启采集时中位数 16.3 ms，P95 为 28.4 ms，32 条均存入。停采时中位数 7.5 ms，P95 为 8.4 ms，记录数不变。该样本不包含模型网络延迟，不能据此推断节省的 Token 数或与单 Agent 的性能差距。
-
-## 使用条件
-
-- **宿主审批。** shell 需要能连接本地 Unix socket。Codex 默认的无网络沙箱和 agy 自动沙箱在本机曾拦截连接。合成实测仅在单次进程允许本地通信，未改全局设置。Codex 使用隔离的测试目录和预审的临时 Hook，日常通过 `/hooks` 确认信任。agy 的默认编排模型在部分无交互试验中请求退出计划模式，最终用明确的 Gemini 4 Neon 低档完成。ACP 模型 ID 和 CLI 带档位的模型名可能不同。
-- **OpenCode。** 本机设置了 HTTP 代理。1.19.6 的 [ACP 入口](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/acp.ts#L17-L27) 会连接自己的 HTTP 服务。修复前 `initialize` 成功，`session/new` 约 35–65 秒后报 `-32603`、`service=directory`。只在子进程为 `127.0.0.1` 补齐代理例外，复测约 0.3 秒完成会话创建。未验证桌面 2.x 插件接口。
-- **Claude Code。** 前台直接用 `dspool claude`。后台需显式 Claude 预设和可执行的 `claude-code-acp`。本机 CLI 2.1.309 通过了 [适配器](https://github.com/agentclientprotocol/claude-agent-acp) 0.97.0 的实际派工。新版适配器对自定义 Claude 可执行文件有更高版本要求。下方脚本仅在显式运行时安装独立的兼容版本，不会修改默认 PATH、客户端设置或模型。它要求 dspool 已经运行。只在需要该通道的 daemon 启动环境里使用此 PATH。
-
-```sh
-# 在 Swarx 仓库执行一次。已有同版本目录时可跳过。
-./scripts/install-claude-dspool.sh
-dspool status
-PATH="$HOME/.local/share/swarx/adapters/claude-dspool-0.97.0/bin:$PATH" swarx daemon
-# 在另一终端进入获准项目，按需建立预设
-swarx profiles set --scope repo --id claude-ds --agent claude
-```
 
 ## C01–C10 验收范围
 
@@ -69,17 +66,19 @@ swarx profiles set --scope repo --id claude-ds --agent claude
 | C07 批量和后台 | 独立调用分别入库，合并输出按原样保留 | 实机 agy 延迟约 29 秒后在原调用交付完成文本。按启动 ID 匹配 `manage_task status` 仅夹具验证。未提供可靠终态或可分来源时只能保留可见部分 |
 | C08 显式导入 | 文件、目录、stdin、带网址标签的已获正文 | 本地文件系统与 daemon 测试，覆盖同名路径、重复导入、忽略项及越界 |
 | C09 MCP | 获准服务器的文本结果，写操作仅提取可解析诊断 | agy 两类调用实机。资源列举和读取只通过夹具，实机无交互尝试未取到资源正文 |
-| C10 大结果 | 完整结果可搜中段，预览只搜可见部分 | 6 份 1 MiB 合成正文经 CLI、HTTP 和 SQLite 逐字核对。agy 实机 300,053 字节日志只留下 9,913 字节预览，首尾存在，中段缺失 |
+| C10 大结果 | 完整结果可搜中段，预览只搜可见部分 | 6 份 1 MiB 合成正文经 CLI、HTTP 和 SQLite 逐字核对。五端截断边界见[实机结果](#截断后还能拿到什么) |
 
 **补全大日志。** 在开启共享期间，对已获准且确实存在的项目文件用 `swarx context import --task TASK --path ./report.log`。Swarx 不会自行读取预览中的文件链接。若宿主已丢弃中段且没有保存原件，无法恢复。每轮最多 256 条、8 MiB，完整单条上限 1 MiB，每次搜索最多返回 3 条短片段。
 
-**边界。** 只在任务允许的材料上使用。过滤无法识别所有秘密。宿主可能在该 Hook 之前或之后替换工具结果。agy 有启用步和根会话校验，其他四端按原生会话和送达时的有效绑定归属。已经排队的旧绑定请求会被拒绝。若宿主缺少启动步或子会话标识，换绑前应先等未完成的工具结束。清理无法撤回已进入模型对话或服务方的副本。
+**边界。** 只共享前台向本轮成员开放的材料。成员之间不转发彼此的结果。宿主可能在该 Hook 之前或之后替换工具结果。agy 有启用步和根会话校验，其他四端按原生会话和送达时的有效绑定归属。已经排队的旧绑定请求会被拒绝。若宿主缺少启动步或子会话标识，换绑前应先等未完成的工具结束。清理无法撤回已进入模型对话或服务方的副本。
 
 ## 自动复验
 
 ```sh
-CGO_ENABLED=0 go test -count=1 ./internal/evidence ./internal/store ./internal/daemon ./cmd/swarx -run 'Context|ToolsCoverage|HostTool|WalkImport'
+CGO_ENABLED=0 go test -count=1 ./internal/evidence ./internal/store ./internal/daemon ./cmd/swarx -run 'Context|ToolsCoverage|HostTool|WalkImport|Output|Preview|AgyRecovers'
 CGO_ENABLED=0 go test -count=1 ./tests/e2e -run '^TestE2EContext'
 ```
 
 [跨客户端测试](../tests/e2e/context_e2e_test.go)用真实 CLI、daemon、SQLite 和 Worker MCP，配合合成 agy 事件及 Pi、OpenCode 协议夹具。两条路径先按来源查找，再用固定前缀查正文，通过返回的 ID 和字符偏移展开。查询期间独立核对 Board 序号和各成员游标。实机验证与该自动测试分别记录。
+
+[会话测试](../internal/daemon/context_test.go)同时检查成员收到的提示、工具配置与实际检索权限，覆盖重试、跨模型切换、恢复失败、重启和无授权路径。[原件校验测试](../internal/evidence/output_test.go)覆盖伪造通知、错配会话、链接、超限以及仅在缺失段出现的敏感内容。

@@ -29,6 +29,8 @@ type ContextObservation struct {
 	Source               string
 	ExitCode             *int
 	Completeness         string
+	Missing              string
+	RecoveredFrom        string
 	Range                string
 	Host                 string
 	Revision             string
@@ -84,6 +86,16 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 		default:
 			return protocol.NewError(protocol.ErrInvalidArgument, "unknown context observation completeness")
 		}
+		switch observation.Missing {
+		case "", "head", "middle", "tail", "unknown", "head_and_possibly_tail", "middle_and_possibly_tail":
+		default:
+			return protocol.NewError(protocol.ErrInvalidArgument, "invalid missing output region")
+		}
+		switch observation.RecoveredFrom {
+		case "", "host_file", "structured":
+		default:
+			return protocol.NewError(protocol.ErrInvalidArgument, "invalid output recovery source")
+		}
 		if len(observation.Range) > 128 || !utf8.ValidString(observation.Range) ||
 			len(observation.Host) > 64 || !utf8.ValidString(observation.Host) {
 			return protocol.NewError(protocol.ErrInvalidArgument, "context observation requires short UTF-8 range and host labels")
@@ -101,11 +113,11 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 		observedAt := observation.ObservedAt.UTC().Format("2006-01-02T15:04:05.000000000Z07:00")
 		_, err = conn.ExecContext(ctx, `INSERT INTO context_observations (
 			id, task_id, round, source_conversation_id, tool_call_id, tool_name,
-			observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, generateID("obs"), observation.TaskID, round,
+			observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host, missing, recovered_from
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, generateID("obs"), observation.TaskID, round,
 			observation.SourceConversationID, observation.ToolCallID, observation.ToolName, observedAt,
 			observation.Revision, observation.VersionStatus, observation.Body, observation.Truncated,
-			observation.Source, observation.ExitCode, observation.Completeness, observation.Range, observation.Host)
+			observation.Source, observation.ExitCode, observation.Completeness, observation.Range, observation.Host, observation.Missing, observation.RecoveredFrom)
 		inserted = err == nil
 		return err
 	})
@@ -113,7 +125,7 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 }
 
 const contextResultSQL = `SELECT id, tool_name, source_conversation_id, tool_call_id,
-	observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host
+	observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host, missing, recovered_from
 	FROM context_observations WHERE ` + currentContextScope
 
 // SearchContext searches the current round or returns one bounded page by ID.
@@ -193,9 +205,13 @@ func scanContextResult(row scanner) (protocol.ContextResult, error) {
 	var observedAt string
 	err := row.Scan(&result.ID, &result.ToolName, &result.SourceConversationID, &result.ToolCallID,
 		&observedAt, &result.Revision, &result.VersionStatus, &result.Text, &result.Truncated,
-		&result.Source, &result.ExitCode, &result.Completeness, &result.Range, &result.Host)
+		&result.Source, &result.ExitCode, &result.Completeness, &result.Range, &result.Host, &result.Missing, &result.RecoveredFrom)
 	if err != nil {
 		return result, err
+	}
+	// Older entries have no reliable information about the omitted region.
+	if result.Truncated && result.Missing == "" {
+		result.Missing = "unknown"
 	}
 	result.ObservedAt, err = parseTime(observedAt)
 	return result, err
@@ -221,7 +237,7 @@ func (s *Store) ClearContext(ctx context.Context, taskID string) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		// Drop resume pointers for affected rounds before removing the record
 		// of which rounds had evidence. Do not delete native client history.
-		if _, err := conn.ExecContext(ctx, `UPDATE workers SET native_session_id = ''
+		if _, err := conn.ExecContext(ctx, `UPDATE workers SET native_session_id = '', context_hint_delivered = 0
 			WHERE task_id = ? AND round IN (SELECT round FROM context_observations WHERE task_id = ?)`, taskID, taskID); err != nil {
 			return err
 		}

@@ -38,9 +38,8 @@ func TestContextMigrationPreservesExistingTask(t *testing.T) {
 	s := openTestStore(t)
 	workspace := createTestWorkspace(t, ctx, s)
 	task := createTestTask(t, ctx, s, workspace.ID, "Task on schema v2", "Keep existing state")
-	// Context migrations only touch this table. Removing it and the context
-	// migration entries leaves a v2 database with an existing task.
-	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; DELETE FROM schema_migrations WHERE version >= 3`)
+	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; ALTER TABLE workers DROP COLUMN context_hint_delivered;
+		DELETE FROM schema_migrations WHERE version >= 3`)
 	testutil.NoError(t, err, "prepare v2 database")
 	testutil.NoError(t, s.Close())
 	s, err = Open(ctx, s.Path())
@@ -65,7 +64,8 @@ func TestContextMigrationPreservesV3Observation(t *testing.T) {
 	s := openTestStore(t)
 	workspace := createTestWorkspace(t, ctx, s)
 	task := createTestTask(t, ctx, s, workspace.ID, "Task on schema v3", "Preserve captured context")
-	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; DELETE FROM schema_migrations WHERE version >= 4`)
+	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; ALTER TABLE workers DROP COLUMN context_hint_delivered;
+		DELETE FROM schema_migrations WHERE version >= 4`)
 	testutil.NoError(t, err, "remove current context schema")
 	_, err = s.DB().ExecContext(ctx, migrations[2].sql)
 	testutil.NoError(t, err, "restore context schema v3")
@@ -83,7 +83,8 @@ func TestContextMigrationPreservesV3Observation(t *testing.T) {
 
 	results := searchTestContext(t, s, task, protocol.SearchContextRequest{Query: "旧输出"})
 	if len(results) != 1 || results[0].ID != "obs_v3" || results[0].Text != "旧输出" || !results[0].Truncated ||
-		results[0].Source != "" || results[0].ExitCode != nil || results[0].Completeness != "" || results[0].Range != "" || results[0].Host != "" {
+		results[0].Source != "" || results[0].ExitCode != nil || results[0].Completeness != "" || results[0].Range != "" || results[0].Host != "" ||
+		results[0].Missing != "unknown" || results[0].RecoveredFrom != "" {
 		t.Fatalf("v3 observation changed on upgrade: %+v", results)
 	}
 }
@@ -369,6 +370,8 @@ func TestContextObservationRequiresExplicitSourceAndRound(t *testing.T) {
 		func(o *ContextObservation) { o.Round = 0 },
 		func(o *ContextObservation) { o.ObservedAt = time.Time{} },
 		func(o *ContextObservation) { o.Completeness = "unknown" },
+		func(o *ContextObservation) { o.Missing = "not-a-region" },
+		func(o *ContextObservation) { o.RecoveredFrom = "/private/artifact" },
 		func(o *ContextObservation) { o.Range = strings.Repeat("x", 129) },
 		func(o *ContextObservation) { o.Host = strings.Repeat("x", 65) },
 	} {

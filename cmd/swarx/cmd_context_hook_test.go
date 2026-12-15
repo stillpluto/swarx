@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/evidence"
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
@@ -184,5 +186,85 @@ func TestContextHookPreservesNativeConflictsAndProjectBoundary(t *testing.T) {
 	t.Setenv(client.EnvWorkerToken, "fixture-worker")
 	if code, _, _ := runContextHook(t, t.TempDir(), "codex", binary, "--install"); code == 0 {
 		t.Fatal("worker credentials allowed installing the hook")
+	}
+}
+
+func TestPiHookUsesStructuredShellOutputWithoutReadingPaths(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is needed to exercise the Pi extension")
+	}
+	t.Setenv(client.EnvWorkerToken, "")
+	dir := t.TempDir()
+	collector := filepath.Join(dir, "record")
+	testutil.NoError(t, os.WriteFile(collector, []byte("#!/bin/sh\ncat > \"$PWD/$1.$2\"\n"), 0700))
+	// The extension uses plain JavaScript syntax. Execute the generated source
+	// unchanged with a synthetic Pi event emitter, without a live model.
+	source := requireContextHook(t, dir, "pi", collector)
+	seedContextHook(t, filepath.Join(dir, "hook.mjs"), source)
+	seedContextHook(t, filepath.Join(dir, "run.mjs"), `
+import install from './hook.mjs';
+import { readFileSync } from 'node:fs';
+let listener;
+install({on: (key,fn) => { if(key === "tool_result") listener=fn; }});
+const clip="second line\nlast line";
+const full="中文\nfirst line\n"+clip+"\n";
+const rendered=clip+"\n\n[Showing lines 3-4 of 4 (50.0KB limit). Full output: /tmp/pi-bash-never-open.log]";
+const event={
+ toolCallId:"call_1",toolName:"bash",input:{command:"./once"},
+ content:[{type:"text",text:rendered}],
+ details:{truncation:{truncated:true,content:clip,totalBytes:Buffer.byteLength(full)},fullOutputPath:"/tmp/pi-bash-never-open.log"},
+ structuredContent:{exit_code:0,output:full,truncated:false}
+};
+for (const sample of [event,{...event,structuredContent:{...event.structuredContent,truncated:true}},
+  {...event,content:[{type:"text",text:"redacted"}]},
+  {...event,toolName:"mcp__test__run",content:[{type:"text",text:"only visible text"}]}]) {
+ await listener(sample,{cwd:"/project",sessionManager:{getSessionId:()=>"session"}});
+ console.log(readFileSync("context.ingest","utf8"));
+}
+if (event.content[0].text!==rendered) throw Error("modified host output");
+`)
+	cmd := exec.CommandContext(t.Context(), node, "run.mjs")
+	cmd.Dir = dir
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("extension failed: %v: %s", err, raw)
+	}
+	responses := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(responses) != 4 {
+		t.Fatal("lost a Pi tool result")
+	}
+	for i, r := range responses {
+		if strings.Contains(r, "never-open") {
+			t.Fatal("raw output path reached the service")
+		}
+		if i > 0 && strings.Contains(r, "structured_output") {
+			t.Fatal("did not respect redaction, truncation or tool origin")
+		}
+		if i == 3 {
+			continue
+		}
+		e, ok := evidence.DecodeHook("pi", []byte(r))
+		if !ok {
+			t.Fatal("extension output not accepted")
+		}
+		o, skip := (evidence.HostFiles{}).Prepare(e, e.Root, evidence.ScopeTools, nil)
+		if skip != "" {
+			t.Fatalf("unexpected skip: %s", skip)
+		}
+		switch i {
+		case 0:
+			if o.Body != "中文\nfirst line\nsecond line\nlast line\n" || o.Truncated || o.RecoveredFrom != "structured" {
+				t.Fatal("lost full Pi body with terminal newline")
+			}
+		case 1:
+			if o.Body != "second line\nlast line" || o.Missing != "head" {
+				t.Fatal("incomplete structured text hid the original tail")
+			}
+		case 2:
+			if o.Body != "redacted" || !o.Truncated {
+				t.Fatal("replaced a previous handler's result")
+			}
+		}
 	}
 }
