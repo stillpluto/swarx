@@ -56,7 +56,7 @@ var contextHookSpecs = map[string]contextHookSpec{
 func (a *invocation) contextHook(args []string) int {
 	fs := a.newFlagSet("context hook")
 	host := fs.String("host", "", "Host: agy, codex, claude, pi or opencode")
-	binary := fs.String("binary", "", "Override the swarx binary path")
+	binary := fs.String("binary", "", "Pin a binary path (default: resolve swarx on the host PATH)")
 	install := fs.Bool("install", false, "Install the hook in the current project")
 	remove := fs.Bool("remove", false, "Remove the unchanged Swarx hook from the current project")
 	if code, ok := a.parseFlags(fs, args); !ok {
@@ -69,31 +69,16 @@ func (a *invocation) contextHook(args []string) int {
 	if (*install || *remove) && os.Getenv(client.EnvWorkerToken) != "" {
 		return a.fail(protocol.NewError(protocol.ErrForbidden, "worker credentials cannot change project hooks"))
 	}
-	exe, err := contextHookBinary(*binary)
+	hook, err := spec.render(*host, *binary)
 	if err != nil {
 		return a.fail(err)
 	}
-	var plugin, literal []byte
-	var matcher map[string]any
-	if spec.template != "" {
-		literal, err = json.Marshal(exe)
-		if err != nil {
-			return a.fail(err)
-		}
-		plugin = []byte(strings.Replace(spec.template, "__SWARX_BINARY__", string(literal), 1))
-	} else {
-		command := "'" + strings.ReplaceAll(exe, "'", `'\''`) + "' context ingest --host " + *host + contextHookMarker
-		matcher = map[string]any{
-			"matcher": spec.matcher,
-			"hooks":   []any{map[string]any{"type": "command", "command": command, "timeout": json.Number("3")}},
-		}
-	}
 	if !*install && !*remove {
-		content := plugin
-		if matcher != nil {
+		content := hook.plugin
+		if hook.matcher != nil {
 			hooks := make(map[string]any, len(spec.events))
 			for _, event := range spec.events {
-				hooks[event] = []any{matcher}
+				hooks[event] = []any{hook.matcher}
 			}
 			content, err = marshalContextHookConfig(map[string]any{spec.namespace: hooks})
 			if err != nil {
@@ -114,7 +99,18 @@ func (a *invocation) contextHook(args []string) int {
 		return a.fail(err)
 	}
 	defer project.Close()
-	action, err := updateContextHook(project, spec, plugin, literal, matcher, *remove)
+	// Older versions pinned the invoking executable. Recognize that exact
+	// generated configuration only when the caller requests the default.
+	var previous generatedContextHook
+	if *binary == "" {
+		if path, err := os.Executable(); err == nil {
+			previous, err = spec.render(*host, path)
+			if err != nil {
+				return a.fail(err)
+			}
+		}
+	}
+	action, err := updateContextHook(project, spec, hook, previous, *remove)
 	if err != nil {
 		return a.fail(fmt.Errorf("%s: %w", spec.path, err))
 	}
@@ -123,15 +119,16 @@ func (a *invocation) contextHook(args []string) int {
 	})
 }
 
+type generatedContextHook struct {
+	plugin, literal []byte
+	matcher         map[string]any
+}
+
 func contextHookBinary(path string) (string, error) {
-	var err error
 	if path == "" {
-		path, err = os.Executable()
-		if err != nil {
-			return "", err
-		}
+		return "swarx", nil
 	}
-	path, err = filepath.Abs(path)
+	path, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
@@ -144,7 +141,49 @@ func contextHookBinary(path string) (string, error) {
 	return path, nil
 }
 
-func updateContextHook(project *os.Root, spec contextHookSpec, plugin, literal []byte, matcher map[string]any, remove bool) (string, error) {
+func (spec contextHookSpec) render(host, path string) (generatedContextHook, error) {
+	var hook generatedContextHook
+	binary, err := contextHookBinary(path)
+	if err != nil {
+		return hook, err
+	}
+	if spec.template != "" {
+		literal, err := json.Marshal(binary)
+		if err != nil {
+			return hook, err
+		}
+		hook.literal = literal
+		hook.plugin = []byte(strings.Replace(spec.template, "__SWARX_BINARY__", string(literal), 1))
+	} else {
+		if path != "" {
+			binary = "'" + strings.ReplaceAll(binary, "'", `'\''`) + "'"
+		}
+		command := binary + " context ingest --host " + host + contextHookMarker
+		hook.matcher = map[string]any{
+			"matcher": spec.matcher,
+			"hooks":   []any{map[string]any{"type": "command", "command": command, "timeout": json.Number("3")}},
+		}
+	}
+	return hook, nil
+}
+
+func (h generatedContextHook) matchesPlugin(old []byte, spec contextHookSpec) bool {
+	if h.plugin == nil {
+		return false
+	}
+	if bytes.Equal(h.plugin, old) {
+		return true
+	}
+	// Also recognize the exact Pi template shipped before structured output.
+	if spec.template != contextHookPi || !bytes.Contains(old, h.literal) {
+		return false
+	}
+	const previousPi = "79e4e62c9362726ad4feefdf3cb986c56023ffeeef76b56b6b61d56c363cbe3c"
+	original := bytes.Replace(old, h.literal, []byte("__SWARX_BINARY__"), 1)
+	return fmt.Sprintf("%x", sha256.Sum256(original)) == previousPi
+}
+
+func updateContextHook(project *os.Root, spec contextHookSpec, hook, previous generatedContextHook, remove bool) (string, error) {
 	for dir := filepath.Dir(spec.path); dir != "."; dir = filepath.Dir(dir) {
 		info, err := project.Lstat(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -171,26 +210,20 @@ func updateContextHook(project *os.Root, spec contextHookSpec, plugin, literal [
 	} else if remove {
 		return "unchanged", nil
 	}
-	if plugin != nil {
-		if info != nil {
-			if !bytes.Equal(plugin, old) {
-				// Only replace the exact Pi template shipped before structured output
-				// support, with the same launcher. Local changes always win.
-				const previousPi = "79e4e62c9362726ad4feefdf3cb986c56023ffeeef76b56b6b61d56c363cbe3c"
-				original := bytes.Replace(old, literal, []byte("__SWARX_BINARY__"), 1)
-				if spec.template != contextHookPi || !bytes.Contains(old, literal) || fmt.Sprintf("%x", sha256.Sum256(original)) != previousPi {
-					return "", protocol.NewError(protocol.ErrConflict, "existing plugin differs from the generated Swarx plugin")
-				}
-				if !remove {
-					return "updated", writeContextHook(project, spec.path, plugin, mode)
-				}
-			}
-			if remove {
-				return "removed", project.Remove(spec.path)
-			}
+	if hook.plugin != nil {
+		if info == nil {
+			return "installed", writeContextHook(project, spec.path, hook.plugin, mode)
+		}
+		if !hook.matchesPlugin(old, spec) && !previous.matchesPlugin(old, spec) {
+			return "", protocol.NewError(protocol.ErrConflict, "existing plugin differs from the generated Swarx plugin")
+		}
+		if remove {
+			return "removed", project.Remove(spec.path)
+		}
+		if bytes.Equal(hook.plugin, old) {
 			return "unchanged", nil
 		}
-		return "installed", writeContextHook(project, spec.path, plugin, mode)
+		return "updated", writeContextHook(project, spec.path, hook.plugin, mode)
 	}
 	config := make(map[string]any)
 	if info != nil {
@@ -200,8 +233,9 @@ func updateContextHook(project *os.Root, spec contextHookSpec, plugin, literal [
 			return "", protocol.NewError(protocol.ErrInvalidArgument, "existing hook config must be a JSON object without duplicate names")
 		}
 	}
-	changed, err := spec.editConfig(config, matcher, remove)
-	if err != nil || !changed {
+	updated := spec.replaceLauncher(config, previous.matcher, hook.matcher)
+	changed, err := spec.editConfig(config, hook.matcher, remove)
+	if err != nil || (!changed && !updated) {
 		return "unchanged", err
 	}
 	content, err := marshalContextHookConfig(config)
@@ -211,8 +245,30 @@ func updateContextHook(project *os.Root, spec contextHookSpec, plugin, literal [
 	action := "installed"
 	if remove {
 		action = "removed"
+	} else if updated {
+		action = "updated"
 	}
 	return action, writeContextHook(project, spec.path, content, mode)
+}
+
+// Preserve ordering relative to the host's other hooks. The usual conflict
+// checks still validate the complete configuration before anything is written.
+func (spec contextHookSpec) replaceLauncher(config, previous, next map[string]any) bool {
+	if previous == nil {
+		return false
+	}
+	hooks, _ := config[spec.namespace].(map[string]any)
+	var updated bool
+	for _, event := range spec.events {
+		entries, _ := hooks[event].([]any)
+		for i, entry := range entries {
+			if reflect.DeepEqual(entry, previous) {
+				entries[i] = next
+				updated = true
+			}
+		}
+	}
+	return updated
 }
 
 func (spec contextHookSpec) editConfig(config, matcher map[string]any, remove bool) (bool, error) {

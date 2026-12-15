@@ -125,7 +125,7 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 	lp := fakeLookPath(map[string]string{
 		"agy":             "/opt/homebrew/bin/agy",
 		"npx":             "/opt/homebrew/bin/npx",
-		"pi":              "/Users/pluto/.local/bin/pi",
+		"pi":              "/opt/homebrew/bin/pi",
 		"claude-code-acp": "/opt/homebrew/bin/claude-code-acp",
 	})
 	res, err := Resolve(ResolveOptions{GlobalPath: globalPath, LeadAgent: "agy", LookPath: lp})

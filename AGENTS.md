@@ -24,7 +24,7 @@ Keep `main` linear, including changes from agent worktrees. Every commit after t
 
 After executable changes to the CLI, daemon, or MCP server pass final validation, the agent responsible for final delivery installs the standalone `swarx` binary once from that same worktree. Users must be able to run the installed tool directly without `go run` or temporary development scripts.
 
-1. Build and install `swarx` with `CGO_ENABLED=0`. The installation directory is `$(go env GOBIN)`, or `$(go env GOPATH)/bin` when `GOBIN` is empty. Keep it on `PATH`. On this machine it is `/Users/pluto/go/bin`.
+1. Build and install `swarx` with `CGO_ENABLED=0`. Use `go env GOBIN` for the installation directory. If it is empty, use the `bin` directory of the first entry in `go env GOPATH`. Keep that directory on the `PATH` used by the CLI and its host applications.
 2. Keep built binaries outside the repository.
 
 ### Install and verify

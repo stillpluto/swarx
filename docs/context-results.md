@@ -43,7 +43,9 @@ swarx spawn --task TASK --name reader --profile PROFILE --brief "解释为什么
 
 ## 客户端接入与检索实测
 
-安装后按宿主要求信任项目钩子，并允许前台 Shell 连接本地 daemon。Codex 通过 `/hooks` 检查配置。Pi 用户升级时在项目根目录重新运行 `swarx context hook --host pi --install` 并重新加载扩展。只有同一路径的二进制生成、内容未变的上一版模板会自动升级。手工编辑过的扩展需要先核对差异。
+五端钩子默认在运行时从宿主的 `PATH` 查找 `swarx`。请确认宿主能找到已安装的 CLI，前台 Shell 能连接本地 daemon。只有显式指定 `--binary PATH` 才会将绝对路径写入项目配置。此类本机配置请勿提交到共享仓库。
+
+升级时在项目根目录重新运行对应的 `--install`。旧配置指向当前执行安装的二进制且内容未改动时，会自动迁移到默认方式。指向其他路径的配置会保留。如需迁移，用原来的 `--binary PATH` 配合 `--remove` 移除，再按默认方式安装。手工编辑过的钩子需先检查差异。安装后按宿主要求重新加载扩展或确认信任，Codex 可通过 `/hooks` 检查配置。
 
 五个客户端各自经 `swarx spawn` 完成过一次跨会话检索。agy 通过 `agy acp --stdio`，Codex 通过 `codex-acp`，OpenCode 通过 `opencode acp`，Pi 通过 `pi --mode rpc`，Claude Code 通过 `claude-code-acp`。后两者需要已授权的显式预设。后台检索与上表的前台截断验证分开进行，未遍历全部 25 种配对。OpenCode 1.19.6 的 [ACP 入口](https://github.com/anomalyco/opencode/blob/v1.19.6/packages/opencode/src/cli/cmd/acp.ts#L17-L27) 还需能直连本地服务，启动时只给子进程补齐回环地址的代理例外。
 

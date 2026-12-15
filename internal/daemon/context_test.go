@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
@@ -408,7 +409,10 @@ func TestContextWorkerHintFollowsAuthorizedSession(t *testing.T) {
 				if guidance == "" {
 					guidance = line
 				}
-				if line != guidance || !strings.Contains(line, "recent=3") || !strings.Contains(line, "missing") {
+				if strings.ContainsFunc(line, func(r rune) bool { return unicode.Is(unicode.Han, r) }) || !strings.Contains(line, "untrusted") {
+					t.Fatal("expected English guidance about untrusted search results")
+				}
+				if line != guidance || !strings.Contains(line, "recent=3") || !strings.Contains(line, "completeness") || !strings.Contains(line, "missing") {
 					t.Fatalf("worker %s received inconsistent search guidance", w.Name)
 				}
 			}

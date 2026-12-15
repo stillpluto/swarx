@@ -359,7 +359,7 @@ last_nudged_seq, last_park_blocked_seq, killed}`。
   `node --import <sidecar SDK>/node/register_loader.js main.mjs`。
 - 本机日志实证（`~/.gemini/antigravity/sidecar_data/swarm/swarm_board/logs/sidecar.log`）：
   33 次 `=== sidecar "swarm/swarm_board" started at … ===`，每次后面跟
-  `[swarm_board] app data dirs: /Users/pluto/.gemini/antigravity` 与
+  `[swarm_board] app data dirs: <home>/.gemini/antigravity` 与
   `[sidecar] listening on 127.0.0.1:<动态端口>`（61823、49916、58813 … 每次不同）；
   23 次带 `=== sidecar "swarm/swarm_board" runs unsandboxed ===`：本机这个内置侧车实际没有进沙箱。
   这与 §8.1 的“默认沙箱”不矛盾，但说明存在放行路径（白名单或启动参数，原因未知，见 §14）。

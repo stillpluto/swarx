@@ -55,6 +55,49 @@ func seedContextHook(t *testing.T, path, content string) {
 	testutil.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 }
 
+func TestContextHookPortableLauncher(t *testing.T) {
+	t.Setenv(client.EnvWorkerToken, "")
+	exe, err := os.Executable()
+	testutil.NoError(t, err)
+	// The consuming host can have a different PATH from the installer.
+	t.Setenv("PATH", t.TempDir())
+	for _, host := range []string{"agy", "codex", "claude", "pi", "opencode"} {
+		t.Run(host, func(t *testing.T) {
+			project := t.TempDir()
+			path := filepath.Join(project, contextHookSpecs[host].path)
+			preview := requireContextHook(t, project, host, "")
+			want := "swarx context ingest --host " + host
+			if host == "pi" || host == "opencode" {
+				want = `const binary = "swarx";`
+			}
+			if !strings.Contains(preview, want) || strings.Contains(preview, exe) {
+				t.Fatal("preview should resolve swarx on the host PATH")
+			}
+			// Previous releases pinned the invoking executable by default.
+			old := requireContextHook(t, project, host, exe)
+			seedContextHook(t, path, old)
+			for _, action := range []string{"updated", "unchanged"} {
+				out := requireContextHook(t, project, host, "", "--install")
+				if !strings.Contains(out, action) || string(readContextHook(t, path)) != preview {
+					t.Fatalf("wanted a portable, idempotent installation, got %s", out)
+				}
+			}
+			requireContextHook(t, project, host, "", "--remove")
+			seedContextHook(t, path, old)
+			if out := requireContextHook(t, project, host, "", "--remove"); !strings.Contains(out, "removed") {
+				t.Fatalf("could not remove the previous default: %s", out)
+			}
+			pinned := requireContextHook(t, project, host, filepath.Join(project, "other", "swarx"))
+			seedContextHook(t, path, pinned)
+			for _, action := range []string{"--install", "--remove"} {
+				if code, _, _ := runContextHook(t, project, host, "", action); code == 0 || string(readContextHook(t, path)) != pinned {
+					t.Fatalf("%s should respect an explicit launcher", action)
+				}
+			}
+		})
+	}
+}
+
 func TestContextHookPreviewAndNativeLifecycle(t *testing.T) {
 	t.Setenv(client.EnvWorkerToken, "")
 	for _, tc := range []struct {
@@ -196,11 +239,11 @@ func TestPiHookUsesStructuredShellOutputWithoutReadingPaths(t *testing.T) {
 	}
 	t.Setenv(client.EnvWorkerToken, "")
 	dir := t.TempDir()
-	collector := filepath.Join(dir, "record")
+	collector := filepath.Join(dir, "swarx")
 	testutil.NoError(t, os.WriteFile(collector, []byte("#!/bin/sh\ncat > \"$PWD/$1.$2\"\n"), 0700))
 	// The extension uses plain JavaScript syntax. Execute the generated source
 	// unchanged with a synthetic Pi event emitter, without a live model.
-	source := requireContextHook(t, dir, "pi", collector)
+	source := requireContextHook(t, dir, "pi", "")
 	seedContextHook(t, filepath.Join(dir, "hook.mjs"), source)
 	seedContextHook(t, filepath.Join(dir, "run.mjs"), `
 import install from './hook.mjs';
@@ -226,6 +269,7 @@ if (event.content[0].text!==rendered) throw Error("modified host output");
 `)
 	cmd := exec.CommandContext(t.Context(), node, "run.mjs")
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("extension failed: %v: %s", err, raw)

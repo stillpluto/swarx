@@ -18,7 +18,9 @@ swarx context hook --host agy --install
 | `pi` | `.pi/extensions/swarx-context.ts`, load the project extension |
 | `opencode` | `.opencode/plugins/swarx-context.js`, verified with 1.19.6 |
 
-Use the project's existing CLI permissions for the local daemon socket. Preserve any other hooks. To enable Pi's structured shell output after upgrading, rerun `swarx context hook --host pi --install` and reload the extension. An unmodified previous template for the same binary can be upgraded in place. If a generated entry conflicts with an existing file, inspect the preview and reconcile the conflict before continuing.
+By default, all five integrations run `swarx` from the host's `PATH`. Make sure the host can find the installed CLI and reach the local daemon socket. Use `--binary PATH` only to pin a local executable. That option writes its absolute path into the project configuration.
+
+Rerun `--install` to migrate an unchanged older hook that points to the executable running the installer. Reload the extension or review the new hook as required by the host. Other paths and local edits are preserved. To migrate a different pinned path, remove the unchanged hook with its original `--binary PATH` first, then install without the override. Review any remaining conflict before editing a hook manually.
 
 ## Collect, then dispatch
 
@@ -80,4 +82,4 @@ Search returns up to three 300-character excerpts. Recent accepts 1–5. Expansi
 
 Tools sharing preserves up to 1 MiB per result and 256 records or 8 MiB per round. Legacy agy output keeps up to 32 KiB per result. Collection stops on handoff, completion, restart or round change. Only current-round records are searchable.
 
-Use `swarx context clear --task TASK` to stop collection and delete all rounds of task evidence and associated resume pointers. Copies can remain in active sessions, native histories and provider systems. Use `swarx context hook --host agy --remove` with the original host and binary to remove the project integration. Filtering can miss sensitive material. Local processes under the same user share a trust boundary.
+Use `swarx context clear --task TASK` to stop collection and delete all rounds of task evidence and associated resume pointers. Copies can remain in active sessions, native histories and provider systems. Use `swarx context hook --host agy --remove` with the original host and any explicit `--binary PATH` override to remove the project integration. Filtering can miss sensitive material. Local processes under the same user share a trust boundary.
