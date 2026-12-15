@@ -927,6 +927,10 @@ func foregroundSessionSource() string {
 	for _, pair := range [][2]string{
 		{"external:", os.Getenv("SWARX_LEAD_SOURCE")},
 		{"agy:", agysession.CurrentConversationID()},
+		// A project plugin identifies the active OpenCode shell even when
+		// the client was launched from a parent with its own thread ID.
+		{"opencode:", os.Getenv("SWARX_OPENCODE_SESSION_ID")},
+		{"pi:", os.Getenv("PI_SESSION_ID")},
 		{"codex:", os.Getenv("CODEX_THREAD_ID")},
 		{"claude:", os.Getenv("CLAUDE_CODE_SESSION_ID")},
 		{"claude:", os.Getenv("CLAUDE_SESSION_ID")},

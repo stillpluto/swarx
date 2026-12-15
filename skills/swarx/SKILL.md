@@ -12,7 +12,7 @@ Act as the foreground lead. Own the outcome, integration, and final response. Ho
 
 Prefer the registered `swarm_*` MCP tools. Use `swarx --json` in the foreground terminal when MCP is unavailable or the terminal sets `SWARX_TASK_ID` or `SWARX_SOCKET`. Keep the same workspace, lead identity, and daemon throughout.
 
-If the user explicitly requests [test output sharing](references/task-context.md), use the owning agy session's CLI. Enable collection before running tests or starting workers.
+For explicitly requested [evidence sharing](references/task-context.md), use the same foreground CLI session for creation, enablement and dispatch. Use `--scope tools` only for broad sharing. If the request covers only supported agy tests, omit the scope. Check collection before relying on it. Give workers the problem and acceptance criteria without copying tool output into the brief.
 
 - **Existing task.** Check `swarm_status` with the task ID. Continue the active round or use `swarm_reopen` for follow-up work on a completed task. Resolve [ownership or recovery issues](references/operations.md#task-continuity) before dispatch.
 - **New pair in a shared workspace.** Use `swarm_team` for two independent, read-only reviews. Set `fix=true` only for authorized edits by one worker paired with a verifier. Both workers share files. Track the returned `task.id` even if launch only partly succeeds.

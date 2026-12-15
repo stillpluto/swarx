@@ -30,6 +30,26 @@ func prepareOpenCodeSession(spec SessionSpec) (SessionSpec, error) {
 	if !filepath.IsAbs(spec.Cwd) {
 		return spec, protocol.NewError(protocol.ErrInvalidArgument, "OpenCode requires an absolute session cwd")
 	}
+	// OpenCode 1.19's stdio adapter uses HTTP to reach its own ephemeral
+	// directory service. Sending that traffic to a configured proxy can
+	// fail session/new before the adapter even advertises its models.
+	env := make(map[string]string, len(spec.Env)+2)
+	maps.Copy(env, spec.Env)
+	spec.Env = env
+	for _, key := range []string{"no_proxy", "NO_PROXY"} {
+		value, overridden := env[key]
+		if !overridden {
+			value = os.Getenv(key)
+		}
+		// Bun falls back to NO_PROXY when no_proxy is empty.
+		if value == "" && key == "no_proxy" {
+			continue
+		}
+		parts := strings.Split(value, ",")
+		if !slices.Contains(parts, "*") && !slices.Contains(parts, "127.0.0.1") {
+			env[key] = strings.TrimPrefix(value+",127.0.0.1", ",")
+		}
+	}
 	if spec.WorkerID == "" {
 		return spec, nil // Model catalog probes do not send prompts.
 	}
@@ -90,10 +110,7 @@ func prepareOpenCodeSession(spec SessionSpec) (SessionSpec, error) {
 	if err != nil {
 		return spec, protocol.NewError(protocol.ErrInternal, "encode OpenCode worker configuration")
 	}
-	env := make(map[string]string, len(spec.Env)+1)
-	maps.Copy(env, spec.Env)
 	env[openCodeConfigContent] = string(content)
-	spec.Env = env
 
 	if spec.ScopedMCPServer != "" {
 		spec.MCPServers = slices.Clone(spec.MCPServers)

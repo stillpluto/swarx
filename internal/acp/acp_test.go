@@ -98,9 +98,9 @@ func TestAdaptersCommandResolution(t *testing.T) {
 		})
 	}
 
-	t.Run("default registry includes built-in antigravity, codex, and native pi RPC", func(t *testing.T) {
+	t.Run("default registry resolves driver aliases without starting a process", func(t *testing.T) {
 		reg := acp.NewDefaultRegistry()
-		for _, alias := range []string{"agy", "antigravity", "codex", "codex-acp"} {
+		for _, alias := range []string{"agy", "antigravity", "codex", "codex-acp", "claude", "claude-code-acp", "opencode"} {
 			if _, err := reg.Resolve(alias); err != nil {
 				t.Fatalf("resolve %s: %v", alias, err)
 			}
@@ -109,10 +109,6 @@ func TestAdaptersCommandResolution(t *testing.T) {
 		testutil.NoError(t, err, "resolve pi")
 		if piDrv.Kind() != acp.DriverKindPiRPC {
 			t.Fatalf("expected pi driver kind %q, got %q", acp.DriverKindPiRPC, piDrv.Kind())
-		}
-		// Never auto-registers unauthorized claude driver.
-		if _, err := reg.Resolve("claude"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
-			t.Fatalf("expected claude not registered by default, got %v", err)
 		}
 	})
 }

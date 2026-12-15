@@ -205,6 +205,17 @@ CREATE INDEX idx_context_observations_round
 	ON context_observations(task_id, round, observed_at DESC, id DESC);
 `,
 	},
+	{
+		version: 4,
+		name:    "context_observation_provenance",
+		sql: `
+ALTER TABLE context_observations ADD COLUMN source TEXT NOT NULL DEFAULT '';
+ALTER TABLE context_observations ADD COLUMN exit_code INTEGER;
+ALTER TABLE context_observations ADD COLUMN completeness TEXT NOT NULL DEFAULT '';
+ALTER TABLE context_observations ADD COLUMN source_range TEXT NOT NULL DEFAULT '';
+ALTER TABLE context_observations ADD COLUMN host TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

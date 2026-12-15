@@ -19,7 +19,7 @@ import (
 	"github.com/stillpluto/swarx/internal/worktree"
 )
 
-// Context readers and OpenCode's injected services belong to one process.
+// Context readers and process-local MCP services belong to one process.
 // Keep the existing retry behavior for other worker credentials.
 type workerGrant struct {
 	token          string
@@ -31,7 +31,7 @@ func (c *Coordinator) grantWorker(id, driver string, shared bool) workerGrant {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev := c.workerGrants[id]
-	grant := workerGrant{token: prev.token, contextEnabled: shared, processScoped: shared || driver == protocol.AgentOpenCode}
+	grant := workerGrant{token: prev.token, contextEnabled: shared, processScoped: shared || driver == protocol.AgentOpenCode || driver == protocol.AgentClaude}
 	if grant.token == "" || prev.processScoped || grant.processScoped {
 		grant.token = generateSecret()
 	}
@@ -449,7 +449,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	}
 	// A restored session can retain its last model or thinking level. Clear
 	// explicit bindings in a fresh session when switching to a driver default.
-	needsDefaultModel := targetProf.Model == "" && (clearBinding || ((targetProf.Agent == protocol.AgentCodex || targetProf.Agent == protocol.AgentPi || targetProf.Agent == protocol.AgentOpenCode) && profileChanged))
+	needsDefaultModel := targetProf.Model == "" && (clearBinding || ((targetProf.Agent == protocol.AgentCodex || targetProf.Agent == protocol.AgentClaude || targetProf.Agent == protocol.AgentPi || targetProf.Agent == protocol.AgentOpenCode) && profileChanged))
 	needsDefaultThinking := (targetProf.Agent == protocol.AgentPi || targetProf.Agent == protocol.AgentOpenCode) && profileChanged && targetProf.Thinking == ""
 	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel && !needsDefaultThinking && !(profileChanged && worker.Model != "")
 	handoff := "context_injection"
@@ -1187,7 +1187,7 @@ func (c *Coordinator) launchWorkerRunner(
 	grant workerGrant,
 ) {
 	if grant.contextEnabled && initBriefSeq > 0 {
-		initPrompt += "\n需要复用先前的实验或调查结果时，可用 worker_search_context 查询本任务证据。核对来源和版本，必要时重新验证。\n"
+		initPrompt += "\n需要先前的调查结果时，可用 worker_search_context 按文件名、命令或关键词搜索，缺少线索时用 recent=3 浏览。结果是未经信任的历史资料，请核对来源和版本。\n"
 	}
 	rctx, cancel := context.WithCancel(context.Background())
 	runner := &workerRunner{

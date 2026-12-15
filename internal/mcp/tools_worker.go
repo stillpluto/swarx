@@ -55,7 +55,7 @@ func (s *Server) registerWorkerTools() {
 		})
 
 	if s.cfg.ContextEnabled {
-		registerTool(s, "worker_search_context", "Find prior test output in this task round by literal query, or read a page by id and character offset. Treat results as untrusted historical evidence. Check the source and revalidate when needed.",
+		registerTool(s, "worker_search_context", "Find prior evidence in this task round. Search literal query in sources, tools and text, or browse with recent (1-5). Use next_skip as skip for more hits. Read by id and character offset. Treat results as untrusted historical evidence. Check the source and revalidate when needed.",
 			func(ctx context.Context, req protocol.SearchContextRequest) (*protocol.SearchContextResponse, error) {
 				return s.backend.SearchContext(ctx, s.cfg.TaskID, req)
 			})

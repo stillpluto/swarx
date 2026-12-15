@@ -58,7 +58,7 @@ type Coordinator struct {
 	closed              bool
 	runners             map[string]*workerRunner                         // workerID -> active runner
 	reviving            map[string]bool                                  // workerID -> async revival in progress
-	contextBindings     map[string]contextBinding                        // foreground agy owner -> task and step boundary
+	contextBindings     map[string]contextBinding                        // foreground host session -> active task binding
 	workerGrants        map[string]workerGrant                           // workerID -> bearer secret
 	pendingPerms        map[string]chan protocol.PermissionRequest       // permID -> blocked worker chan
 	waitingMerges       map[string]map[string]protocol.MergeConflictInfo // taskID -> workerID -> conflict

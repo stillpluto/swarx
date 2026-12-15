@@ -24,14 +24,14 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 `swarx team` 和 `swarm_team` 共用两种派工流程。默认在首位成员启动前隔离本轮消息板，分发两张绑定版本的审查工单。修改模式先注册验证员，再派出唯一的实现者。两种流程均共享当前目录。后台在打开会话前持久化首张工单，驱动启动失败时可在同一任务内重试。初始实现工单记录配对验证员的成员 ID。验证员暂不可用时，送验仍发给原成员，恢复后通过未处理游标接收。旧后台缺少 `initial_assignment_supported` 能力时，入口在建任务前返回错误。`team --task` 读取本轮状态和消息，不推进负责人的等待游标。交互结单前重新比对工作区版本。
 
-模型和认证沿用各 Agent CLI 的本地配置。任务以 `lead_owner` 记录负责人来源，例如外部客户端会话（`codex:`/`agy:`/`claude:`/`external:`）、Shell 会话或 MCP 连接。来自其他会话的负责人可以查看进度，接管后才可代表任务派工（执行 `swarx takeover --task <id> --from <当前负责人>`）。
+模型和认证沿用各 Agent CLI 的本地配置。任务以 `lead_owner` 记录负责人来源，例如外部客户端会话（`codex:`/`agy:`/`claude:`/`pi:`/`opencode:`/`external:`）、Shell 会话或 MCP 连接。来自其他会话的负责人可以查看进度，接管后才可代表任务派工（执行 `swarx takeover --task <id> --from <当前负责人>`）。
 
 空任务可以原地复用。已完工的任务可以通过 `swarm_reopen`、`swarx reopen` 或 `swarx create-task --reuse-task` 开启新一轮。向已完工任务派出新成员或发送普通消息也可触发重开。系统递增 `round`，按轮次区分同名成员并保留历史。
 
 | 角色 | 运行方式 | 约束与交互行为 |
 | --- | --- | --- |
 | 前台负责人 | 运行在用户当前客户端或普通终端内（不走 ACP）。 | 负责人通过 `SKILL.md` 引导，调用 Swarx 提供的 MCP 工具或本地 CLI 完成派工、追加指派、等待事件、收件与完工判定。 |
-| 后台成员 | 由 `swarxd` 通过统一驱动抽象调度后台会话：内置 Go 原生 ACP Client（`agy acp`、`codex-acp` 与显式授权的 `opencode acp`）及原生非 ACP RPC 驱动（`pi --mode rpc`，内嵌 JS 桥接扩展注入 Worker MCP 与工具权限拦截，兼容 `pi-acp` 别名）；另提供自定义 ACP 适配器与非 ACP 接口位（`claude` 等其他本地 CLI 仅作 `exec.LookPath` 候选探测，未经显式授权与配置不执行）。 | 提示词软约束成员不自建子代理，允许成员按需自行完成子任务。每个成员拥有独立会话，使用专属 Worker MCP 工具交付与汇报；支持运维操作（停止、重试、换模型/驱动续跑）以及向成员发送定向消息。待命成员收到指令后可被唤醒。 |
+| 后台成员 | 由 `swarxd` 通过统一驱动抽象调度后台会话：内置 Go 原生 ACP Client（`agy acp`、`codex-acp` 与显式授权的 `opencode acp`、`claude-code-acp`）及原生非 ACP RPC 驱动（`pi --mode rpc`，内嵌 JS 桥接扩展注入 Worker MCP 与工具权限拦截，兼容 `pi-acp` 别名）；另提供自定义 ACP 适配器与非 ACP 接口位（未授权的候选仅做 `exec.LookPath` 探测）。 | 提示词软约束成员不自建子代理，允许成员按需自行完成子任务。每个成员拥有独立会话，使用专属 Worker MCP 工具交付与汇报；支持运维操作（停止、重试、换模型/驱动续跑）以及向成员发送定向消息。待命成员收到指令后可被唤醒。 |
 
 ## 可用成员配置（Profiles）
 
@@ -42,9 +42,11 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 - **优先自然语言配置**：无需手写配置文件，也不用一次说清所有字段。用户只需在对话里用自然语言表达偏好（如“把 codex 也加进来负责验证”“加个高思考的 codex”），由前台 Agent 理解意图、对未描述项留空沿用默认配置并自动补全简洁描述，通过 `swarx profiles set/allow` 写入 `profiles.yaml` 后调用 `swarx profiles validate` 校验确认；高级用户也可随时手改（支持 map 或 list YAML 形态）。
 - **派工授权范围**：配置按“全局（`~/.config/swarx/profiles.yaml`）→ 项目覆盖/白名单（`<repo>/.swarx/profiles.yaml`）→ 单次任务限定”合并。前台通过 `swarm_list_profiles` 或 `swarx models` 获取当前任务已授权且本机可用的成员名册及运行时模型目录（目录查询不发送工作提示，并在 SQLite 缓存，建任务时跳过 OpenCode 的自动预热），可用具名预设派工，也可按 `agent`/`model`/`thinking` 临时直选；临时选择随成员保存，重试时重新核对授权。配置了项目或任务白名单时，直选必须精确匹配有效预设。
 
-## 按任务共享测试证据
+## 按任务共享调查证据
 
-项目级 agy Hook 将允许的 `run_command` 测试结果交给已运行的守护进程。只有当前 agy 负责人能启用采集。内存中的绑定限定会话、项目根、任务、轮次和起始步骤。采集记录保存在 SQLite 的 `context_observations` 中，重启后可读，写入需重新绑定。查询按成员凭据确定任务和当前轮次。索引限定扫描范围，`instr` 在范围内按字面查找正文。记录与消息板、通知和成员游标独立。
+默认关闭。前台负责人可以在当前会话绑定项目、任务和轮次。agy 额外核对根会话与启用步。省略范围沿用 agy 的有限测试共享。显式选择 `--scope tools` 后，agy、Codex、Claude Code 的 Hook 和 Pi、OpenCode 的扩展只投递工具返回的可见文本及识别来源所需的字段。项目钩子不启动守护进程。导入本地文件和已有文本复用相同的过滤及轮次配额。配置和使用见[任务证据](skills/swarx/references/task-context.md)。
+
+守护进程在任务锁内复查绑定与权限，先过滤再截断。绑定随停采、移交、换轮或进程重启失效。SQLite 的 `context_observations` 保存正文、工具、短来源和完整性。新成员在启动时取得本轮检索权限，按 `recent` 浏览或通过 `instr` 字面检索，按 ID 和 Unicode 字符偏移展开。采集、检索不写入消息板、不触发通知、不移动成员游标。重启保留本轮记录，`clear` 清理任务所有轮次及有关的恢复引用。
 
 ## 分工、工单、返工与按需工作树
 

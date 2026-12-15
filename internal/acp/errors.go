@@ -51,10 +51,10 @@ func ClassifyError(driver string, err error, stderr string) *protocol.Error {
 		details["driver"] = driver
 	}
 	trimmedStderr := strings.TrimSpace(stderr)
-	// OpenCode may echo inline provider configuration or an injected MCP
+	// OpenCode and Claude bridges can echo inline provider configuration or an injected MCP
 	// environment in its own diagnostics. Classify those errors before exposing
 	// only their status and category to the caller.
-	exposeDriverOutput := driver != protocol.AgentOpenCode
+	exposeDriverOutput := driver != protocol.AgentOpenCode && driver != protocol.AgentClaude
 	if exposeDriverOutput && trimmedStderr != "" {
 		details["stderr"] = trimmedStderr
 	}

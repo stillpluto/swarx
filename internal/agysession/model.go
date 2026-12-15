@@ -27,6 +27,7 @@ func parseToolSource(raw string) (toolSource, error) {
 	var source struct {
 		Tool toolSource `json:"tool"`
 	}
+	source.Tool.StepIndex = -1 // Missing metadata must not authorize step zero.
 	err := json.Unmarshal([]byte(raw), &source)
 	return source.Tool, err
 }

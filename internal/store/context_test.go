@@ -38,9 +38,9 @@ func TestContextMigrationPreservesExistingTask(t *testing.T) {
 	s := openTestStore(t)
 	workspace := createTestWorkspace(t, ctx, s)
 	task := createTestTask(t, ctx, s, workspace.ID, "Task on schema v2", "Keep existing state")
-	// Migration 3 only adds this table and its indexes. Removing the table
-	// and the migration entry leaves a v2 database with an existing task.
-	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; DELETE FROM schema_migrations WHERE version = 3`)
+	// Context migrations only touch this table. Removing it and the context
+	// migration entries leaves a v2 database with an existing task.
+	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; DELETE FROM schema_migrations WHERE version >= 3`)
 	testutil.NoError(t, err, "prepare v2 database")
 	testutil.NoError(t, s.Close())
 	s, err = Open(ctx, s.Path())
@@ -57,6 +57,34 @@ func TestContextMigrationPreservesExistingTask(t *testing.T) {
 	appendTestObservation(t, s, observation)
 	if results := searchTestContext(t, s, stored, protocol.SearchContextRequest{Query: observation.Body}); len(results) != 1 {
 		t.Fatalf("migration did not enable context lookup: %+v", results)
+	}
+}
+
+func TestContextMigrationPreservesV3Observation(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	workspace := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, workspace.ID, "Task on schema v3", "Preserve captured context")
+	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; DELETE FROM schema_migrations WHERE version >= 4`)
+	testutil.NoError(t, err, "remove current context schema")
+	_, err = s.DB().ExecContext(ctx, migrations[2].sql)
+	testutil.NoError(t, err, "restore context schema v3")
+	_, err = s.DB().ExecContext(ctx, `INSERT INTO context_observations (
+		id, task_id, round, source_conversation_id, tool_call_id, tool_name,
+		observed_at, revision, version_status, body, truncated
+	) VALUES ('obs_v3', ?, ?, 'old-conversation', 'call-v3', 'run_command',
+		'2026-12-14T07:33:00.000000000Z', '', 'unknown', '旧输出', 1)`, task.ID, task.Round)
+	testutil.NoError(t, err, "insert v3 observation")
+	testutil.NoError(t, s.Close())
+	s, err = Open(ctx, s.Path())
+	testutil.NoError(t, err, "upgrade v3 database")
+	t.Cleanup(func() { _ = s.Close() })
+	assertSchemaVersionAndFKs(t, s)
+
+	results := searchTestContext(t, s, task, protocol.SearchContextRequest{Query: "旧输出"})
+	if len(results) != 1 || results[0].ID != "obs_v3" || results[0].Text != "旧输出" || !results[0].Truncated ||
+		results[0].Source != "" || results[0].ExitCode != nil || results[0].Completeness != "" || results[0].Range != "" || results[0].Host != "" {
+		t.Fatalf("v3 observation changed on upgrade: %+v", results)
 	}
 }
 
@@ -122,6 +150,90 @@ func TestContextSearchLiteralOrderAndUnicodePages(t *testing.T) {
 	}
 }
 
+func TestContextSearchExpandsLargeUnicodeBody(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	workspace := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, workspace.ID, "Large context", "Expand a match inside long output")
+	prefix, needle := strings.Repeat("前🧪", 70_000), "中段错误"
+	observation := testContextObservation(task)
+	observation.Body = prefix + needle + strings.Repeat("z", (1<<20)-len(prefix)-len(needle))
+	observation.Completeness = "full"
+	appendTestObservation(t, s, observation)
+
+	results := searchTestContext(t, s, task, protocol.SearchContextRequest{Query: needle})
+	if len(results) != 1 {
+		t.Fatalf("large body match count = %d, want 1", len(results))
+	}
+	hit := results[0]
+	wantOffset := 140_000 - (300-4)/2
+	if hit.Offset != wantOffset || !strings.Contains(hit.Text, needle) || utf8.RuneCountInString(hit.Text) != 300 ||
+		hit.Completeness != "full" || hit.Truncated {
+		t.Fatalf("incorrect large body hit: %+v", hit)
+	}
+	page := searchTestContext(t, s, task, protocol.SearchContextRequest{ID: hit.ID, Offset: &hit.Offset})
+	if len(page) != 1 || page[0].Offset != wantOffset || page[0].NextOffset == nil ||
+		*page[0].NextOffset != wantOffset+2048 || !strings.HasPrefix(page[0].Text, hit.Text) {
+		t.Fatal("reported match offset did not expand to a page around the same match")
+	}
+}
+
+func TestContextSearchMetadataAndListingPages(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	workspace := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, workspace.ID, "Context listings", "Find source-only matches")
+	entry := testContextObservation(task)
+	entry.Source = "TestStopBeforeCreateLegacy"
+	entry.Body = "ok example/im\n" + strings.Repeat("文", 500)
+	entry.Host, entry.Completeness, entry.Range = "claude", "range", "lines 1-501"
+	exitCode := 0
+	entry.ExitCode = &exitCode
+	appendTestObservation(t, s, entry)
+	for i := range 4 {
+		newer := testContextObservation(task)
+		newer.ObservedAt = entry.ObservedAt.Add(time.Duration(i+1) * time.Second)
+		newer.Source = "TestStopBeforeCreate"
+		newer.ToolCallID = fmt.Sprintf("newer-%d", i)
+		newer.ToolName = "read_file"
+		appendTestObservation(t, s, newer)
+	}
+
+	page, err := s.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Query: "StopBeforeCreate"})
+	testutil.NoError(t, err, "source search")
+	if len(page.Results) != 3 || page.Results[2].ToolCallID != "newer-1" || page.NextSkip == nil || *page.NextSkip != 3 {
+		t.Fatalf("default first source page = %+v", page)
+	}
+	second, err := s.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Query: "StopBeforeCreate", Skip: page.NextSkip})
+	testutil.NoError(t, err, "source search next page")
+	if len(second.Results) != 2 || second.Results[0].ToolCallID != "newer-0" || second.NextSkip != nil {
+		t.Fatalf("source search final page = %+v", second)
+	}
+	hit := second.Results[1]
+	if hit.ToolCallID != entry.ToolCallID || hit.Offset != 0 || !strings.HasPrefix(hit.Text, "ok example/im\n") ||
+		utf8.RuneCountInString(hit.Text) != 300 || hit.Source != entry.Source || hit.Completeness != entry.Completeness ||
+		hit.ExitCode == nil || *hit.ExitCode != 0 || hit.Range != entry.Range || hit.Host != entry.Host {
+		t.Fatalf("missing source-only preview or provenance: %+v", hit)
+	}
+	byTool := searchTestContext(t, s, task, protocol.SearchContextRequest{Query: "run_command"})
+	if len(byTool) != 1 || byTool[0].ID != hit.ID || byTool[0].Offset != 0 || byTool[0].Text != hit.Text {
+		t.Fatalf("tool-only match = %+v", byTool)
+	}
+
+	recent := 4
+	page, err = s.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Recent: &recent})
+	testutil.NoError(t, err, "recent preview")
+	if len(page.Results) != 4 || page.Results[0].ToolCallID != "newer-3" || page.Results[3].ToolCallID != "newer-0" ||
+		page.NextSkip == nil || *page.NextSkip != 4 {
+		t.Fatalf("recent preview first page = %+v", page)
+	}
+	page, err = s.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Recent: &recent, Skip: page.NextSkip})
+	testutil.NoError(t, err, "recent preview next page")
+	if len(page.Results) != 1 || page.Results[0].ID != hit.ID || page.Results[0].Text != hit.Text || page.NextSkip != nil {
+		t.Fatalf("recent preview final page = %+v", page)
+	}
+}
+
 func TestContextScopeSurvivesRestartAndRoundChange(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
@@ -172,6 +284,10 @@ func TestContextScopeSurvivesRestartAndRoundChange(t *testing.T) {
 		if results := searchTestContext(t, s, round, protocol.SearchContextRequest{Query: observation.Body}); len(results) != 0 {
 			t.Fatalf("round %d returned previous-round observations: %+v", round.Round, results)
 		}
+		recent := 5
+		if results := searchTestContext(t, s, round, protocol.SearchContextRequest{Recent: &recent}); len(results) != 0 {
+			t.Fatalf("round %d recently listed stale or unrelated observations: %+v", round.Round, results)
+		}
 	}
 	current := observation
 	current.Round = reopened.Round
@@ -179,16 +295,17 @@ func TestContextScopeSurvivesRestartAndRoundChange(t *testing.T) {
 	secondSource := current
 	secondSource.SourceConversationID = "other-source-conversation"
 	appendTestObservation(t, s, secondSource)
-	count, bytes, err := s.ContextStats(ctx, reopened.ID, reopened.Round)
-	if count != 2 || bytes != 2*len(current.Body) || err != nil {
-		t.Fatalf("current-round count/bytes = %d/%d, %v", count, bytes, err)
+	stats, err := s.ContextStats(ctx, reopened.ID, reopened.Round)
+	if stats.Count != 2 || stats.Bytes != 2*len(current.Body) || err != nil {
+		t.Fatalf("current-round count/bytes = %d/%d, %v", stats.Count, stats.Bytes, err)
 	}
-	count, bytes, err = s.ContextStats(ctx, task.ID, task.Round)
-	if count != 0 || bytes != 0 || err != nil {
-		t.Fatalf("stale-round count/bytes = %d/%d, %v", count, bytes, err)
+	stats, err = s.ContextStats(ctx, task.ID, task.Round)
+	if stats.Count != 0 || stats.Bytes != 0 || err != nil {
+		t.Fatalf("stale-round count/bytes = %d/%d, %v", stats.Count, stats.Bytes, err)
 	}
 
 	testutil.NoError(t, s.ClearContext(ctx, task.ID), "clear task observations")
+	var count int
 	err = s.DB().QueryRowContext(ctx, `SELECT count(*) FROM context_observations WHERE task_id = ?`, task.ID).Scan(&count)
 	if count != 0 || err != nil {
 		t.Fatalf("remaining observations across all cleared rounds = %d, %v", count, err)
@@ -204,7 +321,7 @@ func TestContextLimitsAndDuplicateAtCapacity(t *testing.T) {
 		count int
 		body  string
 	}{
-		{"body bytes per round", 64, strings.Repeat("界", 10922) + "ab"},
+		{"body bytes per round", 8, strings.Repeat("界", (1<<20)/3) + "a"},
 		{"records per round", 256, "界"},
 	} {
 		t.Run(limit.name, func(t *testing.T) {
@@ -213,7 +330,7 @@ func TestContextLimitsAndDuplicateAtCapacity(t *testing.T) {
 			workspace := createTestWorkspace(t, ctx, s)
 			task := createTestTask(t, ctx, s, workspace.ID, "Context limits", "Bound observations")
 			observation := testContextObservation(task)
-			observation.Body = strings.Repeat("x", (32<<10)+1)
+			observation.Body = strings.Repeat("x", (1<<20)+1)
 			if inserted, err := s.AppendObservation(ctx, observation); inserted || !protocol.IsCode(err, protocol.ErrQuotaExhausted) {
 				t.Fatalf("oversized body append = %t, %v", inserted, err)
 			}
@@ -232,9 +349,9 @@ func TestContextLimitsAndDuplicateAtCapacity(t *testing.T) {
 			if inserted, err := s.AppendObservation(ctx, observation); inserted || !protocol.IsCode(err, protocol.ErrQuotaExhausted) {
 				t.Fatalf("append beyond quota = %t, %v", inserted, err)
 			}
-			count, bytes, err := s.ContextStats(ctx, task.ID, task.Round)
-			if count != limit.count || bytes != limit.count*len(limit.body) || err != nil {
-				t.Fatalf("quota changed after ignored or rejected appends: %d observations, %d bytes, %v", count, bytes, err)
+			stats, err := s.ContextStats(ctx, task.ID, task.Round)
+			if stats.Count != limit.count || stats.Bytes != limit.count*len(limit.body) || err != nil {
+				t.Fatalf("quota changed after ignored or rejected appends: %d observations, %d bytes, %v", stats.Count, stats.Bytes, err)
 			}
 		})
 	}
@@ -251,6 +368,9 @@ func TestContextObservationRequiresExplicitSourceAndRound(t *testing.T) {
 		func(o *ContextObservation) { o.ToolCallID = "" },
 		func(o *ContextObservation) { o.Round = 0 },
 		func(o *ContextObservation) { o.ObservedAt = time.Time{} },
+		func(o *ContextObservation) { o.Completeness = "unknown" },
+		func(o *ContextObservation) { o.Range = strings.Repeat("x", 129) },
+		func(o *ContextObservation) { o.Host = strings.Repeat("x", 65) },
 	} {
 		observation := valid
 		invalidate(&observation)

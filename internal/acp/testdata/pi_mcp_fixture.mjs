@@ -90,6 +90,21 @@ async function runContextE2E(dir, prompt, model, tools, call) {
   };
   record("initial", { prompt, model: model.provider + "/" + model.id, tools });
   await waitFor("search");
+  const lookupPlan = join(dir, "lookups.json");
+  if (existsSync(lookupPlan)) {
+    const lookups = [];
+    for (const query of JSON.parse(readFileSync(lookupPlan, "utf8"))) {
+      const { results: hits } = JSON.parse(await call(toolName, { query }));
+      assert.equal(hits.length, 1, `expected one observation for ${query}`);
+      assert.ok(hits[0].id);
+      const { results: pages } = JSON.parse(await call(toolName, { id: hits[0].id, offset: hits[0].offset }));
+      assert.equal(pages.length, 1, `expected one page for ${query}`);
+      lookups.push({ hit: hits[0], page: pages[0] });
+    }
+    record("context", lookups);
+    await waitFor("finish");
+    return "Looked up the captured evidence";
+  }
   const search = JSON.parse(await call(toolName, { query: "TestStopBeforeCreate" }));
   assert.ok(search.results[0]?.id, "expected the test name to find persisted evidence");
   const expanded = JSON.parse(await call(toolName, { id: search.results[0].id, offset: 0 }));

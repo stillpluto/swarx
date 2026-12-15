@@ -22,8 +22,8 @@ func NewRegistry() *Registry {
 }
 
 // NewDefaultRegistry creates a Registry pre-populated with the built-in
-// drivers (`antigravity`, `codex`, `opencode`, and native `pi` RPC). Registering a driver
-// here does not authorize executing or probing it; authorization is enforced
+// drivers (Antigravity, Codex, OpenCode, Claude ACP and native Pi RPC). Registration
+// does not authorize execution or model discovery; authorization is enforced
 // separately by profile.Resolve and Coordinator.
 func NewDefaultRegistry(opts ...ACPDriverOption) *Registry {
 	r := NewRegistry()
@@ -31,6 +31,11 @@ func NewDefaultRegistry(opts ...ACPDriverOption) *Registry {
 	_ = r.Register(NewACPDriver(NewCodexAdapter(CodexOptions{}), opts...))
 	_ = r.Register(newPiDriverFromACPOptions(opts...))
 	_ = r.Register(NewOpenCodeDriver(opts...))
+	// Use the same opt-in executable advertised by profile.DetectCandidates.
+	// A local wrapper can configure a provider without exposing it to other drivers.
+	_ = r.Register(NewACPDriver(NewCustomAdapter(CustomAdapterConfig{
+		Name: protocol.AgentClaude, Binary: "claude-code-acp", Aliases: []string{"claude-code-acp", "claude-code"},
+	}), opts...))
 	return r
 }
 

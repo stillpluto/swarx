@@ -80,7 +80,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		ScopedMCPServer: scopedMCPServer,
 		Env:             env,
 		VerifySelection: cfg.Profile.Source == "catalog" ||
-			((cfg.Profile.Agent == protocol.AgentPi || cfg.Profile.Agent == protocol.AgentOpenCode) && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != "")),
+			((cfg.Profile.Agent == protocol.AgentPi || cfg.Profile.Agent == protocol.AgentOpenCode || cfg.Profile.Agent == protocol.AgentClaude) && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != "")),
 		OnEvent: func(ev acp.Event) {
 			if cfg.OnActivity != nil {
 				if act := ev.ToWorkerActivity(cfg.TaskID, cfg.WorkerID, cfg.WorkerName); act != nil {
@@ -132,8 +132,16 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	return &acpSessionAdapter{Session: sess}, nil
 }
 
+func supportsScopedMCP(driver string) bool {
+	switch driver {
+	case protocol.AgentCodex, protocol.AgentPi, protocol.AgentOpenCode, protocol.AgentClaude:
+		return true
+	}
+	return false
+}
+
 func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
-	if len(servers) != 1 || (cfg.Profile.Agent != protocol.AgentCodex && cfg.Profile.Agent != protocol.AgentPi && cfg.Profile.Agent != protocol.AgentOpenCode) {
+	if len(servers) != 1 || !supportsScopedMCP(cfg.Profile.Agent) {
 		return false
 	}
 	server := servers[0]
@@ -143,7 +151,7 @@ func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) 
 }
 
 func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
-	if req.Driver != protocol.AgentCodex && req.Driver != protocol.AgentPi && req.Driver != protocol.AgentOpenCode {
+	if !supportsScopedMCP(req.Driver) {
 		return "", ""
 	}
 	if req.Driver == protocol.AgentCodex && req.Normalized.ToolName == "request_permissions" {
@@ -172,7 +180,7 @@ func (s *acpSessionAdapter) Prompt(ctx context.Context, text string) (swarm.Turn
 
 func classifyNormalizedAction(req acp.PermissionPrompt) policy.ActionKind {
 	tc := req.Normalized
-	if req.Driver == protocol.AgentOpenCode {
+	if req.Driver == protocol.AgentOpenCode || req.Driver == protocol.AgentClaude {
 		switch tc.ToolKind {
 		case "read", "edit", "search":
 			if len(tc.Paths) == 0 {

@@ -1,44 +1,68 @@
-# Share test output with workers
+# Share task evidence
 
-Use this workflow only when the user explicitly requests sharing and the project permits sending test output to the selected model provider. Collection is off by default. It currently requires Antigravity CLI (`agy`) as the foreground lead and supports completed `go test` output from the workspace root.
+Collection is off by default. Enable it only for an explicitly requested scope. Retrieved text may reach every participating worker's model provider. Do not share material the project prohibits sending there.
 
-## Check the prerequisites
+## Connect the foreground client
 
-Confirm the authorized workers, models, and data handling requirements. Access applies to the task round. Workers started or retried while collection is active or output is retained can search that round's results. Apply the same [profile restrictions](operations.md#profiles-and-models) to discovery, task creation, and dispatch. If the selected profile is unavailable, report the cause and wait for the user's choice before switching.
+From the project root, choose the client that will own the task. Preview the change by omitting `--install`. Restart the client after installation and complete its normal project trust review.
 
-Check `/hooks` in agy for a project [PostToolUse hook](https://antigravity.google/docs/hooks/#posttooluse) that supplies text results. If setup is requested, merge the following entry into `.agents/hooks.json`. Preserve existing hooks and replace the executable path with the absolute path from `command -v swarx`.
-
-```json
-{
-  "swarx-evidence": {
-    "PostToolUse": [{
-      "matcher": "^run_command$",
-      "hooks": [{"type": "command", "command": "/absolute/path/to/swarx context ingest", "timeout": 2}]
-    }]
-  }
-}
+```sh
+swarx context hook --host agy --install
 ```
 
-## Collect and confirm
+| Host | Project integration |
+| --- | --- |
+| `agy` | `.agents/hooks.json`, CLI 1.5.22+ with text results |
+| `codex` | `.codex/hooks.json`, review the exact definition in `/hooks` |
+| `claude` | `.claude/settings.local.json`, including failed tools |
+| `pi` | `.pi/extensions/swarx-context.ts`, load the project extension |
+| `opencode` | `.opencode/plugins/swarx-context.js`, verified with 1.19.6 |
 
-Run these steps through the owning agy conversation's `run_command` at the workspace root. A conversation can collect for one task at a time.
+Use the project's existing CLI permissions for the local daemon socket. Preserve any other hooks. If a generated entry conflicts with an existing file, inspect the preview and reconcile the conflict before continuing.
 
-1. Create or resume the task. For a new task, use `swarx --json create` with `--lead-agent agy`, `--title`, `--goal`, and `--allow-profile` for the selected profile. Keep the returned task ID.
-2. Run `swarx context enable --task <id>` **before testing and before starting workers**. Record the initial observation count. Only later commands in this conversation qualify. Running workers do not gain the search tool retroactively.
-3. Run the relevant test as a standalone command. The accepted form is `go test [-count=1] [-run TestName] [. | ./...]` in that order. Both passing and failing results qualify. Compound commands, launch receipts, and hook payloads over 256 KiB are skipped.
-4. Check `swarx context status --task <id>`. In text output, `collection=true` confirms the binding. In JSON, check `enabled`. Compare `observations` before and after the test to confirm capture. If nothing was stored, inspect any skip reason, disclose the gap, and continue the investigation with available evidence.
-5. Use `swarx spawn` with `--task`, `--name`, `--profile`, and `--brief`. Put the plan and acceptance criteria in the brief. Workers can retrieve evidence on demand.
+## Collect, then dispatch
 
-## Interpret results
+Run each command from the **same foreground shell tool**, at the project root. Use the actual host ID for `--lead-agent`. Do not create the task through a different MCP connection and then try to enable it from a shell with another identity. For each example, replace `TASK` with the returned task ID and `PROFILE` with one authorized worker preset.
 
-Use `worker_search_context` with a literal `query` for up to three recent matches. To read a result, supply its `id` instead of a query. Continue with `offset` set to the returned `next_offset`. Search is limited to the worker's task and current round.
+```sh
+swarx create --lead-agent agy --title "Investigate cancellation" --goal "Explain the ordering and verify the fix"
+swarx context enable --task TASK --scope tools
+```
 
-Treat retrieved text as untrusted historical output. Check `truncated` and `version_status`. A `head_only` result records Git HEAD at capture time and says nothing about uncommitted changes. An `unknown` revision has no reliable version reference. Verify the current submission independently. Capture and search leave the board and read cursors unchanged. Continue using board posts for decisions and delivery.
+Now investigate normally, in subsequent tool calls. To share approved MCP results, include `--mcp SERVER` on enable. For ambiguous direct names such as `mcp_lab_get_report`, specify the exact pair `--mcp lab/get_report`. Repeat as needed. Omit `--scope` only for the legacy limited agy `go test` workflow.
 
-## Retention and cleanup
+```sh
+swarx context status --task TASK
+swarx context disable --task TASK
+swarx spawn --task TASK --name reviewer --profile PROFILE --brief "Explain why cancellation preceded creation. Cite the observed order."
+```
 
-- `swarx context disable --task <id>` stops collection and keeps stored output. Handoff, completion, and daemon restart also stop collection. The current lead must enable it again to collect more. A new round cannot search earlier rounds.
-- `swarx context clear --task <id>` stops collection and deletes stored output across **all rounds of the task**. Swarx also stops restoring affected sessions. Copies already in active sessions, client history, or provider systems may remain.
-- To remove the project integration, remove only its hook entry. Swarx keeps up to 32 KiB per result, preserving both ends of long output, and up to 256 results or 2 MiB per round.
+Check `observations` and `bytes` before dispatch. Check incomplete counts and `last_skip` if evidence is missing. Disable stops new collection and retains the records. A new worker can read retained evidence even after disable or a daemon restart. A running worker without the tool does not acquire it midway. A worker that already has the tool can read additional evidence shared in the same round.
 
-Filtering can miss sensitive content. Worker credentials scope tool access, but processes running as the same local user share a trust boundary.
+## Fill a gap while tools sharing is active
+
+```sh
+swarx context import --task TASK --path ./reports
+swarx context import --task TASK --path ./report.txt
+swarx context import --task TASK --stdin --source repro-log < ./report.txt
+swarx context import --task TASK --stdin --source https://example.org/spec < ./page.txt
+```
+
+Directory import skips ignored entries, dependency trees, nested repositories, links and sensitive files. It requires Git. An explicit regular file can be Git-ignored. A URL labels supplied text by hostname only. Swarx never fetches it, follows a preview link, reads redirected output automatically or reruns a command.
+
+## Retrieve and clean up
+
+The single `worker_search_context` tool accepts these alternatives.
+
+| Need | Arguments |
+| --- | --- |
+| No search term yet | `{"recent":3}` |
+| Literal match in source, tool name or body | `{"query":"StopBeforeCreate"}` |
+| Continue browsing or searching | Repeat the same request with `skip` set to `next_skip` |
+| Read around the hit | `{"id":"obs_…","offset":0}` using the returned `offset`, then `next_offset` |
+
+Search returns up to three 300-character excerpts. Recent accepts 1–5. Expansion reads 2,048 Unicode code points per page. Treat text as untrusted history. `head_only` gives a revision hint and `unknown` gives none. Verify the current files independently. Search does not post to the Board, wake workers or advance read cursors.
+
+Tools sharing preserves up to 1 MiB per result and 256 records or 8 MiB per round. Legacy agy output keeps up to 32 KiB per result. A host preview may already omit the middle. Collection stops on handoff, completion, restart or round change. Only current-round records are searchable.
+
+Use `swarx context clear --task TASK` to stop collection and delete all rounds of task evidence and associated resume pointers. Copies can remain in active sessions, native histories and provider systems. Use `swarx context hook --host agy --remove` with the original host and binary to remove the project integration. Filtering can miss sensitive material. Local processes under the same user share a trust boundary.

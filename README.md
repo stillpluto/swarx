@@ -91,7 +91,7 @@ Run setup for the client where you **start** a task. Reopen the client after set
 
 Setup links the Swarx skill. Codex setup also registers a global MCP server. In v0.1.0, Codex and Claude Code setup additionally install a session hook by default. Run `swarx setup --help` for version-specific options.
 
-With agy as lead, you can [share test evidence with Pi or OpenCode](skills/swarx/references/task-context.md). Workers can look up earlier test output on demand within the current task round.
+To [share tool results](skills/swarx/references/task-context.md), install a project hook for agy, Codex, OpenCode, Pi or Claude Code. Enable sharing for one task round. Workers can look up file excerpts, command output and imported text on demand, even after collection stops. [Client checks and limits](docs/context-results.md) cover all five hosts.
 
 Background workers use separate drivers. Antigravity uses `agy acp`. Codex uses [`codex-acp`](https://github.com/agentclientprotocol/codex-acp). Swarx can fall back to `npx` to launch Codex, but model discovery requires a local `codex-acp`. Other drivers require explicit configuration and authorization. Run `swarx doctor --json` to check the installation and `swarx models` in your project to see available choices.
 

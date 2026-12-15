@@ -200,3 +200,32 @@ func TestOpenCodeFailureKeepsCategoryWithoutDriverOutput(t *testing.T) {
 		t.Fatal("OpenCode error exposed raw driver diagnostics")
 	}
 }
+
+func TestOpenCodeDirectoryServiceKeepsProxyExceptions(t *testing.T) {
+	t.Setenv("NO_PROXY", "corp.example")
+	t.Setenv("no_proxy", "")
+	for _, worker := range []string{"", "worker"} {
+		t.Run("worker="+worker, func(t *testing.T) {
+			input := map[string]string{"no_proxy": "docs.example", "HTTP_PROXY": "http://proxy.invalid:9876"}
+			if worker == "" {
+				delete(input, "no_proxy")
+			}
+			var got map[string]string
+			driver := acp.NewOpenCodeDriver(acp.WithTransportFactory(func(_ context.Context, s acp.SessionSpec) (acp.Transport, error) {
+				got = s.Env
+				return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{Dialect: fakeacp.DialectOpenCode, OpenCodeMode: s.Mode})), nil
+			}))
+			sess, err := driver.Open(t.Context(), acp.SessionSpec{Cwd: t.TempDir(), WorkerID: worker, Env: input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			if got["NO_PROXY"] != "corp.example,127.0.0.1" || got["HTTP_PROXY"] != input["HTTP_PROXY"] || input["NO_PROXY"] != "" {
+				t.Fatal("lost proxy or modified caller environment")
+			}
+			if (worker == "" && got["no_proxy"] != "") || (worker != "" && got["no_proxy"] != "docs.example,127.0.0.1") {
+				t.Fatal("lowercase exclusions displaced inherited settings")
+			}
+		})
+	}
+}

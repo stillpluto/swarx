@@ -222,8 +222,8 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 	}
 
-	if isOpenCode && spec.WorkerID != "" {
-		s.openCodeWorkerReady.Store(true)
+	if (isOpenCode || d.Name() == protocol.AgentClaude) && spec.WorkerID != "" {
+		s.workerReady.Store(true)
 	}
 	return s, nil
 }
@@ -238,9 +238,9 @@ type ACPSession struct {
 	turnBuf         *strings.Builder
 	permissionCalls map[string]NormalizedToolCall
 
-	openCodeWorkerReady atomic.Bool
-	openCodeMCPServer   string
-	openCodeWorkerMode  string
+	workerReady        atomic.Bool
+	openCodeMCPServer  string
+	openCodeWorkerMode string
 }
 
 func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
@@ -250,7 +250,7 @@ func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
 func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, error) {
 	if s.driverName == protocol.AgentOpenCode {
 		mode, _ := s.findConfigOption("mode", "mode")
-		if !s.openCodeWorkerReady.Load() || mode.CurrentValue != s.openCodeWorkerMode {
+		if !s.workerReady.Load() || mode.CurrentValue != s.openCodeWorkerMode {
 			return PromptResult{}, protocol.NewError(protocol.ErrForbidden, "OpenCode prompts require a protected worker session")
 		}
 		if strings.HasPrefix(strings.TrimSpace(text), "/") {
@@ -468,11 +468,13 @@ type clientBridge struct {
 func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.RequestPermissionRequest) (sdk.RequestPermissionResponse, error) {
 	s := b.session
 	norm := s.adapter.NormalizeToolCall(params.ToolCall)
-	if s.driverName == protocol.AgentOpenCode {
-		if !s.openCodeWorkerReady.Load() || s.sessionCtx.Err() != nil || params.SessionId != s.sessionID {
+	if s.driverName == protocol.AgentOpenCode || s.driverName == protocol.AgentClaude {
+		if !s.workerReady.Load() || s.sessionCtx.Err() != nil || params.SessionId != s.sessionID {
 			return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionRejectOnce}), nil
 		}
-		norm = s.normalizeOpenCodePermission(params.ToolCall, norm)
+		if s.driverName == protocol.AgentOpenCode {
+			norm = s.normalizeOpenCodePermission(params.ToolCall, norm)
+		}
 	}
 	if _, isCodex := s.adapter.(*CodexAdapter); isCodex && string(params.Meta[codexMCPApprovalMarker]) == "true" {
 		call, ok := normalizeCodexMCPCall(norm)
@@ -585,7 +587,7 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 	default:
 		return nil
 	}
-	if event.ToolCall != nil && s.openCodeWorkerReady.Load() && params.SessionId == s.sessionID {
+	if s.driverName == protocol.AgentOpenCode && event.ToolCall != nil && s.workerReady.Load() && params.SessionId == s.sessionID {
 		s.rememberOpenCodeTarget(*event.ToolCall, event.ToolStatus)
 	}
 	s.emit(event)

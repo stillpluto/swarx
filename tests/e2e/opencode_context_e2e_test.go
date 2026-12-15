@@ -28,6 +28,7 @@ type openCodeRead struct {
 	Tools                            []string
 	Hit, Page                        protocol.ContextResult
 	Missing                          int
+	Lookups                          []contextLookup
 }
 
 // The fake ACP process launches exactly the service it received in session/new.
@@ -90,30 +91,80 @@ func runOpenCodeFixture(t *testing.T, dir string) {
 		return cmd.Run()
 	})
 	report := openCodeRead{PID: os.Getpid(), Cwd: tc.Cwd, Server: server.Name, Prompt: tc.PromptText, Model: tc.Config["model"], Mode: tc.Config["mode"], Tools: mcp.listTools()}
+	waitForRelease := func(phase string) {
+		path := filepath.Join(dir, taskID+"-"+phase)
+		waitUntilE2E(t, 15*time.Second, "test release for OpenCode "+phase, func() bool {
+			_, err := os.Stat(path)
+			return err == nil
+		})
+	}
+	var queries []string
+	if data, err := os.ReadFile(filepath.Join(dir, taskID+"-lookups.json")); !os.IsNotExist(err) {
+		testutil.NoError(t, err)
+		testutil.NoError(t, json.Unmarshal(data, &queries))
+		testutil.NoError(t, writeOpenCodeFixtureReport(t, filepath.Join(dir, taskID+"-initial.json"), report))
+		waitForRelease("search")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	call := func(i int, args map[string]any) []protocol.ContextResult {
+	var callID int
+	call := func(args map[string]any) []protocol.ContextResult {
 		const tool = "worker_search_context"
-		perm, err := tc.RequestPermission(ctx, strconv.Itoa(i), "", sdk.ToolKindOther, server.Name+"_"+tool, args)
+		callID++
+		perm, err := tc.RequestPermission(ctx, strconv.Itoa(callID), "", sdk.ToolKindOther, server.Name+"_"+tool, args)
 		testutil.NoError(t, err)
 		if perm.Outcome.Selected == nil || perm.Outcome.Selected.OptionId != "once" {
 			t.Fatal("scoped lookup was not authorized for one invocation")
 		}
 		return callMCP[protocol.SearchContextResponse](mcp, tool, args).Results
 	}
-	hits := call(1, map[string]any{"query": "TestStopBeforeCreate"})
-	if len(hits) != 1 {
-		t.Fatal("unexpected number of search results")
+	if queries == nil {
+		lookup := runContextLookup(t, call, "TestStopBeforeCreate")
+		report.Hit, report.Page = lookup.Hit, lookup.Page
+	} else {
+		for _, query := range queries {
+			report.Lookups = append(report.Lookups, runContextLookup(t, call, query))
+		}
 	}
-	report.Hit = hits[0]
-	report.Page = call(2, map[string]any{"id": hits[0].ID, "offset": 0})[0]
-	report.Missing = len(call(3, map[string]any{"query": "MissingTestName"}))
+	report.Missing = len(call(map[string]any{"query": "MissingTestName"}))
 	mcp.close()
-	path := filepath.Join(dir, taskID+".json")
-	writeJSONFile(t, path+".tmp", report)
-	testutil.NoError(t, os.Rename(path+".tmp", path))
+	testutil.NoError(t, writeOpenCodeFixtureReport(t, filepath.Join(dir, taskID+".json"), report))
+	if queries != nil {
+		// EndTurn advances the processed cursor independently of the searches.
+		waitForRelease("finish")
+	}
 	close(release)
 	testutil.NoError(t, <-done)
+}
+
+func writeOpenCodeFixtureReport(t *testing.T, path string, report openCodeRead) error {
+	t.Helper()
+	writeJSONFile(t, path+".tmp", report)
+	return os.Rename(path+".tmp", path)
+}
+
+func runContextLookup(t *testing.T, call func(map[string]any) []protocol.ContextResult, query string) contextLookup {
+	t.Helper()
+	hits := call(map[string]any{"query": query})
+	if len(hits) != 1 || hits[0].ID == "" {
+		t.Fatalf("expected one search hit for %q, got %d", query, len(hits))
+	}
+	pages := call(map[string]any{"id": hits[0].ID, "offset": hits[0].Offset})
+	if len(pages) != 1 {
+		t.Fatalf("expected one page for %q, got %d", query, len(pages))
+	}
+	return contextLookup{Hit: hits[0], Page: pages[0]}
+}
+
+func (r *contextCLI) addOpenCodeFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	testbin, err := os.Executable()
+	testutil.NoError(t, err)
+	script := "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = acp ] || exit 3\nexec \"$SWARX_OPENCODE_FIXTURE_BIN\" -test.run '^TestE2EContextOpenCodeWorkers$'\n"
+	testutil.NoError(t, os.WriteFile(filepath.Join(r.binDir, "opencode"), []byte(script), 0700))
+	r.env = append(r.env, "SWARX_OPENCODE_FIXTURE_DIR="+dir, "SWARX_OPENCODE_FIXTURE_BIN="+testbin, "GORACE=atexit_sleep_ms=0")
+	return dir
 }
 
 func TestE2EContextOpenCodeWorkers(t *testing.T) {
@@ -122,12 +173,7 @@ func TestE2EContextOpenCodeWorkers(t *testing.T) {
 		return
 	}
 	rig := newContextCLI(t)
-	dir := t.TempDir()
-	testbin, err := os.Executable()
-	testutil.NoError(t, err)
-	script := "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = acp ] || exit 3\nexec \"$SWARX_OPENCODE_FIXTURE_BIN\" -test.run '^TestE2EContextOpenCodeWorkers$'\n"
-	testutil.NoError(t, os.WriteFile(filepath.Join(rig.binDir, "opencode"), []byte(script), 0700))
-	rig.env = append(rig.env, "SWARX_OPENCODE_FIXTURE_DIR="+dir, "SWARX_OPENCODE_FIXTURE_BIN="+testbin, "GORACE=atexit_sleep_ms=0")
+	dir := rig.addOpenCodeFixture(t)
 	rig.startDaemon(t)
 	const profile = "native-oc"
 	rig.run(t, nil, nil, "profiles", "set", "--scope", "repo", "--id", profile, "--agent", "opencode", "--model", fakeacp.OpenCodeFixtureModel)

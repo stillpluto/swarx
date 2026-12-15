@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stillpluto/swarx/internal/agysession"
 	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/evidence"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
 )
@@ -24,7 +24,7 @@ func TestContextIngestNeverStartsDaemonOrChangesToolResult(t *testing.T) {
 	t.Setenv("SWARX_TASK_ID", "unrelated")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "other-shell")
 	socket := filepath.Join(testutil.ShortTempDir(t, "context-*"), "missing.sock")
-	for _, input := range []string{"{", testHookJSON + "{}", testHookJSON + strings.Repeat(" ", agysession.MaxHookBytes), testHookJSON} {
+	for _, input := range []string{"{", testHookJSON + "{}", testHookJSON + strings.Repeat(" ", evidence.MaxHookBytes), testHookJSON} {
 		var starts, opened atomic.Int32
 		app, out, diag := newTestApp(socket, strings.NewReader(input))
 		app.ClientFactory = func(opts client.Options) *client.Client {
@@ -83,5 +83,50 @@ func TestContextEnableUsesForegroundCommandNotTaskEnvironment(t *testing.T) {
 	req := md.Last()
 	if req.Path != "/v1/tasks/task/context" || req.Headers.Get(protocol.HeaderLeadSource) != "agy:current" || req.Body["root"] != "/repo" || req.Body["step"] != float64(7) || req.Body["action"] != "enable" {
 		t.Fatal("binding was not tied to the current agy command and explicit task")
+	}
+}
+
+func TestContextHostShellIdentity(t *testing.T) {
+	for _, key := range []string{"SWARX_LEAD_SOURCE", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_ROOT_CONVERSATION_ID", "SWARX_OPENCODE_SESSION_ID", "PI_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", client.EnvWorkerToken} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("CODEX_THREAD_ID", "parent")
+	for _, host := range []struct{ key, name string }{
+		{"PI_SESSION_ID", "pi"}, {"SWARX_OPENCODE_SESSION_ID", "opencode"},
+		{"CODEX_THREAD_ID", "codex"}, {"CLAUDE_CODE_SESSION_ID", "claude"},
+	} {
+		t.Run(host.name, func(t *testing.T) {
+			if host.name == "claude" {
+				t.Setenv("CODEX_THREAD_ID", "")
+			}
+			t.Setenv(host.key, "native")
+			md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+				testutil.WriteJSON(w, 200, protocol.ContextStatus{Enabled: true, Scope: "tools", TaskID: "task", Round: 1})
+			})
+			runAppOK(t, md.sock, "context", "enable", "--task", "task", "--scope", "tools")
+			req := md.Last()
+			if req.Headers.Get(protocol.HeaderLeadSource) != host.name+":native" || req.Body["scope"] != "tools" || req.Body["step"] != nil {
+				t.Fatal("did not use the active native session")
+			}
+		})
+	}
+}
+
+func TestContextImportStripsURLBeforeTransport(t *testing.T) {
+	t.Setenv(client.EnvWorkerToken, "")
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		testutil.WriteJSON(w, 200, protocol.ContextStatus{TaskID: "t", Imports: []protocol.ContextImportResult{{Source: "example.org"}}})
+	})
+	app, out, diag := newTestApp(md.sock, strings.NewReader("synthetic text"))
+	code := app.Run(t.Context(), []string{"context", "import", "--task", "t", "--stdin", "--source", "https://user:pass@example.org/private?sig=example#ref"})
+	req := md.Last()
+	if code != 0 || req.Body["source"] != "example.org" || req.Body["text"] != "synthetic text" || req.Body["action"] != "import" || !strings.Contains(out.String(), "Imported 1") || strings.Contains(out.String()+diag.String(), "private") {
+		t.Fatal("failed to import by hostname alone")
+	}
+	for _, input := range []string{"", strings.Repeat("x", 1<<20+1), string([]byte{0xff})} {
+		app, _, _ := newTestApp(md.sock, strings.NewReader(input))
+		if app.Run(t.Context(), []string{"context", "import", "--task", "t", "--stdin", "--source", "report"}) == 0 || md.Count() != 1 {
+			t.Fatal("invalid stdin was forwarded")
+		}
 	}
 }

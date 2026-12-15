@@ -27,7 +27,7 @@ func TestContextBindingRequiresCurrentForegroundOwnerAndRound(t *testing.T) {
 	hook := h.leadClient("shell:other")
 	first := h.createTask(protocol.CreateTaskRequest{Title: "Collect here"})
 	other := h.createTask(protocol.CreateTaskRequest{Title: "Same root, other task"})
-	enable := protocol.ContextControlRequest{Action: "enable", Root: h.repo, Step: 3}
+	enable := protocol.ContextControlRequest{Action: "enable", Root: h.repo, Step: new(3)}
 	check := func(req protocol.ContextIngestRequest, want bool) {
 		t.Helper()
 		res, err := hook.IngestContext(ctx, req)
@@ -96,7 +96,7 @@ func TestContextBindingRequiresCurrentForegroundOwnerAndRound(t *testing.T) {
 	if status(first.ID).Enabled {
 		t.Fatal("takeover revived the previous owner's binding")
 	}
-	enable.Step = 8
+	enable.Step = new(8)
 	_, err = h.lead.ControlContext(ctx, first.ID, enable)
 	testutil.NoError(t, err)
 	_, err = h.lead.CompleteTask(ctx, first.ID, protocol.CompleteTaskRequest{Summary: "Done"})
@@ -108,7 +108,7 @@ func TestContextBindingRequiresCurrentForegroundOwnerAndRound(t *testing.T) {
 	_, err = h.lead.ReopenTask(ctx, first.ID, protocol.ReopenTaskRequest{})
 	testutil.NoError(t, err)
 	check(contextEvent(h.repo, "a", "without-new-binding", 10), false)
-	enable.Step = 12
+	enable.Step = new(12)
 	_, err = h.lead.ControlContext(ctx, first.ID, enable)
 	testutil.NoError(t, err)
 	check(contextEvent(h.repo, "a", "late-old-call", 9), false)
@@ -142,7 +142,7 @@ func TestContextWorkerGrantsAcrossTasksRestartAndClear(t *testing.T) {
 	}
 	bind := func(task protocol.Task, root string) {
 		t.Helper()
-		_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: root, Step: 2})
+		_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: root, Step: new(2)})
 		testutil.NoError(t, err)
 	}
 	spawn := func(task protocol.Task, name string, enabled bool) (protocol.Worker, *client.Client, string) {
@@ -269,7 +269,7 @@ func TestContextRetryCannotResumeEvidenceFromCompletedRound(t *testing.T) {
 			h.lead = h.leadClient("agy:retry")
 			task := h.createTask(protocol.CreateTaskRequest{Title: "Restart an existing worker"})
 			if shared {
-				_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: h.repo, Step: 2})
+				_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: h.repo, Step: new(2)})
 				testutil.NoError(t, err)
 				res, err := h.lead.IngestContext(ctx, contextEvent(h.repo, "retry", "test", 3))
 				testutil.NoError(t, err)
@@ -310,5 +310,214 @@ func TestContextRetryCannotResumeEvidenceFromCompletedRound(t *testing.T) {
 				t.Fatal("ordinary retry lost its original session")
 			}
 		})
+	}
+}
+
+func TestContextToolsBindingLifetime(t *testing.T) {
+	for _, host := range []string{"agy", "codex", "pi", "opencode", "claude"} {
+		t.Run(host, func(t *testing.T) {
+			ctx := t.Context()
+			h := newHarness(t, nil)
+			h.lead = h.leadClient(host + ":same")
+			task := h.createTask(protocol.CreateTaskRequest{LeadAgent: host, Title: "tools"})
+			admin := func(req protocol.ContextControlRequest) *protocol.ContextStatus {
+				t.Helper()
+				status, err := h.lead.ControlContext(ctx, task.ID, req)
+				testutil.NoError(t, err)
+				return status
+			}
+			enable := protocol.ContextControlRequest{Root: h.repo, Action: "enable", Scope: "tools"}
+			if host == "agy" {
+				if _, err := h.lead.ControlContext(ctx, task.ID, enable); !protocol.IsCode(err, protocol.ErrConflict) {
+					t.Fatal("missing agy step was accepted")
+				}
+				enable.Step = new(0)
+			} else {
+				if _, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: h.repo}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+					t.Fatal("non-agy tools scope should be explicit")
+				}
+			}
+			if st := admin(enable); !st.Enabled || st.Scope != "tools" {
+				t.Fatal("missing active binding")
+			}
+			e := protocol.ContextIngestRequest{Host: host, ToolName: "read", ToolCallID: "call", Path: "sample.txt", ConversationID: "same", Root: h.repo, Result: "keep"}
+			if host == "agy" {
+				e.ToolName = "read_file"
+				e.Step = 1
+			}
+			ingest := func(e protocol.ContextIngestRequest, stored bool) {
+				t.Helper()
+				got, err := h.lead.IngestContext(ctx, e)
+				testutil.NoError(t, err)
+				if got.Stored != stored {
+					t.Fatalf("stored=%t, reason=%s", got.Stored, got.Reason)
+				}
+			}
+			wrong := e
+			if host == "codex" {
+				wrong.Host = "claude"
+			} else {
+				wrong.Host = "codex"
+			}
+			ingest(wrong, false)
+			child := e
+			child.RootConversationID = "other"
+			ingest(child, false)
+			ingest(e, true)
+			ingest(e, false)
+			if st := admin(protocol.ContextControlRequest{Action: "disable"}); st.Enabled || st.Observations != 1 {
+				t.Fatal("disable lost retained output")
+			}
+			e.ToolCallID = "later"
+			ingest(e, false)
+			admin(enable)
+			id, generation := h.srv.coord.ContextTask(e)
+			if id != task.ID || generation == "" {
+				t.Fatal("could not resolve binding")
+			}
+			if st := admin(protocol.ContextControlRequest{Action: "clear"}); st.Enabled || st.Observations != 0 {
+				t.Fatal("clear retained output")
+			}
+			admin(enable)
+			// Resume a request that resolved its target before the clear/re-enable
+			// pair and entered the ownership lock afterwards.
+			unlock := h.srv.lockLead(id)
+			got, err := h.srv.coord.IngestContext(ctx, id, generation, e)
+			unlock()
+			if err != nil || got.Stored {
+				t.Fatal("late result crossed a new binding")
+			}
+			ingest(e, true)
+		})
+	}
+}
+
+func TestContextBackgroundStatusOnlyForCurrentLaunch(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.lead = h.leadClient("agy:async")
+	task := h.createTask(protocol.CreateTaskRequest{Title: "async"})
+	enable := protocol.ContextControlRequest{Action: "enable", Scope: "tools", Step: new(0), Root: h.repo}
+	_, err := h.lead.ControlContext(ctx, task.ID, enable)
+	testutil.NoError(t, err)
+	send := func(e protocol.ContextIngestRequest, want bool) {
+		t.Helper()
+		res, err := h.lead.IngestContext(ctx, e)
+		testutil.NoError(t, err)
+		if res.Stored != want {
+			t.Fatalf("%s stored=%t, skip=%q", e.ToolCallID, res.Stored, res.Reason)
+		}
+	}
+	start := contextEvent(h.repo, "async", "launch", 1)
+	start.Command = "./once"
+	start.Result = "Command ID: bg-1\nThe command is running."
+	poll := contextEvent(h.repo, "async", "poll", 3)
+	poll.Host, poll.ToolName, poll.Action, poll.BackgroundID, poll.Command = "agy", "manage_task", "status", "bg-1", ""
+	send(poll, false)
+	send(start, false)
+	for _, action := range []string{"list", "kill", "send_input"} {
+		bad := poll
+		bad.Action = action
+		send(bad, false)
+	}
+	send(poll, true)
+	poll.ToolCallID = "another-poll"
+	send(poll, false)
+	start.ToolCallID = "new"
+	start.Step = 5
+	start.Result = "Command ID: bg-2\nThe command is running."
+	send(start, false)
+	_, err = h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "disable"})
+	testutil.NoError(t, err)
+	enable.Step = new(6)
+	_, err = h.lead.ControlContext(ctx, task.ID, enable)
+	testutil.NoError(t, err)
+	poll.BackgroundID, poll.Step = "bg-2", 8
+	send(poll, false)
+}
+
+func TestContextImportIsBoundScopedAndIdempotent(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.lead = h.leadClient("agy:import")
+	task := h.createTask(protocol.CreateTaskRequest{Title: "import"})
+	h.writeFile("notes/a/item.txt", "first")
+	h.writeFile("notes/b/item.txt", "second")
+	h.writeFile("notes/skipped.txt", "TOKEN=fixture")
+	files := protocol.ContextControlRequest{Action: "import", Root: h.repo, Path: "notes"}
+	denied := func(cli *client.Client, req protocol.ContextControlRequest) {
+		t.Helper()
+		if _, err := cli.ControlContext(ctx, task.ID, req); !protocol.IsCode(err, protocol.ErrForbidden) {
+			t.Fatalf("import allowed or unexpected error: %v", err)
+		}
+	}
+	denied(h.lead, files)
+	enable := protocol.ContextControlRequest{Action: "enable", Root: h.repo, Step: new(2)}
+	_, err := h.lead.ControlContext(ctx, task.ID, enable)
+	testutil.NoError(t, err)
+	denied(h.lead, files)
+	enable.Scope = "tools"
+	_, err = h.lead.ControlContext(ctx, task.ID, enable)
+	testutil.NoError(t, err)
+	denied(h.leadClient("agy:other"), files)
+	for range 2 {
+		status, err := h.lead.ControlContext(ctx, task.ID, files)
+		testutil.NoError(t, err)
+		if len(status.Imports) != 3 || status.Observations != 2 {
+			t.Fatalf("unexpected directory import: %+v", status)
+		}
+	}
+	stdin := protocol.ContextControlRequest{Action: "import", Root: h.repo, Source: "https://user:pass@example.org/private?sig=fixture#ref", Text: "page body"}
+	status, err := h.lead.ControlContext(ctx, task.ID, stdin)
+	testutil.NoError(t, err)
+	if status.Observations != 3 || len(status.Imports) != 1 || status.Imports[0].Source != "example.org" {
+		t.Fatalf("unexpected stdin import: %+v", status)
+	}
+	_, err = h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "disable"})
+	testutil.NoError(t, err)
+	denied(h.lead, stdin)
+	_, cli, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", Brief: "inspect retained observations", Worktree: protocol.WorktreeOff})
+	for q, want := range map[string]string{"a/item.txt": "first", "b/item.txt": "second", "example.org": "page body"} {
+		result, err := cli.SearchContext(ctx, task.ID, protocol.SearchContextRequest{Query: q})
+		testutil.NoError(t, err)
+		if len(result.Results) != 1 || result.Results[0].Text != want {
+			t.Fatalf("failed lookup for %s", q)
+		}
+	}
+	page, err := cli.SearchContext(ctx, task.ID, protocol.SearchContextRequest{Recent: new(2)})
+	testutil.NoError(t, err)
+	if len(page.Results) != 2 || page.NextSkip == nil {
+		t.Fatal("missing next page")
+	}
+	rest, err := cli.SearchContext(ctx, task.ID, protocol.SearchContextRequest{Recent: new(2), Skip: page.NextSkip})
+	testutil.NoError(t, err)
+	if len(rest.Results) != 1 || rest.Results[0].ID == page.Results[0].ID || rest.Results[0].ID == page.Results[1].ID {
+		t.Fatal("failed to browse remaining evidence")
+	}
+}
+
+func TestContextIncompleteCountsSurviveDisable(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.lead = h.leadClient("agy:preview")
+	task := h.createTask(protocol.CreateTaskRequest{Title: "preview"})
+	_, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "enable", Root: h.repo, Scope: "tools", Step: new(1)})
+	testutil.NoError(t, err)
+	preview := contextEvent(h.repo, "preview", "preview", 2)
+	preview.Result = "The tool's output was truncated; see file:///private/unopened\nHere is a preview with the middle of the output truncated:\n" + preview.Result
+	cut := contextEvent(h.repo, "preview", "cut", 3)
+	cut.Result += strings.Repeat("x", 1<<20)
+	full := contextEvent(h.repo, "preview", "full", 4)
+	for _, e := range []protocol.ContextIngestRequest{preview, cut, full} {
+		got, err := h.lead.IngestContext(ctx, e)
+		testutil.NoError(t, err)
+		if !got.Stored {
+			t.Fatalf("lost observation: %s", got.Reason)
+		}
+	}
+	st, err := h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "disable"})
+	testutil.NoError(t, err)
+	if st.Previews != 1 || st.Truncated != 1 || st.Observations != 3 {
+		t.Fatalf("missing or double-counted incomplete evidence: %+v", st)
 	}
 }

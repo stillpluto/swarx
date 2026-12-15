@@ -20,6 +20,7 @@ import (
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/tests/fakeacp"
 )
 
 type contextCLI struct {
@@ -124,16 +125,23 @@ func decodeContextCLI[T any](t *testing.T, out []byte) T {
 }
 
 func contextLeadEnv(conversationID string) []string {
+	return contextLeadEnvAt(conversationID, 2)
+}
+
+func contextLeadEnvAt(conversationID string, step int) []string {
 	return []string{
 		"ANTIGRAVITY_CONVERSATION_ID=" + conversationID,
-		"ANTIGRAVITY_SOURCE_METADATA={\"tool\":{\"conversationId\":" + strconv.Quote(conversationID) + `,"stepIndex":2,"toolCall":{"name":"run_command"}}}`,
+		"ANTIGRAVITY_SOURCE_METADATA={\"tool\":{\"conversationId\":" + strconv.Quote(conversationID) + `,"stepIndex":` + strconv.Itoa(step) + `,"toolCall":{"name":"run_command"}}}`,
 	}
 }
 
-func (r *contextCLI) createTask(t *testing.T, conversationID, profileID string) string {
+func (r *contextCLI) createTask(t *testing.T, conversationID string, profileIDs ...string) string {
 	t.Helper()
-	out := r.run(t, contextLeadEnv(conversationID), nil, "--json", "create", "--lead-agent", "agy", "--allow-profile", profileID,
-		"--title", "Share synthetic test evidence", "--goal", "Investigate the test failure", "--worktree", "off", "--view", "off")
+	args := []string{"--json", "create", "--lead-agent", "agy", "--title", "Share synthetic evidence", "--goal", "Investigate prior results", "--worktree", "off", "--view", "off"}
+	for _, profileID := range profileIDs {
+		args = append(args, "--allow-profile", profileID)
+	}
+	out := r.run(t, contextLeadEnv(conversationID), nil, args...)
 	task := decodeContextCLI[protocol.CreateTaskResponse](t, out).Task
 	if task.ID == "" || task.LeadOwner != "agy:"+conversationID {
 		t.Fatalf("expected agy task owner for the synthetic conversation, got %q", task.LeadOwner)
@@ -148,10 +156,15 @@ func (r *contextCLI) enable(t *testing.T, conversationID, taskID string) {
 
 func (r *contextCLI) ingest(t *testing.T, conversationID, toolCallID, result string) {
 	t.Helper()
+	r.ingestTool(t, conversationID, 3, toolCallID, "run_command", map[string]string{"CommandLine": "go test ./..."}, result)
+}
+
+func (r *contextCLI) ingestTool(t *testing.T, conversationID string, step int, toolCallID, toolName string, args map[string]string, result string) {
+	t.Helper()
 	event := map[string]any{
 		"hookEventName": "PostToolUse", "conversationId": conversationID, "rootConversationId": conversationID,
-		"cwd": r.repoDir, "workspacePaths": []string{r.repoDir}, "stepIdx": 3, "result": result,
-		"toolCall": map[string]any{"id": toolCallID, "name": "run_command", "args": map[string]string{"CommandLine": "go test ./..."}},
+		"cwd": r.repoDir, "workspacePaths": []string{r.repoDir}, "stepIdx": step, "result": result,
+		"toolCall": map[string]any{"id": toolCallID, "name": toolName, "args": args},
 	}
 	payload, err := json.Marshal(event)
 	testutil.NoError(t, err)
@@ -166,7 +179,7 @@ func (r *contextCLI) status(t *testing.T, taskID string) protocol.TaskSnapshot {
 	return decodeContextCLI[protocol.TaskSnapshot](t, r.run(t, nil, nil, "--json", "status", "--task", taskID))
 }
 
-func readPiContextFixture[T any](t *testing.T, r *contextCLI, taskID, path string) T {
+func readContextFixture[T any](t *testing.T, r *contextCLI, taskID, path string) T {
 	t.Helper()
 	var data []byte
 	waitUntilE2E(t, 15*time.Second, filepath.Base(path), func() bool {
@@ -174,8 +187,8 @@ func readPiContextFixture[T any](t *testing.T, r *contextCLI, taskID, path strin
 		data, err = os.ReadFile(path)
 		if os.IsNotExist(err) {
 			for _, w := range r.status(t, taskID).Workers {
-				if w.Status == protocol.WorkerFailed {
-					t.Fatalf("Pi fixture failed before writing %s: %s", filepath.Base(path), w.LastError)
+				if w.Status == protocol.WorkerFailed || w.Status == protocol.WorkerWaitingPermission {
+					t.Fatalf("%s fixture did not write %s: %s %s", w.Driver, filepath.Base(path), w.Status, w.LastError)
 				}
 			}
 			return false
@@ -184,7 +197,7 @@ func readPiContextFixture[T any](t *testing.T, r *contextCLI, taskID, path strin
 		return true
 	})
 	var result T
-	testutil.NoError(t, json.Unmarshal(data, &result), "decode synthetic Pi observation")
+	testutil.NoError(t, json.Unmarshal(data, &result), "decode context fixture report")
 	return result
 }
 
@@ -199,7 +212,8 @@ func assertContextBoardUnchanged(t *testing.T, before, after protocol.TaskSnapsh
 	}
 }
 
-func TestE2EContextPiHookToWorker(t *testing.T) {
+func (r *contextCLI) addPiFixture(t *testing.T) string {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js is required to run the embedded Pi extension")
@@ -208,15 +222,20 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	testutil.NoError(t, err)
 	fixture, err := filepath.Abs("../../internal/acp/testdata/pi_mcp_fixture.mjs")
 	testutil.NoError(t, err)
-	rig := newContextCLI(t)
 	controls, err := filepath.EvalSymlinks(t.TempDir())
 	testutil.NoError(t, err)
-	testutil.NoError(t, os.Symlink(node, filepath.Join(rig.binDir, "node")))
-	testutil.NoError(t, os.WriteFile(filepath.Join(rig.binDir, "pi"), []byte("#!/bin/sh\nexec node \"$SWARX_PI_FIXTURE\" \"$@\"\n"), 0o700))
+	testutil.NoError(t, os.Symlink(node, filepath.Join(r.binDir, "node")))
+	testutil.NoError(t, os.WriteFile(filepath.Join(r.binDir, "pi"), []byte("#!/bin/sh\nexec node \"$SWARX_PI_FIXTURE\" \"$@\"\n"), 0o700))
 	if git, err := exec.LookPath("git"); err == nil {
-		testutil.NoError(t, os.Symlink(git, filepath.Join(rig.binDir, "git")))
+		testutil.NoError(t, os.Symlink(git, filepath.Join(r.binDir, "git")))
 	}
-	rig.env = append(rig.env, "SWARX_PI_FIXTURE="+fixture, "SWARX_PI_E2E_DIR="+controls)
+	r.env = append(r.env, "SWARX_PI_FIXTURE="+fixture, "SWARX_PI_E2E_DIR="+controls)
+	return controls
+}
+
+func TestE2EContextPiHookToWorker(t *testing.T) {
+	rig := newContextCLI(t)
+	controls := rig.addPiFixture(t)
 	readme := filepath.Join(rig.repoDir, "README.md")
 	const original = "# Synthetic test workspace\n"
 	testutil.NoError(t, os.WriteFile(readme, []byte(original), 0o600))
@@ -243,7 +262,7 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	if spawned.Worker.Driver != protocol.AgentPi || spawned.Worker.ProfileID != profile {
 		t.Fatalf("unexpected Worker driver/profile: %s/%s", spawned.Worker.Driver, spawned.Worker.ProfileID)
 	}
-	initial := readPiContextFixture[struct {
+	initial := readContextFixture[struct {
 		Prompt string
 		Tools  []string
 		Model  string
@@ -259,7 +278,7 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	}
 	beforeSearch := rig.status(t, taskID)
 	testutil.NoError(t, os.WriteFile(filepath.Join(controls, "search"), nil, 0o600))
-	read := readPiContextFixture[struct {
+	read := readContextFixture[struct {
 		Search, Expanded, Miss protocol.SearchContextResponse
 	}](t, rig, taskID, filepath.Join(controls, "context.json"))
 	if len(read.Search.Results) != 1 || len(read.Expanded.Results) != 1 || len(read.Miss.Results) != 0 {
@@ -278,7 +297,7 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	assertContextBoardUnchanged(t, beforeSearch, rig.status(t, taskID))
 
 	testutil.NoError(t, os.WriteFile(filepath.Join(controls, "deliver"), nil, 0o600))
-	submission := readPiContextFixture[protocol.SubmitVerifyResponse](t, rig, taskID, filepath.Join(controls, "submission.json"))
+	submission := readContextFixture[protocol.SubmitVerifyResponse](t, rig, taskID, filepath.Join(controls, "submission.json"))
 	if submission.Post.Kind != protocol.PostSubmitVerify || !slices.Contains(submission.Post.Recipients, protocol.MemberLead) {
 		t.Fatalf("expected worker_submit_verify routed to lead, got %s %v", submission.Post.Kind, submission.Post.Recipients)
 	}
@@ -307,4 +326,174 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	if bytes.Contains(board, []byte(marker)) || bytes.Contains(board, []byte("TestStopBeforeCreate")) {
 		t.Fatal("the synthetic Hook evidence leaked into the Board")
 	}
+}
+
+type contextLookup struct {
+	Hit, Page protocol.ContextResult
+}
+
+const (
+	syntheticDiagnosticPrefix = "one-time diagnostic:"
+	syntheticLogLine          = "Checking synthetic workspace inputs and collecting diagnostic evidence."
+)
+
+func runOneTimeContextCLI(t *testing.T, rig *contextCLI) (program, body, diagnostic string) {
+	t.Helper()
+	od, err := exec.LookPath("od")
+	if err != nil {
+		t.Skip("od is required to generate a one-time diagnostic in the synthetic CLI")
+	}
+	od, err = filepath.Abs(od)
+	testutil.NoError(t, err)
+	testutil.NoError(t, os.Symlink(od, filepath.Join(rig.binDir, "od")))
+	program = "fixture-" + strings.ToLower(rand.Text())
+	const script = `#!/bin/sh
+set -eu
+emit_log() {
+  i=0
+  while [ "$i" -lt 2000 ]; do
+    printf '%s\n' '` + syntheticLogLine + `'
+    i=$((i + 1))
+  done
+}
+emit_log
+printf '%s%s\n' '` + syntheticDiagnosticPrefix + `' "$(od -An -N16 -tx1 /dev/urandom)"
+emit_log
+`
+	programPath := filepath.Join(rig.repoDir, program)
+	testutil.NoError(t, os.WriteFile(programPath, []byte(script), 0o700))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "./"+program)
+	cmd.Dir, cmd.Env = rig.repoDir, rig.env
+	output, err := cmd.Output()
+	testutil.NoError(t, err, "execute the previously unknown program once")
+	body = string(output)
+	before, after, found := strings.Cut(body, syntheticDiagnosticPrefix)
+	marker, tail, _ := strings.Cut(after, "\n")
+	if !found || len(strings.Fields(marker)) != 16 || strings.Contains(tail, syntheticDiagnosticPrefix) ||
+		len(body) <= 256<<10 || len(before) <= 32<<10 || len(tail) <= 32<<10 || strings.Contains(body, program) {
+		t.Fatal("expected one fresh diagnostic in the middle of a long output without its source name")
+	}
+	return program, body, syntheticDiagnosticPrefix + marker
+}
+
+func TestE2EContextToolsToPiAndOpenCode(t *testing.T) {
+	rig := newContextCLI(t)
+	piDir := rig.addPiFixture(t)
+	openCodeDir := rig.addOpenCodeFixture(t)
+	rig.startDaemon(t)
+	const piProfile, piModel = "pi-context-fixture", "openrouter/meta/muse-ember-1.1:free"
+	const openCodeProfile = "opencode-context-fixture"
+	rig.run(t, nil, nil, "profiles", "set", "--scope", "repo", "--id", piProfile, "--agent", "pi", "--model", piModel)
+	rig.run(t, nil, nil, "profiles", "set", "--scope", "repo", "--id", openCodeProfile, "--agent", "opencode", "--model", fakeacp.OpenCodeFixtureModel)
+	const conversation = "agy-synthetic-context-tools"
+	taskID := rig.createTask(t, conversation, piProfile, openCodeProfile)
+	beforeCapture := rig.status(t, taskID)
+	readStatus := func() protocol.ContextStatus {
+		return decodeContextCLI[protocol.ContextStatus](t, rig.run(t, nil, nil, "--json", "context", "status", "--task", taskID))
+	}
+	const fileSource = "notes/previous-observation.txt"
+	filePath := filepath.Join(rig.repoDir, filepath.FromSlash(fileSource))
+	testutil.NoError(t, os.Mkdir(filepath.Dir(filePath), 0o700))
+	fileMarker := "Temporary file observation " + rand.Text()
+	testutil.NoError(t, os.WriteFile(filePath, []byte(fileMarker), 0o600))
+	fileResult, err := os.ReadFile(filePath)
+	testutil.NoError(t, err)
+	fileArgs := map[string]string{"Path": filePath}
+	rig.enable(t, conversation, taskID)
+	rig.ingestTool(t, conversation, 3, "test-scope-file", "read_file", fileArgs, string(fileResult))
+	if status := readStatus(); !status.Enabled || status.Observations != 0 {
+		t.Fatalf("the compatibility default must still exclude native reads, got %+v", status)
+	}
+	lead := contextLeadEnvAt(conversation, 4)
+	rig.run(t, lead, nil, "context", "enable", "--task", taskID, "--scope", "tools")
+	program, body, diagnostic := runOneTimeContextCLI(t, rig)
+	const commandID, fileID = "one-time-command", "native-file-read"
+	rig.ingestTool(t, conversation, 5, commandID, "run_command", map[string]string{"CommandLine": "./" + program, "Cwd": rig.repoDir},
+		"Command exited with code 0.\n\nCommand output:\n"+body)
+	rig.ingestTool(t, conversation, 6, fileID, "read_file", fileArgs, string(fileResult))
+	testutil.NoError(t, os.Remove(filepath.Join(rig.repoDir, program)))
+	if status := readStatus(); !status.Enabled || status.Observations != 2 || status.Bytes <= 256<<10 {
+		t.Fatalf("expected a file result and the long command output, got %+v", status)
+	}
+	rig.run(t, contextLeadEnvAt(conversation, 7), nil, "context", "disable", "--task", taskID)
+	rig.ingestTool(t, conversation, 8, "late-file-read", "read_file", fileArgs, "A late observation after disable")
+	testutil.NoError(t, os.Remove(filePath))
+	if status := readStatus(); status.Enabled || status.Observations != 2 {
+		t.Fatalf("expected collection disabled with both observations retained, got %+v", status)
+	}
+	assertContextBoardUnchanged(t, beforeCapture, rig.status(t, taskID))
+	queries := []string{program, fileSource, syntheticDiagnosticPrefix}
+	writeJSONFile(t, filepath.Join(piDir, "lookups.json"), queries)
+	writeJSONFile(t, filepath.Join(openCodeDir, taskID+"-lookups.json"), queries)
+	for _, worker := range []struct {
+		name, profile, agent string
+	}{{"pi-reader", piProfile, protocol.AgentPi}, {"opencode-reader", openCodeProfile, protocol.AgentOpenCode}} {
+		resp := decodeContextCLI[protocol.SpawnWorkerResponse](t, rig.run(t, contextLeadEnvAt(conversation, 9), nil, "--json", "spawn",
+			"--task", taskID, "--name", worker.name, "--profile", worker.profile, "--worktree", "off", "--brief", "Review the prior diagnostic evidence"))
+		if resp.Worker.Driver != worker.agent || resp.Worker.ProfileID != worker.profile {
+			t.Fatalf("unexpected Worker driver/profile: %s %s", resp.Worker.Driver, resp.Worker.ProfileID)
+		}
+	}
+	type initialReport struct {
+		Model, Prompt string
+		Tools         []string
+	}
+	piInitial := readContextFixture[initialReport](t, rig, taskID, filepath.Join(piDir, "initial.json"))
+	openCodeInitial := readContextFixture[initialReport](t, rig, taskID, filepath.Join(openCodeDir, taskID+"-initial.json"))
+	if piInitial.Model != piModel || openCodeInitial.Model != fakeacp.OpenCodeFixtureModel {
+		t.Fatal("fixture workers did not keep their configured models")
+	}
+	for _, initial := range []initialReport{piInitial, openCodeInitial} {
+		if !slices.Contains(initial.Tools, "worker_search_context") || strings.Count(initial.Prompt, "worker_search_context") != 1 ||
+			strings.Contains(initial.Prompt, diagnostic) || strings.Contains(initial.Prompt, fileMarker) {
+			t.Fatal("each worker should discover the search tool without receiving evidence in the prompt")
+		}
+	}
+	beforeSearch := rig.status(t, taskID)
+	testutil.NoError(t, os.WriteFile(filepath.Join(piDir, "search"), nil, 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(openCodeDir, taskID+"-search"), nil, 0o600))
+	piLookups := readContextFixture[[]contextLookup](t, rig, taskID, filepath.Join(piDir, "context.json"))
+	openCodeReport := readContextFixture[openCodeRead](t, rig, taskID, filepath.Join(openCodeDir, taskID+".json"))
+	if openCodeReport.Missing != 0 {
+		t.Fatal("an unrelated OpenCode query returned evidence")
+	}
+	for _, result := range [][]contextLookup{piLookups, openCodeReport.Lookups} {
+		if len(result) != len(queries) {
+			t.Fatalf("each worker should find the retained evidence by its sources and diagnostic text, got %d lookups", len(result))
+		}
+		for i, want := range []struct{ id, tool string }{{commandID, "run_command"}, {fileID, "read_file"}, {commandID, "run_command"}} {
+			hit, page := result[i].Hit, result[i].Page
+			if hit.ID == "" || page.ID != hit.ID || hit.ToolCallID != want.id || hit.ToolName != want.tool || hit.SourceConversationID != conversation ||
+				page.Offset != hit.Offset || hit.Truncated || page.Truncated {
+				t.Fatalf("worker did not find and expand the complete %s observation for %q", want.tool, queries[i])
+			}
+		}
+		command, file, middle := result[0], result[1], result[2]
+		if !strings.Contains(command.Hit.Source, program) || strings.Contains(command.Hit.Text, program) || command.Hit.Offset != 0 ||
+			!strings.HasPrefix(command.Page.Text, syntheticLogLine+"\n") || strings.Contains(command.Page.Text, diagnostic) || command.Page.NextOffset == nil ||
+			!strings.Contains(file.Hit.Source, fileSource) || strings.Contains(file.Hit.Text, fileSource) || file.Hit.Offset != 0 || file.Page.Text != fileMarker ||
+			command.Hit.ID == file.Hit.ID {
+			t.Fatal("source-only lookups should expose distinct observations from the beginning of their original text")
+		}
+		if middle.Hit.ID != command.Hit.ID || middle.Hit.Offset <= 32<<10 || middle.Hit.Offset >= len(body) ||
+			!strings.Contains(middle.Hit.Text, diagnostic) || middle.Page.NextOffset == nil ||
+			!strings.Contains(middle.Page.Text, syntheticLogLine+"\n"+diagnostic+"\n"+syntheticLogLine) ||
+			!strings.HasPrefix(body[middle.Hit.Offset:], middle.Page.Text) {
+			t.Fatal("the diagnostic prefix should locate an ordered middle page of the original command output")
+		}
+	}
+	for i, lookup := range piLookups {
+		if lookup.Hit.ID != openCodeReport.Lookups[i].Hit.ID {
+			t.Fatal("the two drivers did not retrieve the same observation")
+		}
+	}
+	assertContextBoardUnchanged(t, beforeSearch, rig.status(t, taskID))
+	board := rig.run(t, nil, nil, "--json", "board", "--task", taskID)
+	if bytes.Contains(board, []byte(diagnostic)) || bytes.Contains(board, []byte(fileMarker)) {
+		t.Fatal("the synthetic evidence leaked into the Board")
+	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(piDir, "finish"), nil, 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(openCodeDir, taskID+"-finish"), nil, 0o600))
 }

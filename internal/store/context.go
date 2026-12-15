@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	observationMaxBytes      = 32 << 10
-	contextRoundMaxBytes     = 2 << 20
-	contextRoundMaxCount     = 256
-	contextSearchResultLimit = 3
-	contextSearchResultRunes = 300
-	contextReadRunes         = 2048
+	ContextObservationMaxBytes = 1 << 20
+	ContextRoundMaxBytes       = 8 << 20
+	ContextRoundMaxCount       = 256
+	contextSearchResultLimit   = 3
+	contextSearchResultRunes   = 300
+	contextReadRunes           = 2048
 )
 
 // ContextObservation is one already filtered and redacted tool observation.
@@ -26,6 +26,11 @@ type ContextObservation struct {
 	SourceConversationID string
 	ToolCallID           string
 	ToolName             string
+	Source               string
+	ExitCode             *int
+	Completeness         string
+	Range                string
+	Host                 string
 	Revision             string
 	VersionStatus        string
 	Body                 string
@@ -68,17 +73,26 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 			return err
 		}
 
-		if len(observation.Body) > observationMaxBytes {
+		if len(observation.Body) > ContextObservationMaxBytes {
 			return protocol.NewError(protocol.ErrQuotaExhausted, "context observation exceeds the body size limit")
 		}
 		if !utf8.ValidString(observation.Body) {
 			return protocol.NewError(protocol.ErrInvalidArgument, "context observation body must be UTF-8")
 		}
+		switch observation.Completeness {
+		case "", "full", "preview", "range", "truncated":
+		default:
+			return protocol.NewError(protocol.ErrInvalidArgument, "unknown context observation completeness")
+		}
+		if len(observation.Range) > 128 || !utf8.ValidString(observation.Range) ||
+			len(observation.Host) > 64 || !utf8.ValidString(observation.Host) {
+			return protocol.NewError(protocol.ErrInvalidArgument, "context observation requires short UTF-8 range and host labels")
+		}
 		var count, bytes int
 		if err := conn.QueryRowContext(ctx, contextStatsSQL, observation.TaskID, round).Scan(&count, &bytes); err != nil {
 			return err
 		}
-		if count >= contextRoundMaxCount || bytes+len(observation.Body) > contextRoundMaxBytes {
+		if count >= ContextRoundMaxCount || bytes+len(observation.Body) > ContextRoundMaxBytes {
 			return protocol.NewError(protocol.ErrQuotaExhausted, "context observation quota reached for this round")
 		}
 
@@ -87,10 +101,11 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 		observedAt := observation.ObservedAt.UTC().Format("2006-01-02T15:04:05.000000000Z07:00")
 		_, err = conn.ExecContext(ctx, `INSERT INTO context_observations (
 			id, task_id, round, source_conversation_id, tool_call_id, tool_name,
-			observed_at, revision, version_status, body, truncated
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, generateID("obs"), observation.TaskID, round,
+			observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, generateID("obs"), observation.TaskID, round,
 			observation.SourceConversationID, observation.ToolCallID, observation.ToolName, observedAt,
-			observation.Revision, observation.VersionStatus, observation.Body, observation.Truncated)
+			observation.Revision, observation.VersionStatus, observation.Body, observation.Truncated,
+			observation.Source, observation.ExitCode, observation.Completeness, observation.Range, observation.Host)
 		inserted = err == nil
 		return err
 	})
@@ -98,7 +113,7 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 }
 
 const contextResultSQL = `SELECT id, tool_name, source_conversation_id, tool_call_id,
-	observed_at, revision, version_status, body, truncated
+	observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host
 	FROM context_observations WHERE ` + currentContextScope
 
 // SearchContext searches the current round or returns one bounded page by ID.
@@ -110,25 +125,46 @@ func (s *Store) SearchContext(ctx context.Context, taskID string, round int, q p
 		return s.readContextByID(ctx, taskID, round, q)
 	}
 
-	results, err := queryRows(ctx, s.db, scanContextResult,
-		contextResultSQL+` AND instr(body, ?) > 0 ORDER BY observed_at DESC, id DESC LIMIT ?`,
-		taskID, round, q.Query, contextSearchResultLimit)
+	query := contextResultSQL
+	args := []any{taskID, round}
+	limit, skip := contextSearchResultLimit, 0
+	if q.Recent != nil {
+		limit = *q.Recent
+	} else {
+		query += ` AND (instr(body, ?) > 0 OR instr(tool_name, ?) > 0 OR instr(source, ?) > 0)`
+		args = append(args, q.Query, q.Query, q.Query)
+	}
+	if q.Skip != nil {
+		skip = *q.Skip
+	}
+	results, err := queryRows(ctx, s.db, scanContextResult, query+` ORDER BY observed_at DESC, id DESC LIMIT ? OFFSET ?`,
+		append(args, limit+1, skip)...)
 	if err != nil {
 		return protocol.SearchContextResponse{}, err
 	}
+	var response protocol.SearchContextResponse
+	if len(results) > limit {
+		next := skip + limit
+		response.NextSkip = &next
+		// Clear the look-ahead row so its full body is no longer retained.
+		results[limit] = protocol.ContextResult{}
+		results = results[:limit]
+	}
 	for i := range results {
 		result := &results[i]
-		match := strings.Index(result.Text, q.Query)
-		matchOffset := utf8.RuneCountInString(result.Text[:match])
-		before := (contextSearchResultRunes - utf8.RuneCountInString(q.Query)) / 2
 		text := []rune(result.Text)
-		result.Offset = min(max(0, matchOffset-before), max(0, len(text)-contextSearchResultRunes))
+		if match := strings.Index(result.Text, q.Query); q.Query != "" && match >= 0 {
+			matchOffset := utf8.RuneCountInString(result.Text[:match])
+			before := (contextSearchResultRunes - utf8.RuneCountInString(q.Query)) / 2
+			result.Offset = min(max(0, matchOffset-before), max(0, len(text)-contextSearchResultRunes))
+		}
 		result.Text = string(text[result.Offset:min(len(text), result.Offset+contextSearchResultRunes)])
 	}
 	if results == nil {
 		results = []protocol.ContextResult{}
 	}
-	return protocol.SearchContextResponse{Results: results}, nil
+	response.Results = results
+	return response, nil
 }
 
 func (s *Store) readContextByID(ctx context.Context, taskID string, round int, q protocol.SearchContextRequest) (protocol.SearchContextResponse, error) {
@@ -156,7 +192,8 @@ func scanContextResult(row scanner) (protocol.ContextResult, error) {
 	var result protocol.ContextResult
 	var observedAt string
 	err := row.Scan(&result.ID, &result.ToolName, &result.SourceConversationID, &result.ToolCallID,
-		&observedAt, &result.Revision, &result.VersionStatus, &result.Text, &result.Truncated)
+		&observedAt, &result.Revision, &result.VersionStatus, &result.Text, &result.Truncated,
+		&result.Source, &result.ExitCode, &result.Completeness, &result.Range, &result.Host)
 	if err != nil {
 		return result, err
 	}
@@ -164,9 +201,20 @@ func scanContextResult(row scanner) (protocol.ContextResult, error) {
 	return result, err
 }
 
-func (s *Store) ContextStats(ctx context.Context, taskID string, round int) (count, bytes int, err error) {
-	err = s.db.QueryRowContext(ctx, contextStatsSQL, taskID, round).Scan(&count, &bytes)
-	return count, bytes, err
+type ContextStats struct {
+	Count, Bytes, Previews, Truncated int
+}
+
+func (s *Store) ContextStats(ctx context.Context, taskID string, round int) (ContextStats, error) {
+	var stats ContextStats
+	// Count incomplete evidence separately so a host preview cannot be
+	// mistaken for complete data by a lead inspecting only the status.
+	row := s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(length(CAST(body AS BLOB))), 0),
+  count(*) FILTER (WHERE completeness='preview'),
+  count(*) FILTER (WHERE truncated AND completeness!='preview')
+  FROM context_observations WHERE `+currentContextScope, taskID, round)
+	err := row.Scan(&stats.Count, &stats.Bytes, &stats.Previews, &stats.Truncated)
+	return stats, err
 }
 
 func (s *Store) ClearContext(ctx context.Context, taskID string) error {

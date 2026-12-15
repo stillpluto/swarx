@@ -21,6 +21,15 @@ import (
 )
 
 func TestOpenCodeRequiresExplicitProfileAuthorization(t *testing.T) {
+	testOptInDriverAuthorization(t, protocol.AgentOpenCode, "opencode")
+}
+
+func TestClaudeRequiresExplicitProfileAuthorization(t *testing.T) {
+	testOptInDriverAuthorization(t, protocol.AgentClaude, "claude-code-acp")
+}
+
+func testOptInDriverAuthorization(t *testing.T, agent, binary string) {
+	t.Helper()
 	var opens atomic.Int32
 	reg := acp.NewDefaultRegistry(acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
 		opens.Add(1)
@@ -29,7 +38,7 @@ func TestOpenCodeRequiresExplicitProfileAuthorization(t *testing.T) {
 	_, cli, cwd := startTestDaemon(t, func(cfg *Config) {
 		cfg.Runtime = nil
 		cfg.ACPPool = acp.NewClientPool(reg)
-		cfg.LookPath = fakeLookPath(map[string]string{"opencode": "/fixture/opencode"})
+		cfg.LookPath = fakeLookPath(map[string]string{binary: "/fixture/" + binary, agent: "/fixture/" + agent})
 	})
 	ctx := t.Context()
 	resp, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{
@@ -40,16 +49,16 @@ func TestOpenCodeRequiresExplicitProfileAuthorization(t *testing.T) {
 	}
 	var found bool
 	for _, candidate := range resp.Candidates {
-		if candidate.Agent == protocol.AgentOpenCode {
+		if candidate.Agent == agent {
 			found = candidate.Installed && candidate.ACPAvailable && !candidate.Authorized && !candidate.ViaFallback
 		}
 	}
 	if !found {
-		t.Fatal("installed OpenCode should be discoverable as an unauthorized candidate")
+		t.Fatal("installed opt-in driver should be discoverable as an unauthorized candidate")
 	}
 	for _, entry := range resp.Catalogs {
-		if entry.Agent == protocol.AgentOpenCode {
-			t.Fatal("OpenCode should have no catalog without an authorized profile")
+		if entry.Agent == agent {
+			t.Fatal("opt-in driver should have no catalog without an authorized profile")
 		}
 	}
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
@@ -59,7 +68,7 @@ func TestOpenCodeRequiresExplicitProfileAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
-		Name: "worker", Agent: protocol.AgentOpenCode, Model: fakeacp.OpenCodeFixtureModel,
+		Name: "worker", Agent: agent, Model: fakeacp.OpenCodeFixtureModel,
 	})
 	if !protocol.IsCode(err, protocol.ErrProfileNotAllowed) || opens.Load() != 0 {
 		t.Fatalf("opt-in enforcement: %v, %d process starts", err, opens.Load())

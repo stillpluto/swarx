@@ -3,7 +3,7 @@ package daemon
 import (
 	"net/http"
 
-	"github.com/stillpluto/swarx/internal/agysession"
+	"github.com/stillpluto/swarx/internal/evidence"
 	"github.com/stillpluto/swarx/internal/protocol"
 )
 
@@ -24,18 +24,18 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request, id string
 
 func (s *Server) handleContextIngest(w http.ResponseWriter, r *http.Request) error {
 	var req protocol.ContextIngestRequest
-	r.Body = http.MaxBytesReader(w, r.Body, 2*agysession.MaxHookBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, evidence.MaxHookBytes)
 	if err := decodeJSONBody(r, &req, false); err != nil {
 		return err
 	}
-	taskID := s.coord.ContextTask(req.ConversationID)
+	taskID, generation := s.coord.ContextTask(req)
 	if taskID == "" {
 		writeJSON(w, http.StatusOK, protocol.ContextIngestResponse{})
 		return nil
 	}
 	unlock := s.lockLead(taskID)
 	defer unlock()
-	result, err := s.coord.IngestContext(r.Context(), taskID, req)
+	result, err := s.coord.IngestContext(r.Context(), taskID, generation, req)
 	if err != nil {
 		return err
 	}
