@@ -221,6 +221,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 
 	handle, err := c.worktree.Prepare(ctx, ws.RootPath, WorktreePrepareOptions{
 		TaskID:                taskID,
+		Round:                 task.Round,
 		WorkerID:              worker.ID,
 		WorkerName:            worker.Name,
 		Mode:                  prepareMode,

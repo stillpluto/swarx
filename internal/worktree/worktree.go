@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 )
@@ -70,6 +72,7 @@ type Manager struct {
 // PrepareOptions describes how to prepare a worker's working directory.
 type PrepareOptions struct {
 	TaskID                string
+	Round                 int
 	WorkerID              string
 	WorkerName            string
 	Mode                  protocol.WorktreeMode
@@ -187,8 +190,22 @@ func ShouldIsolate(mode protocol.WorktreeMode, existingActiveWriters int) bool {
 	}
 }
 
-func branchName(taskID, workerName string) string {
-	return fmt.Sprintf("swarm/%s/%s", sanitizeRefSegment(taskID, "task"), sanitizeRefSegment(workerName, "worker"))
+func branchName(taskID string, round int, workerName string) string {
+	taskSeg := sanitizeRefSegment(taskID, "task")
+	workerSeg := sanitizeRefSegment(workerName, "worker")
+	if round > 1 {
+		return fmt.Sprintf("swarm/%s/r%d/%s", taskSeg, round, workerSeg)
+	}
+	return fmt.Sprintf("swarm/%s/%s", taskSeg, workerSeg)
+}
+
+func worktreePath(worktreeRoot, taskID string, round int, workerName string) string {
+	taskSeg := sanitizeRefSegment(taskID, "task")
+	workerSeg := sanitizeRefSegment(workerName, "worker")
+	if round > 1 {
+		return filepath.Join(worktreeRoot, taskSeg, fmt.Sprintf("r%d", round), workerSeg)
+	}
+	return filepath.Join(worktreeRoot, taskSeg, workerSeg)
 }
 
 // MainHeadSHA returns the current HEAD commit SHA of the main repository.
@@ -234,8 +251,8 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		return h, nil
 	}
 
-	branch := branchName(opts.TaskID, opts.WorkerName)
-	wtPath := filepath.Join(m.worktreeRoot, sanitizeRefSegment(opts.TaskID, "task"), sanitizeRefSegment(opts.WorkerName, "worker"))
+	branch := branchName(opts.TaskID, opts.Round, opts.WorkerName)
+	wtPath := worktreePath(m.worktreeRoot, opts.TaskID, opts.Round, opts.WorkerName)
 	h.Mode, h.Path, h.BranchName = protocol.WorktreeOn, wtPath, branch
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
 		return Handle{}, protocol.WrapError(protocol.ErrInternal, "create worktree parent directory", err)
@@ -254,6 +271,7 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 
 	// Attach an existing branch (e.g. resumed worker without checkout dir) or create a new one.
 	if branchExists(ctx, m.repoRoot, branch) {
+		_, _ = runGit(ctx, m.repoRoot, "worktree", "prune")
 		if _, err := runGit(ctx, m.repoRoot, "worktree", "add", wtPath, branch); err != nil {
 			return Handle{}, protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("attach existing branch %q worktree", branch), err)
 		}
@@ -681,6 +699,7 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 			}
 		}
 		_, _ = runGit(ctx, m.repoRoot, "worktree", "prune")
+		pruneEmptyWorktreeParents(handle.Path, m.worktreeRoot)
 	}
 
 	if strings.TrimSpace(handle.BranchName) != "" && branchExists(ctx, m.repoRoot, handle.BranchName) {
@@ -751,11 +770,43 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+func pruneEmptyWorktreeParents(wtPath, root string) {
+	if strings.TrimSpace(wtPath) == "" || strings.TrimSpace(root) == "" {
+		return
+	}
+	cleanRoot, err := canonicalPath(root)
+	if err != nil {
+		return
+	}
+	// Resolve the existing parent directory rather than wtPath itself, because
+	// wtPath has already been removed and EvalSymlinks would fail on macOS /var.
+	parentDir, err := canonicalPath(filepath.Dir(wtPath))
+	if err != nil {
+		return
+	}
+	rel, err := filepath.Rel(cleanRoot, parentDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return
+	}
+	for dir := parentDir; dir != cleanRoot && dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+	}
+}
+
 func truncateSummary(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return "\n... (truncated)"
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxBytes] + "\n... (truncated)"
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n... (truncated)"
 }
 
 func branchExists(ctx context.Context, repoRoot, branch string) bool {
@@ -817,12 +868,41 @@ func splitNonEmptyLines(s string) []string {
 	return out
 }
 
+func streamGitToHash(ctx context.Context, dir string, args ...string) (sum []byte, n int64, err error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, 0, err
+	}
+	h := sha256.New()
+	copied, copyErr := io.Copy(h, stdout)
+	waitErr := cmd.Wait()
+	if copyErr != nil {
+		return nil, 0, copyErr
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		return nil, 0, fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	}
+	return h.Sum(nil), copied, nil
+}
+
 func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor, headSHA string, err error) {
 	headSHA, err = revParse(ctx, repoPath, "HEAD")
 	if err != nil {
 		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace HEAD", err)
 	}
-	diffBytes, err := runGitBytes(ctx, repoPath, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
+	diffSum, diffLen, err := streamGitToHash(ctx, repoPath, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
 	if err != nil {
 		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace diff", err)
 	}
@@ -839,14 +919,15 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor, headSH
 	}
 	slices.Sort(untracked)
 
-	if len(diffBytes) == 0 && len(untracked) == 0 {
+	if diffLen == 0 && len(untracked) == 0 {
 		return headSHA, headSHA, nil
 	}
 
 	hasher := newFramedHasher()
 	hasher.writeString(headSHA)
 	hasher.h.Write([]byte("\x00diff\x00"))
-	hasher.writeBytes(diffBytes)
+	hasher.writeUint64(uint64(diffLen))
+	hasher.writeBytes(diffSum)
 	hasher.h.Write([]byte("\x00untracked\x00"))
 	hasher.writeUint64(uint64(len(untracked)))
 
@@ -856,27 +937,33 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor, headSH
 		if lstatErr != nil {
 			return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("stat untracked file %q", relPath), lstatErr)
 		}
-		var entryType string
-		var payload []byte
+		hasher.writeString(relPath)
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
 			target, readlinkErr := os.Readlink(fullPath)
 			if readlinkErr != nil {
 				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked symlink %q", relPath), readlinkErr)
 			}
-			entryType, payload = "symlink", []byte(target)
+			hasher.writeString("symlink")
+			hasher.writeString(target)
 		case info.IsDir():
-			entryType = "dir"
+			hasher.writeString("dir")
+			hasher.writeBytes(nil)
 		default:
-			content, readErr := os.ReadFile(fullPath)
-			if readErr != nil {
-				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked file %q", relPath), readErr)
+			f, openErr := os.Open(fullPath)
+			if openErr != nil {
+				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("open untracked file %q", relPath), openErr)
 			}
-			entryType, payload = "file", content
+			fileHash := sha256.New()
+			size, copyErr := io.Copy(fileHash, f)
+			_ = f.Close()
+			if copyErr != nil {
+				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked file %q", relPath), copyErr)
+			}
+			hasher.writeString("file")
+			hasher.writeUint64(uint64(size))
+			hasher.writeBytes(fileHash.Sum(nil))
 		}
-		hasher.writeString(entryType)
-		hasher.writeString(relPath)
-		hasher.writeBytes(payload)
 	}
 
 	return fmt.Sprintf("%s+patch:%s", headSHA, hasher.sumHex()[:16]), headSHA, nil

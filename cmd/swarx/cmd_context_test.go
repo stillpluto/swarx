@@ -52,9 +52,19 @@ func TestContextIngestNeverStartsDaemonOrChangesToolResult(t *testing.T) {
 }
 
 func TestContextEnableUsesForegroundCommandNotTaskEnvironment(t *testing.T) {
+	for _, key := range []string{
+		"SWARX_LEAD_SOURCE",
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+		"CODEX_THREAD_ID",
+		"SWARX_OPENCODE_SESSION_ID",
+		"PI_SESSION_ID",
+		"CLAUDE_CODE_SESSION_ID",
+		"CLAUDE_SESSION_ID",
+		client.EnvWorkerToken,
+	} {
+		t.Setenv(key, "")
+	}
 	t.Setenv("SWARX_TASK_ID", "unrelated")
-	t.Setenv("SWARX_LEAD_SOURCE", "")
-	t.Setenv(client.EnvWorkerToken, "")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "current")
 	const meta = `{"tool":{"conversationId":"current","stepIndex":7,"toolCall":{"name":"run_command"}}}`
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {

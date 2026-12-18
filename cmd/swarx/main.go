@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the CLI/MCP build version string (overridable via -ldflags).
-var Version = "0.1.0"
+var Version = "dev"
 
 // DaemonConfig holds resolved configuration passed to DaemonRunner by
 // `swarx daemon`.

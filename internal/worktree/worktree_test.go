@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
@@ -474,5 +475,109 @@ func TestWithStateDirIsolatesWorktreeRoot(t *testing.T) {
 	wantPrefix := filepath.Join(customState, "worktrees") + string(filepath.Separator)
 	if !strings.HasPrefix(mgr.worktreeRoot, wantPrefix) {
 		t.Fatalf("expected worktreeRoot under %q, got %q", wantPrefix, mgr.worktreeRoot)
+	}
+}
+
+func TestPrepareRoundIsolationAndPrune(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+	mainHead, err := mgr.MainHeadSHA(ctx)
+	testutil.NoError(t, err, "MainHeadSHA")
+
+	// Round 1 creates an unmerged commit on swarm/task-reopen/fixer.
+	h1 := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task-reopen", Round: 1, WorkerID: "w-r1", WorkerName: "fixer", Mode: protocol.WorktreeOn,
+	})
+	if h1.BranchName != "swarm/task-reopen/fixer" {
+		t.Fatalf("unexpected round 1 branch %q", h1.BranchName)
+	}
+	writeFile(t, h1.Path, "round1.txt", "only-in-round-1\n")
+	c1 := mustCommit(t, mgr, h1, "round 1 change")
+
+	// Round 2 reuses the same worker name on the same task and must get a fresh
+	// branch and directory rooted at current main HEAD without touching Round 1.
+	h2 := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task-reopen", Round: 2, WorkerID: "w-r2", WorkerName: "fixer", Mode: protocol.WorktreeOn,
+	})
+	if h2.BranchName != "swarm/task-reopen/r2/fixer" {
+		t.Fatalf("unexpected round 2 branch %q", h2.BranchName)
+	}
+	if h2.Path == h1.Path {
+		t.Fatalf("round 2 collided with round 1 path %q", h1.Path)
+	}
+	if h2.BaseSHA != mainHead || h2.HeadSHA != mainHead {
+		t.Fatalf("expected round 2 to start from main HEAD %s, got base=%s head=%s", mainHead, h2.BaseSHA, h2.HeadSHA)
+	}
+	if _, err := os.Stat(filepath.Join(h2.Path, "round1.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("round 2 worktree unexpectedly contains round 1 file (err=%v)", err)
+	}
+	// Round 1 worktree and commit remain intact.
+	r1Data, err := os.ReadFile(filepath.Join(h1.Path, "round1.txt"))
+	testutil.NoError(t, err, "read round 1 file")
+	if string(r1Data) != "only-in-round-1\n" {
+		t.Fatalf("round 1 worktree content changed: %q", string(r1Data))
+	}
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h1, c1.HeadSHA), "round 1 anchor must stay intact")
+
+	// Removing the round 2 checkout directory without manual `git worktree prune`
+	// should still allow re-attaching the existing round 2 branch cleanly.
+	testutil.NoError(t, os.RemoveAll(h2.Path), "remove round 2 checkout dir")
+	reattached := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task-reopen", Round: 2, WorkerID: "w-r2", WorkerName: "fixer", Mode: protocol.WorktreeOn,
+	})
+	if reattached.BranchName != h2.BranchName || reattached.Path != h2.Path {
+		t.Fatalf("reattach mismatch: got (%q, %q), want (%q, %q)", reattached.BranchName, reattached.Path, h2.BranchName, h2.Path)
+	}
+	if _, err := os.Stat(reattached.Path); err != nil {
+		t.Fatalf("reattached worktree missing: %v", err)
+	}
+	_ = repoDir
+}
+
+func TestCleanupPrunesOnlyEmptyWorktreeParents(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := initTempRepo(t)
+
+	h1 := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task-prune", Round: 2, WorkerID: "w-1", WorkerName: "alpha", Mode: protocol.WorktreeOn,
+	})
+	h2 := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task-prune", Round: 2, WorkerID: "w-2", WorkerName: "beta", Mode: protocol.WorktreeOn,
+	})
+	roundDir := filepath.Dir(h1.Path)
+	taskDir := filepath.Dir(roundDir)
+
+	// Cleaning up one sibling must preserve non-empty parent dirs.
+	testutil.NoError(t, mgr.Cleanup(ctx, h1, CleanupOptions{ExplicitDiscard: true}), "cleanup alpha")
+	if _, err := os.Stat(roundDir); err != nil {
+		t.Fatalf("expected non-empty round dir to remain: %v", err)
+	}
+
+	// Cleaning up the last sibling prunes empty round and task dirs, keeping worktreeRoot.
+	testutil.NoError(t, mgr.Cleanup(ctx, h2, CleanupOptions{ExplicitDiscard: true}), "cleanup beta")
+	if _, err := os.Stat(roundDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty round dir to be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(taskDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty task dir to be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(mgr.worktreeRoot); err != nil {
+		t.Fatalf("expected worktreeRoot to remain intact: %v", err)
+	}
+}
+
+func TestTruncateSummaryPreservesUTF8(t *testing.T) {
+	input := "你好世界测试截断"
+	for _, limit := range []int{1, 2, 3, 4, 5, 7, 10} {
+		got := truncateSummary(input, limit)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncateSummary(%q, %d) produced invalid UTF-8: %x", input, limit, got)
+		}
+		if !strings.HasSuffix(got, "\n... (truncated)") {
+			t.Fatalf("expected truncation suffix, got %q", got)
+		}
+	}
+	if got := truncateSummary(input, len(input)); got != input {
+		t.Fatalf("expected exact-length string to remain intact, got %q", got)
 	}
 }

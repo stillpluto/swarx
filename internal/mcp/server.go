@@ -128,7 +128,7 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 		}
 	}
 	if cfg.ServerVersion == "" {
-		cfg.ServerVersion = "0.1.0"
+		cfg.ServerVersion = "dev"
 	}
 
 	s := &Server{

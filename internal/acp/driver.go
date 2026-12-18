@@ -22,9 +22,15 @@ import (
 )
 
 const (
-	clientInfoName    = "swarx"
-	clientInfoVersion = "0.1.0"
-	maxStderrBytes    = 64 * 1024
+	clientInfoName        = "swarx"
+	clientInfoVersion     = "dev"
+	maxStderrBytes        = 64 * 1024
+	defaultCancelDrain    = 500 * time.Millisecond
+	defaultGraceTimeout   = 500 * time.Millisecond
+	defaultTermTimeout    = 1 * time.Second
+	defaultKillWait       = 2 * time.Second
+	defaultStderrDrain    = 50 * time.Millisecond
+	defaultCloseDoneLimit = 2 * time.Second
 )
 
 // ACPDriverOption customizes an ACPDriver.
@@ -235,8 +241,10 @@ type ACPSession struct {
 	conn      *sdk.ClientSideConnection
 	sessionID sdk.SessionId
 
+	promptMu        sync.Mutex
 	turnBuf         *strings.Builder
 	permissionCalls map[string]NormalizedToolCall
+	permSeq         atomic.Uint64
 
 	workerReady        atomic.Bool
 	openCodeMCPServer  string
@@ -257,28 +265,70 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 			return PromptResult{}, protocol.NewError(protocol.ErrInvalidArgument, "OpenCode worker prompts cannot begin with a slash command")
 		}
 	}
+
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return PromptResult{}, s.classifyErr(err)
+	}
+
 	var buf strings.Builder
 	s.mu.Lock()
 	s.turnBuf = &buf
 	s.mu.Unlock()
 
-	resp, err := s.conn.Prompt(ctx, sdk.PromptRequest{
-		SessionId: s.sessionID,
-		Prompt:    []sdk.ContentBlock{sdk.TextBlock(text)},
-	})
-
-	s.mu.Lock()
-	if s.turnBuf == &buf {
-		s.turnBuf = nil
-		clear(s.permissionCalls)
+	detachTurn := func() string {
+		s.mu.Lock()
+		if s.turnBuf == &buf {
+			s.turnBuf = nil
+			clear(s.permissionCalls)
+		}
+		out := buf.String()
+		s.mu.Unlock()
+		return out
 	}
-	outText := buf.String()
-	s.mu.Unlock()
 
-	if err != nil {
-		return PromptResult{Text: outText}, s.classifyErr(err)
+	type promptOutcome struct {
+		resp sdk.PromptResponse
+		err  error
 	}
-	return PromptResult{StopReason: string(resp.StopReason), Text: outText}, nil
+	rpcCtx, rpcCancel := context.WithCancel(s.sessionCtx)
+	defer rpcCancel()
+
+	resCh := make(chan promptOutcome, 1)
+	go func() {
+		resp, err := s.conn.Prompt(rpcCtx, sdk.PromptRequest{
+			SessionId: s.sessionID,
+			Prompt:    []sdk.ContentBlock{sdk.TextBlock(text)},
+		})
+		resCh <- promptOutcome{resp: resp, err: err}
+	}()
+
+	select {
+	case out := <-resCh:
+		outText := detachTurn()
+		if out.err != nil {
+			return PromptResult{Text: outText}, s.classifyErr(out.err)
+		}
+		return PromptResult{StopReason: string(out.resp.StopReason), Text: outText}, nil
+	case <-ctx.Done():
+		outText := detachTurn()
+		cancelCtx, cancel := context.WithTimeout(s.sessionCtx, defaultCancelDrain)
+		_ = s.Cancel(cancelCtx)
+		cancel()
+
+		drainTimer := time.NewTimer(defaultCancelDrain)
+		defer drainTimer.Stop()
+		select {
+		case <-resCh:
+		case <-drainTimer.C:
+			rpcCancel()
+		case <-s.done:
+			rpcCancel()
+		}
+		return PromptResult{Text: outText}, s.classifyErr(ctx.Err())
+	}
 }
 
 func (s *ACPSession) setConfigOption(ctx context.Context, configID, value string) ([]ConfigOption, error) {
@@ -421,8 +471,18 @@ func (s *ACPSession) Cancel(ctx context.Context) error {
 	return s.conn.Cancel(ctx, sdk.CancelNotification{SessionId: s.sessionID})
 }
 
-// Close shuts down the transport and cancels any pending permission waits.
-func (s *ACPSession) Close() error { return s.close(nil) }
+// Close shuts down the transport, cancels any pending permission waits, and
+// waits briefly for the connection reader goroutine to exit.
+func (s *ACPSession) Close() error {
+	return s.close(func() {
+		timer := time.NewTimer(defaultCloseDoneLimit)
+		defer timer.Stop()
+		select {
+		case <-s.done:
+		case <-timer.C:
+		}
+	})
+}
 
 func (s *ACPSession) findConfigOption(category, preferredID string) (ConfigOption, bool) {
 	s.mu.RLock()
@@ -507,7 +567,7 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 		return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionRejectOnce}), nil
 	}
 
-	permCtx, release := s.withPermCancel(ctx, fmt.Sprintf("%s:%d", prompt.ToolCallID, time.Now().UnixNano()))
+	permCtx, release := s.withPermCancel(ctx, fmt.Sprintf("%s:%d", prompt.ToolCallID, s.permSeq.Add(1)))
 	defer release()
 
 	res, err := s.onPermission(permCtx, prompt)
@@ -722,20 +782,27 @@ func contentBlockText(cb sdk.ContentBlock) string {
 	return ""
 }
 
-// processTransport spawns an ACP server binary over stdio pipes with bounded
-// thread-safe stderr capture and clean process termination.
+// processTransport spawns an ACP or RPC server binary in its own process group
+// over dedicated OS pipes with bounded stderr capture and deadlock-free cleanup.
 type processTransport struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderrBuf *boundedBuffer
-	waitDone  chan struct{}
-	closeOnce sync.Once
+	cmd          *exec.Cmd
+	stdin        *os.File
+	stdout       *os.File
+	stderr       *os.File
+	stderrBuf    *boundedBuffer
+	waitDone     chan struct{}
+	stderrDone   chan struct{}
+	closeOnce    sync.Once
+	graceTimeout time.Duration
+	termTimeout  time.Duration
+	killWait     time.Duration
+	stderrDrain  time.Duration
 }
 
 func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]string) (*processTransport, error) {
 	cmd := exec.Command(cmdSpec.Binary, cmdSpec.Args...)
 	cmd.Dir = cwd
+	configureProcessGroup(cmd)
 	env := os.Environ()
 	for _, m := range []map[string]string{cmdSpec.Env, extraEnv} {
 		for k, v := range m {
@@ -744,26 +811,64 @@ func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]
 	}
 	cmd.Env = env
 
-	stdin, err := cmd.StdinPipe()
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		return nil, err
 	}
-	stderrBuf := &boundedBuffer{max: maxStderrBytes}
-	cmd.Stderr = stderrBuf
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, err
+	}
+
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return nil, err
 	}
 
+	// Close child-side pipe descriptors immediately in the parent so EOF is
+	// controlled exclusively by child/process-group lifetime.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+
+	stderrBuf := &boundedBuffer{max: maxStderrBytes}
 	pt := &processTransport{
-		cmd: cmd, stdin: stdin, stdout: stdout, stderrBuf: stderrBuf, waitDone: make(chan struct{}),
+		cmd:          cmd,
+		stdin:        stdinW,
+		stdout:       stdoutR,
+		stderr:       stderrR,
+		stderrBuf:    stderrBuf,
+		waitDone:     make(chan struct{}),
+		stderrDone:   make(chan struct{}),
+		graceTimeout: defaultGraceTimeout,
+		termTimeout:  defaultTermTimeout,
+		killWait:     defaultKillWait,
+		stderrDrain:  defaultStderrDrain,
 	}
+	go func() {
+		defer close(pt.stderrDone)
+		_, _ = io.Copy(stderrBuf, stderrR)
+		_ = stderrR.Close()
+	}()
 	go func() {
 		_ = cmd.Wait()
 		close(pt.waitDone)
@@ -775,24 +880,50 @@ func (p *processTransport) Stdin() io.WriteCloser { return p.stdin }
 func (p *processTransport) Stdout() io.ReadCloser { return p.stdout }
 func (p *processTransport) Stderr() string        { return p.stderrBuf.String() }
 
+func waitSignal(done <-chan struct{}, limit time.Duration) bool {
+	if limit <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func (p *processTransport) Close() error {
 	p.closeOnce.Do(func() {
 		_ = p.stdin.Close()
-		select {
-		case <-p.waitDone:
-			return
-		case <-time.After(500 * time.Millisecond):
-		}
-		if p.cmd.Process != nil {
-			_ = p.cmd.Process.Signal(syscall.SIGTERM)
-			select {
-			case <-p.waitDone:
-				return
-			case <-time.After(1 * time.Second):
+		if !waitSignal(p.waitDone, p.graceTimeout) && p.cmd.Process != nil {
+			_ = signalProcessGroup(p.cmd.Process, syscall.SIGTERM)
+			if !waitSignal(p.waitDone, p.termTimeout) {
+				_ = killProcessGroup(p.cmd.Process)
+				_ = waitSignal(p.waitDone, p.killWait)
 			}
-			_ = p.cmd.Process.Kill()
-			<-p.waitDone
+		} else if p.cmd.Process != nil {
+			// Ensure any lingering grandchildren in the child's process group
+			// are also terminated after the direct child exits.
+			_ = signalProcessGroup(p.cmd.Process, syscall.SIGTERM)
+			if !waitSignal(p.stderrDone, p.stderrDrain) {
+				_ = killProcessGroup(p.cmd.Process)
+			}
 		}
+
+		// Always close local read ends so stderr/stdout reader goroutines
+		// unblock promptly even if a detached descendant inherited the FDs.
+		if !waitSignal(p.stderrDone, p.stderrDrain) {
+			_ = p.stderr.Close()
+			_ = waitSignal(p.stderrDone, p.killWait)
+		}
+		_ = p.stdout.Close()
 	})
 	return nil
 }

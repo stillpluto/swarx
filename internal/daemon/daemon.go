@@ -34,7 +34,7 @@ const (
 	// EnvStateDir overrides the default state directory (~/.local/state/swarx).
 	EnvStateDir = "SWARX_STATE_DIR"
 
-	defaultVersion      = "0.1.0"
+	defaultVersion      = "dev"
 	defaultSSEKeepalive = 15 * time.Second
 )
 

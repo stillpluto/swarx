@@ -94,6 +94,9 @@ func newPiDriverFromACPOptions(opts ...ACPDriverOption) *PiDriver {
 	if probe.lookPath != nil {
 		piOpts = append(piOpts, WithPiLookPath(probe.lookPath))
 	}
+	if probe.transportFactory != nil {
+		piOpts = append(piOpts, WithPiTransportFactory(probe.transportFactory))
+	}
 	return NewPiDriver(piOpts...)
 }
 

@@ -19,19 +19,30 @@ else
 fi
 
 BUILD_ID=""
+VERSION="dev"
 if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  DIRTY=$(git -C "$ROOT" status --porcelain 2>/dev/null || true)
   REV=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)
   if [ -n "$REV" ]; then
     BUILD_ID="$REV"
-    if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]; then
+    if [ -n "$DIRTY" ]; then
       BUILD_ID="${BUILD_ID}-dirty"
+    fi
+  fi
+  EXACT_TAG=$(git -C "$ROOT" describe --tags --exact-match HEAD 2>/dev/null || true)
+  if [ -n "$EXACT_TAG" ] && [ -z "$DIRTY" ]; then
+    VERSION="${EXACT_TAG#v}"
+  else
+    BASE_TAG=$(git -C "$ROOT" describe --tags --abbrev=0 2>/dev/null || true)
+    if [ -n "$BASE_TAG" ]; then
+      VERSION="${BASE_TAG#v}-dev"
     fi
   fi
 fi
 if [ -z "$BUILD_ID" ]; then
   BUILD_ID=$(date -u +%Y%m%d%H%M%S)
 fi
-LDFLAGS="-X github.com/stillpluto/swarx/internal/buildinfo.BuildID=$BUILD_ID"
+LDFLAGS="-X main.Version=$VERSION -X github.com/stillpluto/swarx/internal/buildinfo.BuildID=$BUILD_ID"
 
 echo "正在构建并安装 Swarx…"
 (cd "$ROOT" && CGO_ENABLED=0 go install -ldflags "$LDFLAGS" ./cmd/swarx)
