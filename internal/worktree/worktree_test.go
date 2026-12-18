@@ -499,7 +499,7 @@ func TestPrepareRoundIsolationAndPrune(t *testing.T) {
 	h2 := mustPrepare(t, mgr, PrepareOptions{
 		TaskID: "task-reopen", Round: 2, WorkerID: "w-r2", WorkerName: "fixer", Mode: protocol.WorktreeOn,
 	})
-	if h2.BranchName != "swarm/task-reopen/r2/fixer" {
+	if h2.BranchName != "swarm-r2/task-reopen/fixer" {
 		t.Fatalf("unexpected round 2 branch %q", h2.BranchName)
 	}
 	if h2.Path == h1.Path {
@@ -544,22 +544,22 @@ func TestCleanupPrunesOnlyEmptyWorktreeParents(t *testing.T) {
 	h2 := mustPrepare(t, mgr, PrepareOptions{
 		TaskID: "task-prune", Round: 2, WorkerID: "w-2", WorkerName: "beta", Mode: protocol.WorktreeOn,
 	})
-	roundDir := filepath.Dir(h1.Path)
-	taskDir := filepath.Dir(roundDir)
+	taskDir := filepath.Dir(h1.Path)
+	roundDir := filepath.Dir(taskDir)
 
 	// Cleaning up one sibling must preserve non-empty parent dirs.
 	testutil.NoError(t, mgr.Cleanup(ctx, h1, CleanupOptions{ExplicitDiscard: true}), "cleanup alpha")
-	if _, err := os.Stat(roundDir); err != nil {
-		t.Fatalf("expected non-empty round dir to remain: %v", err)
+	if _, err := os.Stat(taskDir); err != nil {
+		t.Fatalf("expected non-empty task dir to remain: %v", err)
 	}
 
-	// Cleaning up the last sibling prunes empty round and task dirs, keeping worktreeRoot.
+	// Cleaning up the last sibling prunes empty task and round dirs, keeping worktreeRoot.
 	testutil.NoError(t, mgr.Cleanup(ctx, h2, CleanupOptions{ExplicitDiscard: true}), "cleanup beta")
-	if _, err := os.Stat(roundDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected empty round dir to be pruned, stat err=%v", err)
-	}
 	if _, err := os.Stat(taskDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected empty task dir to be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(roundDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty round dir to be pruned, stat err=%v", err)
 	}
 	if _, err := os.Stat(mgr.worktreeRoot); err != nil {
 		t.Fatalf("expected worktreeRoot to remain intact: %v", err)
@@ -579,5 +579,21 @@ func TestTruncateSummaryPreservesUTF8(t *testing.T) {
 	}
 	if got := truncateSummary(input, len(input)); got != input {
 		t.Fatalf("expected exact-length string to remain intact, got %q", got)
+	}
+}
+
+func TestPrepareRoundNameDoesNotCollideWithRound2Prefix(t *testing.T) {
+	_, mgr := initTempRepo(t)
+	h1 := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task", Round: 1, WorkerID: "one", WorkerName: "r2", Mode: protocol.WorktreeOn,
+	})
+	h2 := mustPrepare(t, mgr, PrepareOptions{
+		TaskID: "task", Round: 2, WorkerID: "two", WorkerName: "fixer", Mode: protocol.WorktreeOn,
+	})
+	if h1.BranchName != "swarm/task/r2" || h2.BranchName != "swarm-r2/task/fixer" {
+		t.Fatalf("unexpected branches: r1=%q r2=%q", h1.BranchName, h2.BranchName)
+	}
+	if h1.Path == h2.Path || strings.HasPrefix(h2.Path, h1.Path+string(filepath.Separator)) {
+		t.Fatalf("round 2 path %q nested inside or collided with round 1 path %q", h2.Path, h1.Path)
 	}
 }

@@ -10,6 +10,8 @@ import (
 
 func configureProcessGroup(_ *exec.Cmd) {}
 
+func processGroupAlive(_ int) bool { return false }
+
 func signalProcessGroup(p *os.Process, sig syscall.Signal) error {
 	if p == nil {
 		return nil

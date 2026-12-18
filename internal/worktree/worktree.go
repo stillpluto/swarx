@@ -194,7 +194,10 @@ func branchName(taskID string, round int, workerName string) string {
 	taskSeg := sanitizeRefSegment(taskID, "task")
 	workerSeg := sanitizeRefSegment(workerName, "worker")
 	if round > 1 {
-		return fmt.Sprintf("swarm/%s/r%d/%s", taskSeg, round, workerSeg)
+		// Use a distinct top-level ref prefix (`swarm-r<round>/...`) so a
+		// round-1 worker named `r2` (`swarm/<task>/r2`) can never cause a Git
+		// ref directory/file collision with round-2 branches.
+		return fmt.Sprintf("swarm-r%d/%s/%s", round, taskSeg, workerSeg)
 	}
 	return fmt.Sprintf("swarm/%s/%s", taskSeg, workerSeg)
 }
@@ -202,10 +205,7 @@ func branchName(taskID string, round int, workerName string) string {
 func worktreePath(worktreeRoot, taskID string, round int, workerName string) string {
 	taskSeg := sanitizeRefSegment(taskID, "task")
 	workerSeg := sanitizeRefSegment(workerName, "worker")
-	if round > 1 {
-		return filepath.Join(worktreeRoot, taskSeg, fmt.Sprintf("r%d", round), workerSeg)
-	}
-	return filepath.Join(worktreeRoot, taskSeg, workerSeg)
+	return filepath.Join(worktreeRoot, fmt.Sprintf("r%d", max(round, 1)), taskSeg, workerSeg)
 }
 
 // MainHeadSHA returns the current HEAD commit SHA of the main repository.

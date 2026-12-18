@@ -81,29 +81,46 @@ func (r *Registry) Resolve(nameOrAlias string) (Driver, error) {
 type ClientPool struct {
 	registry *Registry
 
-	mu       sync.RWMutex
-	sessions map[string]*pooledSession
-	opening  map[string]chan struct{}
-	closeGen uint64
-	closeCh  chan struct{}
-	inFlight sync.WaitGroup
+	mu         sync.RWMutex
+	sessions   map[string]*pooledSession
+	opening    map[string]chan struct{}
+	closing    map[*pooledSession]chan struct{}
+	closingAll int
+	closeGen   uint64
+	closeCh    chan struct{}
+	inFlight   sync.WaitGroup
 }
 
 type pooledSession struct {
 	Session
-	pool     *ClientPool
-	workerID string
-	once     sync.Once
-	closedCh chan struct{}
+	pool      *ClientPool
+	workerID  string
+	closeOnce sync.Once
+	closeErr  error
+	closedCh  chan struct{}
 }
 
 func (s *pooledSession) Close() error {
-	err := s.Session.Close()
-	s.once.Do(func() {
+	s.closeOnce.Do(func() {
+		done := make(chan struct{})
+		s.pool.mu.Lock()
+		if s.pool.sessions[s.workerID] == s {
+			delete(s.pool.sessions, s.workerID)
+		}
+		s.pool.closing[s] = done
+		s.pool.mu.Unlock()
+
+		defer func() {
+			s.pool.mu.Lock()
+			delete(s.pool.closing, s)
+			close(done)
+			s.pool.mu.Unlock()
+		}()
+
+		s.closeErr = s.Session.Close()
 		close(s.closedCh)
-		s.pool.release(s.workerID, s)
 	})
-	return err
+	return s.closeErr
 }
 
 // NewClientPool creates a ClientPool backed by registry (or NewDefaultRegistry
@@ -116,6 +133,7 @@ func NewClientPool(registry *Registry) *ClientPool {
 		registry: registry,
 		sessions: make(map[string]*pooledSession),
 		opening:  make(map[string]chan struct{}),
+		closing:  make(map[*pooledSession]chan struct{}),
 		closeCh:  make(chan struct{}),
 	}
 }
@@ -123,18 +141,10 @@ func NewClientPool(registry *Registry) *ClientPool {
 // Registry returns the pool's driver Registry.
 func (p *ClientPool) Registry() *Registry { return p.registry }
 
-func (p *ClientPool) release(workerID string, target *pooledSession) {
-	p.mu.Lock()
-	if p.sessions[workerID] == target {
-		delete(p.sessions, workerID)
-	}
-	p.mu.Unlock()
-}
-
 // Open starts (or resumes via spec.ResumeSessionID) a Session for spec.WorkerID
 // using the named driver. Concurrent opens for the same WorkerID are
-// serialized, and if a prior session exists it is closed cleanly before
-// returning the new one.
+// serialized, opens during CloseAll are rejected, and if a prior session exists
+// it is closed cleanly before returning the new one.
 func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSpec) (Session, error) {
 	workerID := strings.TrimSpace(spec.WorkerID)
 	if workerID == "" {
@@ -154,6 +164,10 @@ func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSp
 	)
 	for {
 		p.mu.Lock()
+		if p.closingAll > 0 {
+			p.mu.Unlock()
+			return nil, protocol.WrapError(protocol.ErrConflict, "client pool is closing", context.Canceled)
+		}
 		if wait, busy := p.opening[workerID]; busy {
 			curClose := p.closeCh
 			p.mu.Unlock()
@@ -206,7 +220,7 @@ func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSp
 	}
 
 	p.mu.Lock()
-	if p.closeGen != gen {
+	if p.closingAll > 0 || p.closeGen != gen {
 		p.mu.Unlock()
 		_ = sess.Close()
 		return nil, protocol.WrapError(protocol.ErrConflict, "client pool closed during session open", context.Canceled)
@@ -219,7 +233,10 @@ func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSp
 		go func() {
 			select {
 			case <-done:
-				p.release(workerID, ps)
+				// The underlying transport ended (e.g. peer closed stdout while
+				// keeping the process alive). Close the session to reap its
+				// subprocess before removing it from pool ownership.
+				_ = ps.Close()
 			case <-ps.closedCh:
 			}
 		}()
@@ -231,19 +248,31 @@ func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSp
 	return ps, nil
 }
 
-// CloseAll closes all active Sessions in the pool and cancels/waits for any
-// in-flight Open calls so no subprocesses survive shutdown.
+// CloseAll closes all active Sessions in the pool, rejects new Open calls until
+// shutdown finishes, and waits for all in-flight opens and background closes so
+// no subprocesses survive shutdown.
 func (p *ClientPool) CloseAll() error {
 	p.mu.Lock()
+	p.closingAll++
 	p.closeGen++
-	close(p.closeCh)
-	p.closeCh = make(chan struct{})
+	if p.closingAll == 1 {
+		close(p.closeCh)
+	}
 	all := make([]*pooledSession, 0, len(p.sessions))
 	for _, s := range p.sessions {
 		all = append(all, s)
 	}
 	clear(p.sessions)
 	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.closingAll--
+		if p.closingAll == 0 {
+			p.closeCh = make(chan struct{})
+		}
+		p.mu.Unlock()
+	}()
 
 	var errs []error
 	for _, s := range all {
@@ -252,5 +281,23 @@ func (p *ClientPool) CloseAll() error {
 		}
 	}
 	p.inFlight.Wait()
+
+	// Wait for any background closes (e.g. triggered by <-sess.Done()) so
+	// CloseAll never returns while a subprocess is still being terminated.
+	for {
+		p.mu.RLock()
+		if len(p.closing) == 0 {
+			p.mu.RUnlock()
+			break
+		}
+		waits := make([]chan struct{}, 0, len(p.closing))
+		for _, ch := range p.closing {
+			waits = append(waits, ch)
+		}
+		p.mu.RUnlock()
+		for _, ch := range waits {
+			<-ch
+		}
+	}
 	return errors.Join(errs...)
 }

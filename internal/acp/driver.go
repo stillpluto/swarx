@@ -28,6 +28,7 @@ const (
 	defaultCancelDrain    = 500 * time.Millisecond
 	defaultGraceTimeout   = 500 * time.Millisecond
 	defaultTermTimeout    = 1 * time.Second
+	defaultExitReapTerm   = 100 * time.Millisecond
 	defaultKillWait       = 2 * time.Second
 	defaultStderrDrain    = 50 * time.Millisecond
 	defaultCloseDoneLimit = 2 * time.Second
@@ -245,6 +246,7 @@ type ACPSession struct {
 	turnBuf         *strings.Builder
 	permissionCalls map[string]NormalizedToolCall
 	permSeq         atomic.Uint64
+	turnDesynced    atomic.Bool
 
 	workerReady        atomic.Bool
 	openCodeMCPServer  string
@@ -269,6 +271,9 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 	s.promptMu.Lock()
 	defer s.promptMu.Unlock()
 
+	if s.turnDesynced.Load() {
+		return PromptResult{}, protocol.NewError(protocol.ErrConflict, "ACP session lost turn synchronization after an unsettled cancel; reopen session before sending another prompt")
+	}
 	if err := ctx.Err(); err != nil {
 		return PromptResult{}, s.classifyErr(err)
 	}
@@ -323,7 +328,13 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 		select {
 		case <-resCh:
 		case <-drainTimer.C:
+			// The peer did not settle the cancelled prompt in time. Because ACP
+			// session/update notifications carry no turn ID, continuing on the
+			// same session risks mixing late chunks into the next turn. Fail
+			// closed and tear down the desynchronized session.
+			s.turnDesynced.Store(true)
 			rpcCancel()
+			_ = s.Close()
 		case <-s.done:
 			rpcCancel()
 		}
@@ -795,6 +806,7 @@ type processTransport struct {
 	closeOnce    sync.Once
 	graceTimeout time.Duration
 	termTimeout  time.Duration
+	exitReapTerm time.Duration
 	killWait     time.Duration
 	stderrDrain  time.Duration
 }
@@ -861,6 +873,7 @@ func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]
 		stderrDone:   make(chan struct{}),
 		graceTimeout: defaultGraceTimeout,
 		termTimeout:  defaultTermTimeout,
+		exitReapTerm: defaultExitReapTerm,
 		killWait:     defaultKillWait,
 		stderrDrain:  defaultStderrDrain,
 	}
@@ -869,9 +882,18 @@ func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]
 		_, _ = io.Copy(stderrBuf, stderrR)
 		_ = stderrR.Close()
 	}()
+	exitReapTerm := pt.exitReapTerm
+	killWait := pt.killWait
 	go func() {
 		_ = cmd.Wait()
 		close(pt.waitDone)
+		// If the direct child exited while leaving descendants in its process
+		// group (which may still hold inherited stdout/stderr pipe write FDs),
+		// reap the process group so readers receive EOF promptly without
+		// truncating buffered output from the exited child.
+		if cmd.Process != nil && processGroupAlive(cmd.Process.Pid) {
+			reapProcessGroup(cmd.Process, exitReapTerm, killWait)
+		}
 	}()
 	return pt, nil
 }
@@ -899,22 +921,64 @@ func waitSignal(done <-chan struct{}, limit time.Duration) bool {
 	}
 }
 
+func waitProcessGroupGone(pid int, limit time.Duration) bool {
+	if !processGroupAlive(pid) {
+		return true
+	}
+	if limit <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(limit)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if !processGroupAlive(pid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return !processGroupAlive(pid)
+		}
+		<-ticker.C
+	}
+}
+
+func reapProcessGroup(proc *os.Process, termLimit, killLimit time.Duration) {
+	if proc == nil || proc.Pid <= 0 || !processGroupAlive(proc.Pid) {
+		return
+	}
+	_ = signalProcessGroup(proc, syscall.SIGTERM)
+	if waitProcessGroupGone(proc.Pid, termLimit) {
+		return
+	}
+	_ = killProcessGroup(proc)
+	_ = waitProcessGroupGone(proc.Pid, killLimit)
+}
+
 func (p *processTransport) Close() error {
 	p.closeOnce.Do(func() {
 		_ = p.stdin.Close()
+		var termSentAt time.Time
 		if !waitSignal(p.waitDone, p.graceTimeout) && p.cmd.Process != nil {
+			termSentAt = time.Now()
 			_ = signalProcessGroup(p.cmd.Process, syscall.SIGTERM)
 			if !waitSignal(p.waitDone, p.termTimeout) {
 				_ = killProcessGroup(p.cmd.Process)
 				_ = waitSignal(p.waitDone, p.killWait)
 			}
-		} else if p.cmd.Process != nil {
-			// Ensure any lingering grandchildren in the child's process group
-			// are also terminated after the direct child exits.
-			_ = signalProcessGroup(p.cmd.Process, syscall.SIGTERM)
-			if !waitSignal(p.stderrDone, p.stderrDrain) {
-				_ = killProcessGroup(p.cmd.Process)
+		}
+
+		// waitDone only proves the direct child exited; grandchildren in the
+		// same process group (including those ignoring SIGTERM) may still be
+		// alive. Verify the entire process group is gone before returning.
+		if p.cmd.Process != nil && processGroupAlive(p.cmd.Process.Pid) {
+			rem := p.termTimeout
+			if !termSentAt.IsZero() {
+				rem -= time.Since(termSentAt)
+				if rem < 0 {
+					rem = 0
+				}
 			}
+			reapProcessGroup(p.cmd.Process, rem, p.killWait)
 		}
 
 		// Always close local read ends so stderr/stdout reader goroutines

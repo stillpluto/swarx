@@ -40,7 +40,6 @@ while IFS= read -r _; do :; done
 	}
 	pt.graceTimeout = 50 * time.Millisecond
 	pt.termTimeout = 200 * time.Millisecond
-	pt.killWait = 1 * time.Second
 	pt.stderrDrain = 50 * time.Millisecond
 
 	line, err := bufio.NewReader(pt.Stdout()).ReadString('\n')
@@ -463,5 +462,270 @@ func TestNewDefaultRegistryForwardsTransportFactoryToPi(t *testing.T) {
 	_, err = drv.Open(t.Context(), SessionSpec{Cwd: t.TempDir()})
 	if err == nil || !called.Load() {
 		t.Fatalf("expected PiDriver from NewDefaultRegistry to use WithTransportFactory (called=%v, err=%v)", called.Load(), err)
+	}
+}
+
+func TestProcessTransportCloseKillsTermIgnoringGrandchild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group test")
+	}
+	pt, err := startProcessTransport(CommandSpec{
+		Binary: "/bin/sh",
+		Args:   []string{"-c", `/bin/sh -c 'trap "" TERM; echo $$; exec sleep 12' & exec sleep 12`},
+	}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("startProcessTransport: %v", err)
+	}
+	pt.graceTimeout = 50 * time.Millisecond
+	pt.termTimeout = 200 * time.Millisecond
+	defer pt.Close()
+
+	line, err := bufio.NewReader(pt.Stdout()).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read grandchild pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid pid %q", line)
+	}
+	defer syscall.Kill(pid, syscall.SIGKILL)
+
+	if err := pt.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-pt.waitDone:
+	default:
+		t.Fatal("parent still alive after Close")
+	}
+	select {
+	case <-pt.stderrDone:
+	default:
+		t.Fatal("stderr still draining after Close")
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("TERM-ignoring grandchild pid %d survived Close (kill(0) err=%v)", pid, err)
+	}
+}
+
+func openShellACPChild(t *testing.T, body string) (*ClientPool, Session, *processTransport) {
+	t.Helper()
+	var pt *processTransport
+	d := NewACPDriver(NewAntigravityAdapter(AntigravityOptions{}), WithTransportFactory(func(_ context.Context, s SessionSpec) (Transport, error) {
+		var err error
+		pt, err = startProcessTransport(CommandSpec{Binary: "/bin/sh", Args: []string{"-c", `
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"review"}}'
+read -r prompt
+` + body}}, s.Cwd, nil)
+		return pt, err
+	}))
+	reg := NewRegistry()
+	if err := reg.Register(d); err != nil {
+		t.Fatal(err)
+	}
+	p := NewClientPool(reg)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	sess, err := p.Open(ctx, d.Name(), SessionSpec{Cwd: t.TempDir(), WorkerID: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.CloseAll() })
+	return p, sess, pt
+}
+
+func TestProcessTransportExitReapsInheritedStdoutGrandchild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group test")
+	}
+	_, sess, pt := openShellACPChild(t, "sleep 9 2>/dev/null &\nexit 0")
+	result := make(chan error, 1)
+	go func() {
+		_, err := sess.Prompt(t.Context(), "first")
+		result <- err
+	}()
+	select {
+	case <-pt.waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("parent did not exit")
+	}
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected error after ACP process exited")
+		}
+	case <-time.After(600 * time.Millisecond):
+		t.Fatal("ACP process exited, but Prompt stayed blocked on stdout inherited by grandchild")
+	}
+}
+
+func TestClientPoolDoneClosesLiveSubprocess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group test")
+	}
+	p, sess, pt := openShellACPChild(t, "exec 1>&-; exec sleep 9")
+	if _, err := sess.Prompt(t.Context(), "first"); err == nil {
+		t.Fatal("expected EOF error when child closed stdout")
+	}
+	select {
+	case <-sess.Done():
+	case <-time.After(time.Second):
+		t.Fatal("session did not report Done")
+	}
+	if err := p.CloseAll(); err != nil {
+		t.Fatalf("CloseAll: %v", err)
+	}
+	select {
+	case <-pt.waitDone:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("child process survived after stdout EOF and CloseAll")
+	}
+}
+
+func TestClientPoolDoneClosesUnderlyingSession(t *testing.T) {
+	p := NewClientPool(NewRegistry())
+	active := newStubPoolSession("active")
+	_ = p.registry.Register(&stubPoolDriver{name: "stub", open: func(_ context.Context, _ SessionSpec) (Session, error) {
+		return active, nil
+	}})
+	if _, err := p.Open(t.Context(), "stub", SessionSpec{WorkerID: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	active.closeOnce.Do(func() { close(active.done) })
+	if err := p.CloseAll(); err != nil {
+		t.Fatal(err)
+	}
+	if active.closeCnt.Load() == 0 {
+		t.Fatal("transport Done followed by CloseAll never closed the underlying session")
+	}
+}
+
+func TestClientPoolRejectsOpenDuringCloseAll(t *testing.T) {
+	p := NewClientPool(NewRegistry())
+	closing := make(chan struct{})
+	release := make(chan struct{})
+	active := newStubPoolSession("active")
+	active.onClose = func() {
+		close(closing)
+		<-release
+	}
+	late := newStubPoolSession("new")
+	_ = p.registry.Register(&stubPoolDriver{name: "stub", open: func(_ context.Context, s SessionSpec) (Session, error) {
+		if s.WorkerID == "old" {
+			return active, nil
+		}
+		return late, nil
+	}})
+	if _, err := p.Open(t.Context(), "stub", SessionSpec{WorkerID: "old"}); err != nil {
+		t.Fatal(err)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- p.CloseAll() }()
+	<-closing
+
+	_, openErr := p.Open(t.Context(), "stub", SessionSpec{WorkerID: "new"})
+	close(release)
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	if openErr == nil {
+		t.Fatal("expected Open during active CloseAll to be rejected")
+	}
+	p.mu.RLock()
+	remaining := len(p.sessions)
+	p.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 live sessions after CloseAll, got %d", remaining)
+	}
+}
+
+type slowCancelFakeAgent struct {
+	cancelDrainFakeAgent
+	releaseFirst chan struct{}
+}
+
+func (a *slowCancelFakeAgent) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.PromptResponse, error) {
+	a.mu.Lock()
+	a.promptCount++
+	turn := a.promptCount
+	conn := a.conn
+	a.mu.Unlock()
+	if turn == 1 {
+		close(a.firstStarted)
+		<-a.cancelSeen
+		<-a.releaseFirst
+		_ = conn.SessionUpdate(context.Background(), sdk.SessionNotification{
+			SessionId: params.SessionId,
+			Update:    sdk.UpdateAgentMessageText("STALE-CHUNK"),
+		})
+		return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+	}
+	_ = conn.SessionUpdate(ctx, sdk.SessionNotification{
+		SessionId: params.SessionId,
+		Update:    sdk.UpdateAgentMessageText("FRESH-TURN"),
+	})
+	return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+}
+
+func TestACPSessionSlowCancelFailsClosedWithoutMixingTurns(t *testing.T) {
+	agent := &slowCancelFakeAgent{
+		cancelDrainFakeAgent: cancelDrainFakeAgent{
+			firstStarted: make(chan struct{}),
+			cancelSeen:   make(chan struct{}),
+		},
+		releaseFirst: make(chan struct{}),
+	}
+	defer close(agent.releaseFirst)
+
+	driver := NewACPDriver(NewAntigravityAdapter(AntigravityOptions{}), WithTransportFactory(func(_ context.Context, _ SessionSpec) (Transport, error) {
+		c2aR, c2aW := io.Pipe()
+		a2cR, a2cW := io.Pipe()
+		agent.conn = sdk.NewAgentSideConnection(agent, a2cW, c2aR)
+		var once sync.Once
+		return &pipeTransport{
+			stdin:  c2aW,
+			stdout: a2cR,
+			close: func() {
+				once.Do(func() {
+					_ = c2aW.Close()
+					_ = a2cW.Close()
+					_ = a2cR.Close()
+					_ = c2aR.Close()
+				})
+			},
+		}, nil
+	}))
+
+	sess, err := driver.Open(t.Context(), SessionSpec{WorkerID: "w-slow", Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+	defer sess.Close()
+
+	turn1Ctx, cancelTurn1 := context.WithCancel(t.Context())
+	turn1Done := make(chan error, 1)
+	go func() {
+		_, err := sess.Prompt(turn1Ctx, "first")
+		turn1Done <- err
+	}()
+	<-agent.firstStarted
+	cancelTurn1()
+
+	if err := <-turn1Done; err == nil {
+		t.Fatal("expected cancelled first prompt to return error")
+	}
+
+	// Because the first cancelled turn never settled in time, reusing the same
+	// session must fail closed rather than mixing stale chunks into turn 2.
+	res, err := sess.Prompt(t.Context(), "second")
+	if err == nil {
+		t.Fatalf("expected desynchronized session to reject second prompt, got output %q", res.Text)
+	}
+	if strings.Contains(res.Text, "STALE-CHUNK") {
+		t.Fatalf("stale chunk leaked into second prompt output: %q", res.Text)
 	}
 }
