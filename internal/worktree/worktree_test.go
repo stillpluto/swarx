@@ -720,8 +720,9 @@ func TestSharedTreeRejectsUnmergedIndex(t *testing.T) {
 	writeFile(t, repo, "exporter.go", "package csvexport\n// two\n")
 	mustGit(t, repo, "add", "exporter.go")
 	mustGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "main")
-	if _, err := runGit(ctx, repo, "merge", worker.HeadSHA); err == nil {
-		t.Fatal("fixture must create an unmerged Git index")
+	_, mergeErr := runGit(ctx, repo, "-c", "user.name=Test", "-c", "user.email=test@local", "merge", worker.HeadSHA)
+	if !gitExited(mergeErr, 1) || strings.TrimSpace(mustGit(t, repo, "ls-files", "--unmerged", "--", "exporter.go")) == "" {
+		t.Fatalf("fixture must leave exporter.go unmerged, got %v", mergeErr)
 	}
 	before, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
 	testutil.NoError(t, err)
