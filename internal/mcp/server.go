@@ -32,29 +32,22 @@ func (m Mode) Valid() bool { return m == ModeLead || m == ModeWorker }
 // Backend defines the swarxd operations required by the MCP server.
 // *client.Client directly implements Backend.
 type Backend interface {
-	Health(ctx context.Context) (*protocol.HealthResponse, error)
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
 	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
 	SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error)
 	Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error)
-	Inbox(ctx context.Context, taskID, memberID string) (*protocol.InboxResponse, error)
 	PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error)
-	Thread(ctx context.Context, taskID string, req protocol.ThreadRequest) (*protocol.ThreadResponse, error)
-	Reply(ctx context.Context, taskID string, req protocol.ReplyRequest) (*protocol.PostMessageResponse, error)
-	ApprovePermission(ctx context.Context, taskID, permID string, req protocol.ApprovePermissionRequest) (*protocol.ApprovePermissionResponse, error)
 	Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error)
 	StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (*protocol.WorkerActionResponse, error)
 	RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (*protocol.WorkerActionResponse, error)
 	SwitchProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (*protocol.WorkerActionResponse, error)
 	CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (*protocol.Task, error)
-	ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (*protocol.TaskSnapshot, error)
 
 	// Worker-scoped operations.
 	SearchContext(ctx context.Context, taskID string, req protocol.SearchContextRequest) (*protocol.SearchContextResponse, error)
-	SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (*protocol.SubmitVerifyResponse, error)
-	IntegrationSnapshot(ctx context.Context, taskID string, req protocol.IntegrationSnapshotRequest) (*protocol.PostMessageResponse, error)
-	ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error)
+	Submit(ctx context.Context, taskID string, req protocol.SubmitRequest) (*protocol.SubmitResponse, error)
+	Verdict(ctx context.Context, taskID string, req protocol.VerdictRequest) (*protocol.VerdictResponse, error)
 	AskLead(ctx context.Context, taskID string, req protocol.AskLeadRequest) (*protocol.PostMessageResponse, error)
 	ListBoard(ctx context.Context, taskID string, opts client.ListBoardOptions) (*protocol.ListBoardResponse, error)
 	Diff(ctx context.Context, taskID string, opts client.DiffOptions) (*protocol.DiffResponse, error)
@@ -74,10 +67,6 @@ type Config struct {
 	ServerName           string
 	ServerVersion        string
 	Stderr               io.Writer
-	// ViewMode controls how a successful create or reopen presents its task.
-	ViewMode string
-	// OpenView presents views outside MCP Apps. A nil callback leaves them unopened.
-	OpenView func(ctx context.Context, taskID, mode string) *protocol.TaskView
 }
 
 type registeredTool struct {
@@ -95,10 +84,6 @@ type Server struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]context.CancelFunc
-
-	taskViewMu sync.Mutex
-	appHost    appHost
-	taskViews  map[string]string // opaque app view ID to task ID, scoped to this MCP connection
 }
 
 // NewServer constructs an MCP Server bound strictly to either ModeLead or ModeWorker.
@@ -111,6 +96,9 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 	}
 	if !cfg.Mode.Valid() {
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid mcp mode %q (want lead or worker)", cfg.Mode)
+	}
+	if cfg.Mode == ModeLead && (strings.TrimSpace(cfg.WorkerToken) != "" || strings.TrimSpace(cfg.WorkerID) != "") {
+		return nil, protocol.NewError(protocol.ErrForbidden, "worker credentials cannot be used to start a lead MCP server")
 	}
 	if cfg.Mode == ModeWorker {
 		if strings.TrimSpace(cfg.TaskID) == "" {
@@ -140,7 +128,6 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 	switch cfg.Mode {
 	case ModeLead:
 		s.registerLeadTools()
-		s.registerTaskViewReadTool()
 	case ModeWorker:
 		s.registerWorkerTools()
 	}
@@ -149,17 +136,9 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 
 // Tools returns a copy of the tools exposed in the server's active mode.
 func (s *Server) Tools() []Tool {
-	host := s.taskViewHost()
 	out := make([]Tool, 0, len(s.tools))
 	for _, registered := range s.tools {
-		tool := registered.Tool
-		if tool.Name == taskViewReadTool && host == appUnavailable {
-			continue
-		}
-		if host != appUnavailable && (tool.Name == "swarm_team" || tool.Name == "swarm_create_task" || tool.Name == "swarm_reopen") {
-			tool.Meta = taskViewToolMeta(host)
-		}
-		out = append(out, tool)
+		out = append(out, registered.Tool)
 	}
 	return out
 }
@@ -330,8 +309,7 @@ func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
 		return okResponse(req.ID, InitializeResult{
 			ProtocolVersion: version,
 			Capabilities: ServerCapabilities{
-				Tools:     &ToolsCapability{ListChanged: false},
-				Resources: s.initializeTaskView(params),
+				Tools: &ToolsCapability{ListChanged: false},
 			},
 			ServerInfo: Implementation{Name: s.cfg.ServerName, Version: s.cfg.ServerVersion},
 		}), true
@@ -344,9 +322,6 @@ func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
 
 	case "tools/call":
 		return s.handleToolCall(ctx, req.ID, req.Params), true
-
-	case "resources/list", "resources/read":
-		return s.taskViewResource(req.ID, req.Method, req.Params), true
 
 	default:
 		if strings.HasPrefix(req.Method, "notifications/") {
@@ -378,7 +353,7 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 	}
 
 	index := slices.IndexFunc(s.tools, func(tool registeredTool) bool { return tool.Name == name })
-	if index < 0 || (name == taskViewReadTool && s.taskViewHost() == appUnavailable) {
+	if index < 0 {
 		return errorResponse(id, CodeMethodNotFound, fmt.Sprintf("unknown tool %q in %s mode", name, s.cfg.Mode), nil)
 	}
 
@@ -403,9 +378,6 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		}
 		return okResponse(id, toolErrorResult(err))
 	}
-	if response, ok := result.(CallToolResult); ok {
-		return okResponse(id, response)
-	}
 	return okResponse(id, toolJSONResult(result))
 }
 
@@ -421,10 +393,10 @@ func (e *forbiddenError) Error() string { return e.msg }
 
 func (s *Server) checkWorkerIdentitySpoof(id json.RawMessage, toolName string, args json.RawMessage) (Response, bool) {
 	var probe struct {
-		TaskID     string `json:"task_id"`
-		WorkerID   string `json:"worker_id"`
-		AuthorID   string `json:"author_id"`
-		VerifierID string `json:"verifier_id"`
+		TaskID   string `json:"task_id"`
+		WorkerID string `json:"worker_id"`
+		AuthorID string `json:"author_id"`
+		ActorID  string `json:"actor_id"`
 	}
 	if err := json.Unmarshal(args, &probe); err != nil {
 		return Response{}, false // let tool handler return validation error
@@ -433,9 +405,9 @@ func (s *Server) checkWorkerIdentitySpoof(id json.RawMessage, toolName string, a
 		return s.forbiddenTool(id, toolName, fmt.Sprintf("forbidden: worker is bound to task %q, cannot access task %q", s.cfg.TaskID, probe.TaskID)), true
 	}
 	for field, val := range map[string]string{
-		"worker_id":   probe.WorkerID,
-		"author_id":   probe.AuthorID,
-		"verifier_id": probe.VerifierID,
+		"worker_id": probe.WorkerID,
+		"author_id": probe.AuthorID,
+		"actor_id":  probe.ActorID,
 	} {
 		if val != "" && val != s.cfg.WorkerID {
 			return s.forbiddenTool(id, toolName, fmt.Sprintf("forbidden: worker is bound to %q, cannot spoof %s=%q", s.cfg.WorkerID, field, val)), true

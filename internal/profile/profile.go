@@ -47,7 +47,6 @@ type DriverCapability struct {
 	ACPArgs          []string
 	FallbackBinary   string
 	FallbackArgs     []string
-	DefaultCatalog   bool // explicitly authorized for discovery without a preset
 	SupportsThinking bool
 	ThinkingLevels   map[string]bool
 }
@@ -62,7 +61,6 @@ var knownDrivers = map[string]DriverCapability{
 		CLIBinary:        "agy",
 		ACPBinary:        "agy",
 		ACPArgs:          []string{"acp", "--stdio"},
-		DefaultCatalog:   true,
 		SupportsThinking: true,
 		ThinkingLevels:   defaultThinkingLevels,
 	},
@@ -70,7 +68,6 @@ var knownDrivers = map[string]DriverCapability{
 		Agent:            protocol.AgentCodex,
 		CLIBinary:        "codex",
 		ACPBinary:        "codex-acp",
-		DefaultCatalog:   true,
 		FallbackBinary:   "npx",
 		FallbackArgs:     []string{"-y", "--package=@agentclientprotocol/codex-acp", "--", "codex-acp"},
 		SupportsThinking: true,
@@ -81,7 +78,6 @@ var knownDrivers = map[string]DriverCapability{
 		CLIBinary:        "pi",
 		ACPBinary:        "pi",
 		ACPArgs:          []string{"--mode", "rpc"},
-		DefaultCatalog:   false,
 		SupportsThinking: true,
 		ThinkingLevels: map[string]bool{
 			"off": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
@@ -212,20 +208,14 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 
 	// 3) Synthesize default `self` profile matching foreground lead CLI with
 	// empty model/thinking so official CLI defaults are inherited automatically.
-	// Plain shell sessions ("shell") are interactive terminals rather than
-	// background drivers, and opt-in drivers (DefaultCatalog=false, e.g. pi or
-	// claude) are only synthesized when an explicit user profile already
-	// authorizes that agent.
-	if lead := NormalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
+	// All five built-in drivers are treated equally.
+	if lead := NormalizeAgent(opts.LeadAgent); knownDrivers[lead].Agent != "" {
 		if _, explicitSelf := defined["self"]; !explicitSelf {
-			spec, known := knownDrivers[lead]
-			if !known || spec.DefaultCatalog || hasAgent(defined, lead, true) {
-				defined["self"] = Profile{
-					ID:      "self",
-					Agent:   lead,
-					BestFor: fmt.Sprintf("Default profile matching foreground lead CLI (%s)", lead),
-					Source:  "synthesized",
-				}
+			defined["self"] = Profile{
+				ID:      "self",
+				Agent:   lead,
+				BestFor: fmt.Sprintf("Default profile matching foreground lead CLI (%s)", lead),
+				Source:  "synthesized",
 			}
 		}
 	}
@@ -235,14 +225,6 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 	for _, allow := range [][]string{repoAllow, taskAllow} {
 		if len(allow) > 0 {
 			maps.DeleteFunc(effective, func(id string, _ Profile) bool { return !slices.Contains(allow, id) })
-		}
-	}
-
-	// A synthesized profile for an opt-in driver needs an explicit profile
-	// that survived both allowlists.
-	if p := effective["self"]; p.Source == "synthesized" {
-		if spec, known := knownDrivers[p.Agent]; known && !spec.DefaultCatalog && !hasAgent(effective, p.Agent, true) {
-			delete(effective, "self")
 		}
 	}
 
@@ -262,35 +244,36 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 	return resolved, nil
 }
 
-func hasAgent(profiles map[string]Profile, agent string, explicit bool) bool {
-	for _, p := range profiles {
-		if p.Agent == agent && (!explicit || p.Source != "synthesized") {
+// AgentAuthorized reports whether the resolved profile set allows the driver.
+// All built-in drivers are authorized by default, subject to repo/task allowlists.
+func (r *ResolvedSet) AgentAuthorized(agent string) bool {
+	agent = NormalizeAgent(agent)
+	if _, known := knownDrivers[agent]; !known {
+		return false
+	}
+	if len(r.RepoAllowlist) == 0 && len(r.TaskAllowlist) == 0 {
+		return true
+	}
+	for _, p := range r.ByID {
+		if p.Agent == agent {
 			return true
 		}
 	}
 	return false
 }
 
-// AgentAuthorized reports whether the resolved profile set authorizes running
-// the driver. Opt-in drivers require an explicit profile within the allowlists.
-func (r *ResolvedSet) AgentAuthorized(agent string) bool {
-	norm := NormalizeAgent(agent)
-	spec, known := knownDrivers[norm]
-	if spec.DefaultCatalog && len(r.RepoAllowlist) == 0 && len(r.TaskAllowlist) == 0 {
-		return true
-	}
-	return hasAgent(r.ByID, norm, known && !spec.DefaultCatalog)
-}
-
-// CatalogDriverAllowed enforces runtime driver authorization and both allowlists
-// before discovery. A synthesized lead does not authorize a new executable.
+// CatalogDriverAllowed enforces both allowlists before scanning models. A
+// restricted preset that inherits defaults does not authorize listing every model.
 func (r *ResolvedSet) CatalogDriverAllowed(agent string) bool {
-	restricted := len(r.RepoAllowlist) > 0 || len(r.TaskAllowlist) > 0
-	if !restricted && knownDrivers[agent].DefaultCatalog {
+	agent = NormalizeAgent(agent)
+	if !r.AgentAuthorized(agent) {
+		return false
+	}
+	if len(r.RepoAllowlist) == 0 && len(r.TaskAllowlist) == 0 {
 		return true
 	}
 	for _, p := range r.ByID {
-		if p.Agent == agent && p.Source != "synthesized" && (!restricted || p.Model != "") {
+		if p.Agent == agent && p.Model != "" {
 			return true
 		}
 	}

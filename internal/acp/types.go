@@ -166,16 +166,15 @@ type PermissionPrompt struct {
 	Raw        sdk.RequestPermissionRequest `json:"-"`
 }
 
-// PermissionResolution carries the outcome chosen by the policy/approval layer.
+// PermissionResolution carries the immediate worker guard outcome.
 type PermissionResolution struct {
 	Outcome  PermissionOutcome `json:"outcome"`
 	OptionID string            `json:"option_id,omitempty"` // optional explicit option ID override
 	Reason   string            `json:"reason,omitempty"`
 }
 
-// PermissionHandler blocks until a permission decision is reached (either
-// immediately via policy engine / always_allow, or paused awaiting user /
-// delegated lead resolution).
+// PermissionHandler answers a tool permission request. Production handlers
+// decide synchronously without waiting on an external decision.
 type PermissionHandler func(ctx context.Context, req PermissionPrompt) (PermissionResolution, error)
 
 // EventType classifies streamed ACP session events.

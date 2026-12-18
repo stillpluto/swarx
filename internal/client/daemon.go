@@ -15,10 +15,10 @@ import (
 
 // EnsureDaemon checks whether swarxd is reachable on the configured Unix
 // socket; if not, it spawns the daemon in the background (when auto-start is
-// enabled) and polls /v1/health until ready or the start timeout expires.
+// enabled) and polls /v2/health until ready or the start timeout expires.
 func (c *Client) EnsureDaemon(ctx context.Context) error {
-	if c.probeHealth(ctx) == nil {
-		return nil
+	if err := c.probeHealth(ctx); err == nil || protocol.IsCode(err, protocol.ErrConflict) {
+		return err
 	}
 	if !c.autoStart {
 		return protocol.Errorf(protocol.ErrDaemonUnavailable, "swarxd is not running at %s", c.socketPath).WithRetryable(true)
@@ -28,8 +28,8 @@ func (c *Client) EnsureDaemon(ctx context.Context) error {
 	defer c.startMu.Unlock()
 
 	// Re-check after acquiring lock so concurrent callers do not double-spawn.
-	if c.probeHealth(ctx) == nil {
-		return nil
+	if err := c.probeHealth(ctx); err == nil || protocol.IsCode(err, protocol.ErrConflict) {
+		return err
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, c.startTimeout)
@@ -61,8 +61,8 @@ func (c *Client) waitUntilReady(ctx context.Context) error {
 
 	var lastErr error
 	for {
-		if err := c.probeHealth(ctx); err == nil {
-			return nil
+		if err := c.probeHealth(ctx); err == nil || protocol.IsCode(err, protocol.ErrConflict) {
+			return err
 		} else {
 			lastErr = err
 		}

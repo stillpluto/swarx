@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"net/url"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -12,50 +14,8 @@ import (
 	"time"
 
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/web/taskview"
 )
-
-// Only the foreground process knows which host tools or desktop are available.
-// Never launch a browser from the daemon or while processing a worker request.
-func (a *invocation) openTaskView(ctx context.Context, taskID, mode string) *protocol.TaskView {
-	if mode == "off" || os.Getenv("SWARX_WORKER_TOKEN") != "" {
-		return nil
-	}
-	// Opening a view is optional. In particular, do not turn a successful create
-	// into a retriable failure (which could create a second task).
-	viewCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	view, err := a.client().TaskView(viewCtx, taskID)
-	if err != nil {
-		warning := "Task view unavailable: " + err.Error()
-		if protocol.IsCode(err, protocol.ErrNotFound) {
-			warning = "Task or view endpoint not found. Check the task ID and daemon version with swarx doctor."
-		}
-		return &protocol.TaskView{Target: "link", Warning: warning}
-	}
-	u, err := url.Parse(view.URL)
-	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil {
-		return &protocol.TaskView{Target: "link", Warning: "The daemon returned an invalid local view URL."}
-	}
-	if mode == "panel" {
-		view.Target = "panel"
-		return view
-	}
-	if view.Target == "existing" && a.name != "view" {
-		return view
-	}
-	view.Target = "link"
-	if mode == "auto" && (os.Getenv("CI") != "" || os.Getenv("SSH_CONNECTION") != "" ||
-		(runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "")) {
-		view.Warning = "Automatic browser launch skipped in this session. Open the link on the daemon host."
-		return view
-	}
-	if err := openBrowser(view.URL); err != nil {
-		view.Warning = fmt.Sprintf("Could not open the browser (%v). Open the task link manually.", err)
-		return view
-	}
-	view.Target = "browser"
-	return view
-}
 
 func openBrowser(address string) error {
 	program := "xdg-open"
@@ -77,40 +37,43 @@ func openBrowser(address string) error {
 	}
 }
 
-func printView(w io.Writer, view *protocol.TaskView) {
-	if view == nil {
-		return
-	}
-	if view.URL != "" {
-		fmt.Fprintf(w, "Task view (%s): %s\n", view.Target, view.URL)
-	}
-	if view.Warning != "" {
-		fmt.Fprintln(w, view.Warning)
-	}
-}
-
+// The foreground command owns this loopback listener. Closing it stops observation.
 func (a *invocation) cmdView(ctx context.Context, args []string) int {
-	var taskID string
-	fs := a.taskFlagSet("view", &taskID)
-	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
+	fs := a.newFlagSet("view")
+	task := fs.String("task", "", "Task ID (required)")
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	if a.viewMode == "off" {
-		return a.failArg("task view is disabled; select --view panel or --view browser")
+	id := strings.TrimSpace(*task)
+	if fs.NArg() != 0 || id == "" || id == "." || id == ".." || strings.Contains(id, "/") {
+		return a.failArg("usage: swarx view --task ID")
 	}
-	view := a.openTaskView(ctx, taskID, a.viewMode)
-	if view == nil {
-		return a.fail(protocol.NewError(protocol.ErrForbidden, "task views require a foreground session"))
+	if os.Getenv("SWARX_WORKER_TOKEN") != "" || os.Getenv("SWARX_WORKER_ID") != "" {
+		return a.fail(protocol.NewError(protocol.ErrForbidden, "view requires a foreground session"))
 	}
-	if view.URL == "" {
-		return a.fail(protocol.NewError(protocol.ErrDaemonUnavailable, view.Warning))
+	cli := a.client()
+	if _, err := cli.GetTask(ctx, id); err != nil {
+		return a.fail(err)
 	}
-	return a.succeed(view, func(w io.Writer) { printView(w, view) })
-}
-
-func defaultViewMode() string {
-	if mode := strings.TrimSpace(os.Getenv("SWARX_VIEW")); mode != "" {
-		return mode
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return a.fail(err)
 	}
-	return "auto"
+	defer listener.Close()
+	host := listener.Addr().String()
+	server := &http.Server{Handler: taskview.NewHandler(host, id, cli), ReadHeaderTimeout: 5 * time.Second}
+	defer server.Close()
+	stop := context.AfterFunc(ctx, func() { server.Close() })
+	defer stop()
+	address := "http://" + host + "/"
+	a.succeed(map[string]string{"url": address, "task_id": id}, func(w io.Writer) {
+		fmt.Fprintf(w, "Task %s: %s  (Ctrl+C to stop)\n", id, address)
+		if err := openBrowser(address); err != nil {
+			fmt.Fprintf(a.Stderr, "Browser unavailable (%v). Open the link manually.\n", err)
+		}
+	})
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return a.fail(err)
+	}
+	return 0
 }

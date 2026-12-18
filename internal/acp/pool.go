@@ -31,7 +31,7 @@ func NewDefaultRegistry(opts ...ACPDriverOption) *Registry {
 	_ = r.Register(NewACPDriver(NewCodexAdapter(CodexOptions{}), opts...))
 	_ = r.Register(newPiDriverFromACPOptions(opts...))
 	_ = r.Register(NewOpenCodeDriver(opts...))
-	// Use the same opt-in executable advertised by profile.DetectCandidates.
+	// Use the same local executable advertised by profile.DetectCandidates.
 	// A local wrapper can configure a provider without exposing it to other drivers.
 	_ = r.Register(NewACPDriver(NewCustomAdapter(CustomAdapterConfig{
 		Name: protocol.AgentClaude, Binary: "claude-code-acp", Aliases: []string{"claude-code-acp", "claude-code"},

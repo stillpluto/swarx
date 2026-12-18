@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -74,7 +73,6 @@ type invocation struct {
 	globalOpts
 	name       string
 	connection *client.Client
-	viewMode   string
 }
 
 // Run parses arguments, dispatches the requested subcommand, writes formatted
@@ -117,8 +115,6 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return call.succeed(map[string]string{"version": Version}, func(w io.Writer) {
 			fmt.Fprintf(w, "swarx %s\n", Version)
 		})
-	case "create-task":
-		cmd = "create"
 	}
 	for _, entry := range commands {
 		if entry.name == cmd {
@@ -135,27 +131,20 @@ var commands = []struct {
 }{
 	{"team", "Start a two-person review or fix team and follow its work", (*invocation).cmdTeam},
 	{"daemon", "Run the swarxd local daemon", (*invocation).cmdDaemon},
-	{"takeover", "Transfer ownership to this caller (--task <id> --from <current lead_owner>)", (*invocation).cmdTakeover},
 	{"mcp", "Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)", (*invocation).cmdMCP},
 	{"models", "List authorized runtime model choices (profiles list)", (*invocation).cmdProfilesList},
 	{"profiles", "Manage member profiles (list | set | allow | validate)", (*invocation).cmdProfiles},
-	{"policy", "Inspect effective default approval and merge policy (show)", (*invocation).cmdPolicy},
-	{"create", "Create a new swarm task (alias: create-task)", (*invocation).cmdCreate},
+	{"create", "Create, reuse or explicitly reopen a task", (*invocation).cmdCreate},
 	{"view", "Open the read-only view for a single task", (*invocation).cmdView},
 	{"context", "Share task evidence (hook | enable | status | import | disable | clear | ingest)", (*invocation).cmdContext},
 	{"current-model", "Read the model ID of the active foreground turn", (*invocation).cmdCurrentModel},
 	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},
-	{"assign", "Give one existing member an implementation or review assignment", (*invocation).cmdAssign},
 	{"wait", "Wait for the next actionable swarm event or heartbeat", (*invocation).cmdWait},
-	{"inbox", "Fetch unread events, pending permissions, and waiting merges", (*invocation).cmdInbox},
-	{"post", "Append a message to a task's message board", (*invocation).cmdPost},
-	{"reply", "Answer a worker's clarification question", (*invocation).cmdReply},
+	{"post", "Post progress, assign work or reply to a clarification", (*invocation).cmdPost},
 	{"status", "Show task snapshot (or list tasks when --task is omitted)", (*invocation).cmdStatus},
 	{"board", "Show task message board posts", (*invocation).cmdBoard},
-	{"thread", "List or manage task communication threads", (*invocation).cmdThread},
 	{"diff", "Show worktree branch or workspace diffs", (*invocation).cmdDiff},
-	{"approve", "Approve or deny a pending permission request", (*invocation).cmdApprove},
-	{"approve-mode", "Toggle task approval mode (manual | lead_delegated | always_allow)", (*invocation).cmdApproveMode},
+	{"verdict", "Pass, fail or discard a numbered delivery", (*invocation).cmdVerdict},
 	{"merge", "Merge a verified worktree branch into main workspace", (*invocation).cmdMerge},
 	{"stop", "Stop a running or waiting worker", (*invocation).cmdWorker},
 	{"retry", "Retry a failed, stopped, or quota-exhausted worker", (*invocation).cmdWorker},
@@ -189,7 +178,7 @@ func (a *App) initDefaults() {
 
 func bindGlobalFlags(fs *flag.FlagSet, g *globalOpts) {
 	fs.BoolVar(&g.jsonOut, "json", g.jsonOut, "Emit machine-readable JSON output (protocol.CLIResponse)")
-	fs.StringVar(&g.socketPath, "socket", g.socketPath, "Override swarxd Unix socket path (default $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
+	fs.StringVar(&g.socketPath, "socket", g.socketPath, "Override swarxd Unix socket path (default $SWARX_SOCKET or swarxd.sock in the state directory)")
 	fs.BoolVar(&g.noAutoStart, "no-auto-start", g.noAutoStart, "Do not lazy-start swarxd if unreachable")
 }
 
@@ -197,10 +186,6 @@ func (a *invocation) newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet("swarx "+name, flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	bindGlobalFlags(fs, &a.globalOpts)
-	switch name {
-	case "create", "reopen", "mcp", "view", "team":
-		fs.StringVar(&a.viewMode, "view", defaultViewMode(), "Task view: auto, panel, browser, or off (default $SWARX_VIEW or auto)")
-	}
 	return fs
 }
 
@@ -210,13 +195,6 @@ func (a *invocation) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
 			return 0, false
 		}
 		return a.fail(protocol.WrapError(protocol.ErrInvalidArgument, "invalid flags", err)), false
-	}
-	if fs.Lookup("view") != nil {
-		switch a.viewMode {
-		case "auto", "panel", "browser", "off":
-		default:
-			return a.failArg("invalid task view mode %q (want auto, panel, browser or off)", a.viewMode), false
-		}
 	}
 	return 0, true
 }
@@ -230,9 +208,10 @@ func (a *invocation) client() *client.Client {
 
 func (a *invocation) openClient(g globalOpts, extra ...func(*client.Options)) *client.Client {
 	opts := client.Options{
+		// Never turn a worker invocation into an unauthenticated lead call.
+		WorkerToken:      strings.TrimSpace(os.Getenv(client.EnvWorkerToken)),
 		SocketPath:       g.socketPath,
 		DisableAutoStart: g.noAutoStart,
-		LeadSource:       currentLeadSource(),
 	}
 	for _, fn := range extra {
 		fn(&opts)
@@ -376,34 +355,6 @@ func (s *repeatStringFlag) Set(val string) error {
 	val = strings.TrimSpace(val)
 	if val != "" {
 		*s = append(*s, val)
-	}
-	return nil
-}
-
-// optionalBoolFlag tracks whether a boolean flag was explicitly provided.
-type optionalBoolFlag struct {
-	set   bool
-	value bool
-}
-
-func (b *optionalBoolFlag) String() string {
-	if !b.set {
-		return ""
-	}
-	return strconv.FormatBool(b.value)
-}
-
-func (b *optionalBoolFlag) IsBoolFlag() bool { return true }
-
-func (b *optionalBoolFlag) Set(s string) error {
-	b.set = true
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "1", "t", "true", "yes", "on":
-		b.value = true
-	case "0", "f", "false", "no", "off":
-		b.value = false
-	default:
-		return fmt.Errorf("invalid boolean value %q", s)
 	}
 	return nil
 }

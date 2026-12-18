@@ -3,40 +3,35 @@ package swarm
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/profile"
 	"github.com/stillpluto/swarx/internal/protocol"
-	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/worktree"
 )
 
-// Context readers and process-local MCP services belong to one process.
-// Keep the existing retry behavior for other worker credentials.
+// Each launch, including a restored session, gets a fresh MCP grant.
 type workerGrant struct {
 	token            string
 	contextRequested bool
 	contextEnabled   bool
-	processScoped    bool
 }
 
-func (c *Coordinator) grantWorker(id, driver string, shared bool) workerGrant {
+func (c *Coordinator) grantWorker(id string, shared bool) workerGrant {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	prev := c.workerGrants[id]
-	grant := workerGrant{token: prev.token, contextRequested: shared, processScoped: shared || driver == protocol.AgentOpenCode || driver == protocol.AgentClaude}
-	if grant.token == "" || prev.processScoped || grant.processScoped {
-		grant.token = generateSecret()
-	}
+	grant := workerGrant{token: rand.Text(), contextRequested: shared}
 	c.workerGrants[id] = grant
 	return grant
 }
@@ -64,6 +59,7 @@ type workerRunner struct {
 	workingDir              string
 	grant                   workerGrant
 	needsVerificationOutput bool
+	verificationOutputDir   string
 }
 
 func (r *workerRunner) wake() {
@@ -87,250 +83,6 @@ func (r *workerRunner) stop() {
 
 // --- Worker Lifecycle ---
 
-func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (protocol.SpawnWorkerResponse, error) {
-	if req.InitialAssignment != "" && (!req.InitialAssignment.Valid() || strings.TrimSpace(req.Brief) == "") {
-		return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "initial_assignment requires a valid assignment type and a nonempty brief")
-	}
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-	if task.Status.Terminal() {
-		return protocol.SpawnWorkerResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot spawn worker on %s task %q", task.Status, taskID)
-	}
-	if task.Status == protocol.TaskCompleted {
-		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "spawn_worker"})
-		if rerr != nil {
-			return protocol.SpawnWorkerResponse{}, rerr
-		}
-		task = snap.Task
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "worker name is required")
-	}
-	if protocol.IsReservedMemberName(name) {
-		return protocol.SpawnWorkerResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "worker name %q is reserved", name)
-	}
-	role := cmp.Or(req.Role, protocol.RoleGeneral)
-	if !role.Valid() {
-		return protocol.SpawnWorkerResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worker role %q", role)
-	}
-
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	verifyPaths, err := normalizeVerifyPaths(req.VerifyPaths)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	// Enforce 3-layer profile allowlist (never auto-invoking unauthorized CLIs).
-	resolved, _, err := c.resolveProfiles(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-	prof, err := c.resolveSelection(ctx, ws.RootPath, resolved, req)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	shareContext, err := c.hasWorkerContext(ctx, task)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-	foregroundModel := ""
-	if prof.ID == "self" && prof.Source == "synthesized" {
-		foregroundModel = strings.TrimSpace(req.ForegroundModel)
-	}
-
-	existingWorkers, err := c.store.ListWorkers(ctx, taskID)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-	activeWriters := 0
-	for _, w := range existingWorkers {
-		if w.Round > 0 && task.Round > 0 && w.Round < task.Round {
-			continue
-		}
-		if w.Role != protocol.RoleVerifier && w.Status != protocol.WorkerStopped && w.Status != protocol.WorkerFailed {
-			activeWriters++
-		}
-	}
-
-	wtMode := cmp.Or(req.Worktree, task.ActiveWorktreeMode)
-	if !wtMode.Valid() {
-		return protocol.SpawnWorkerResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", wtMode)
-	}
-	// A verifier is a reader/tester rather than a parallel writer: under
-	// WorktreeAuto (when not explicitly forced via req.Worktree), keep it on
-	// the shared workspace so it sees a single shared-workspace fixer's edits.
-	shareVerifier := role == protocol.RoleVerifier && req.Worktree == "" && wtMode == protocol.WorktreeAuto
-	prepareMode := wtMode
-	if shareVerifier {
-		prepareMode = protocol.WorktreeOff
-	}
-
-	initialStatus := protocol.WorkerIdle
-	if c.runtime != nil {
-		initialStatus = protocol.WorkerStarting
-	}
-
-	assignedVerifier := strings.TrimPrefix(strings.TrimSpace(req.Verifier), "@")
-	if w := indexWorkers(existingWorkers).byID[assignedVerifier]; w != nil {
-		if w.Round != task.Round {
-			return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "verifier ID belongs to a previous round")
-		}
-		assignedVerifier = w.Name
-	}
-
-	// A paired initial assignment promises an independent verdict. Keep
-	// that exact recipient even if its first driver session fails to open.
-	var initialMetadata map[string]any
-	if req.InitialAssignment == protocol.AssignmentImplementation && assignedVerifier != "" {
-		v := indexWorkers(currentRoundWorkers(task.Round, existingWorkers)).byName[assignedVerifier]
-		if v == nil || v.Role != protocol.RoleVerifier {
-			return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "initial assignment requires an existing paired verifier")
-		}
-		initialMetadata = map[string]any{"paired_verifier_id": v.ID}
-	}
-
-	newWorker := protocol.Worker{
-		TaskID:            taskID,
-		Round:             task.Round,
-		Name:              name,
-		Role:              role,
-		ProfileID:         prof.ID,
-		Driver:            prof.Agent,
-		ForegroundModel:   foregroundModel,
-		AssignedVerifier:  assignedVerifier,
-		WorktreeRequested: req.Worktree,
-		WorktreeMode:      wtMode,
-		Status:            initialStatus,
-	}
-	if prof.ID == "" {
-		newWorker.Model = prof.Model
-		newWorker.Thinking = prof.Thinking
-	}
-	worker, err := c.store.CreateWorker(ctx, newWorker)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	handle, err := c.worktree.Prepare(ctx, ws.RootPath, WorktreePrepareOptions{
-		TaskID:                taskID,
-		Round:                 task.Round,
-		WorkerID:              worker.ID,
-		WorkerName:            worker.Name,
-		Mode:                  prepareMode,
-		ExistingActiveWriters: activeWriters,
-	})
-	if err != nil {
-		_ = c.setWorkerStatus(ctx, taskID, worker.ID, protocol.WorkerFailed, err.Error())
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	worker.WorktreePath = handle.Path
-	worker.BranchName = handle.BranchName
-	worker.TaskRootGitKind = handle.TaskRootGitKind
-	worker.TaskRootBranch = handle.TaskRootBranch
-	worker.BaseSHA = handle.BaseSHA
-	worker.HeadSHA = handle.HeadSHA
-	worker.WorktreeScope = protocol.WorktreeIsolated
-	if handle.Shared {
-		worker.WorktreeScope = protocol.WorktreeShared
-	}
-	switch {
-	case shareVerifier:
-		worker.WorktreeReason = protocol.WorktreeReasonAutoVerifier
-	case handle.Shared && worktree.ShouldIsolate(prepareMode, activeWriters):
-		worker.WorktreeReason = handle.FallbackReason
-	case wtMode == protocol.WorktreeOn:
-		worker.WorktreeReason = protocol.WorktreeReasonModeOn
-	case wtMode == protocol.WorktreeOff:
-		worker.WorktreeReason = protocol.WorktreeReasonModeOff
-	case handle.Shared:
-		worker.WorktreeReason = protocol.WorktreeReasonAutoNoWriters
-	default:
-		worker.WorktreeReason = protocol.WorktreeReasonAutoOtherWriter
-	}
-	if err := c.store.SetWorkerWorkspace(ctx, worker); err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	grant := c.grantWorker(worker.ID, prof.Agent, shareContext)
-
-	preBriefSeq, _ := c.store.LatestBoardSeq(ctx, taskID)
-	if preBriefSeq > 0 {
-		if _, err := c.store.MarkProcessed(ctx, taskID, worker.Name, preBriefSeq); err != nil {
-			return protocol.SpawnWorkerResponse{}, err
-		}
-		if task.Round > 1 {
-			_, _ = c.store.MarkRead(ctx, taskID, worker.Name, preBriefSeq)
-		}
-	}
-
-	briefBody := strings.TrimSpace(req.Brief)
-	if req.InitialAssignment != "" {
-		briefBody = "Follow the formal assignment below. Use its sequence number for delivery."
-	}
-	if briefBody == "" {
-		briefBody = fmt.Sprintf("Assigned role %s for task %q.", role, task.Title)
-	}
-	var assignmentMetadata map[string]any
-	if len(verifyPaths) > 0 {
-		assignmentMetadata = map[string]any{"verify_paths": verifyPaths}
-	}
-	briefPost, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
-		ID:         store.WorkerAssignmentID(worker.ID),
-		TaskID:     taskID,
-		AuthorID:   protocol.MemberLead,
-		Kind:       protocol.PostBrief,
-		Recipients: []string{worker.Name},
-		Body:       briefBody,
-		Metadata:   assignmentMetadata,
-	})
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-
-	c.touchTaskActivity(taskID)
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, briefPost)
-	c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, worker)
-
-	// Persist the initial assignment before the driver can fail to open.
-	// A retry will then recover it through the normal unprocessed board.
-	var assignment *protocol.BoardPost
-	if req.InitialAssignment != "" {
-		res, err := c.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-			AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, AssignmentType: req.InitialAssignment,
-			Recipients: []string{worker.ID}, Body: req.Brief, Metadata: initialMetadata,
-		})
-		if err != nil {
-			_ = c.setWorkerStatus(ctx, taskID, worker.ID, protocol.WorkerFailed, err.Error())
-			return protocol.SpawnWorkerResponse{}, err
-		}
-		assignment = &res.Post
-	}
-
-	if c.runtime != nil {
-		roster, rerr := c.store.ListWorkers(ctx, taskID)
-		if rerr != nil || len(roster) == 0 {
-			roster = append(existingWorkers, worker)
-		}
-		initialPrompt := buildInitialWorkerPrompt(task, worker, briefPost, roster)
-		c.launchWorkerRunner(worker, prof, initialPrompt, briefPost.Seq, nil, false, grant)
-	}
-
-	return protocol.SpawnWorkerResponse{
-		Worker:         worker,
-		BriefPost:      &briefPost,
-		AssignmentPost: assignment,
-	}, nil
-}
-
 func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (protocol.WorkerActionResponse, error) {
 	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {
@@ -344,7 +96,6 @@ func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, r
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	c.maybeRestoreTaskActive(ctx, taskID)
 	return protocol.WorkerActionResponse{Worker: updated}, nil
 }
 
@@ -356,55 +107,30 @@ func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID 
 	return c.restartWorker(ctx, taskID, workerID, "", &req)
 }
 
-func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, prompt string, switchProfile *protocol.SwitchProfileRequest) (protocol.WorkerActionResponse, error) {
-	action, reopenReason, reason := "retry worker", "retry_worker", "retry"
-	if switchProfile != nil {
-		action, reopenReason, reason = "switch worker profile", "switch_profile", strings.TrimSpace(switchProfile.Reason)
-	}
-	task, err := c.store.GetTask(ctx, taskID)
+func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, prompt string, target *protocol.SwitchProfileRequest) (protocol.WorkerActionResponse, error) {
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	if task.Status.Terminal() {
-		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot %s on %s task %q", action, task.Status, taskID)
+	if task.Status.Closed() {
+		return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "reopen explicitly and spawn a fresh worker")
 	}
 	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	if worker.Round != task.Round {
-		return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "cannot resume a worker from a previous round; spawn a fresh worker")
-	}
-	wasCompleted := task.Status == protocol.TaskCompleted
-	if wasCompleted {
-		communication, err := c.store.Threads(ctx, taskID)
-		if err != nil {
-			return protocol.WorkerActionResponse{}, err
-		}
-		if communication.Isolated || len(communication.Threads) > 0 {
-			return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "this round had scoped messages; reopen and spawn a fresh worker to keep its context private")
-		}
-		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: reopenReason})
-		if rerr != nil {
-			return protocol.WorkerActionResponse{}, rerr
-		}
-		task = snap.Task
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	pending, err := c.store.HasQuestion(ctx, taskID, task.Round, worker.ID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	if wasCompleted && task.Round > 0 && worker.Round < task.Round {
-		if uerr := c.store.UpdateWorkerRound(ctx, worker.ID, task.Round); uerr != nil {
-			return protocol.WorkerActionResponse{}, uerr
-		}
-		worker, err = c.store.GetWorker(ctx, worker.ID)
-		if err != nil {
-			return protocol.WorkerActionResponse{}, err
-		}
+	if pending {
+		return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "reply to outstanding questions first")
 	}
-
-	return c.resolveAndResumeWorker(ctx, task, ws, worker, switchProfile, prompt, reason)
+	reason := "retry"
+	if target != nil {
+		reason = cmp.Or(strings.TrimSpace(target.Reason), "switch profile")
+	}
+	return c.resolveAndResumeWorker(ctx, task, ws, worker, target, prompt, reason)
 }
 
 func (c *Coordinator) resolveAndResumeWorker(
@@ -440,13 +166,16 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	targetProf profile.Profile,
 	extraPrompt string,
 	reason string,
-) (protocol.WorkerActionResponse, error) {
+) (_ protocol.WorkerActionResponse, err error) {
 	shareContext, err := c.hasWorkerContext(ctx, task)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
 	// Stop any active runner for this worker cleanly before re-opening.
 	c.stopWorkerRunner(worker.ID)
+	if err := c.setWorkerStatus(ctx, task.ID, worker.ID, protocol.WorkerStarting, ""); err != nil {
+		return protocol.WorkerActionResponse{}, err
+	}
 
 	profileChanged := targetProf.ID != worker.ProfileID || targetProf.Agent != worker.Driver
 	clearBinding := worker.ForegroundModel != "" && (profileChanged || !(targetProf.ID == "self" && targetProf.Source == "synthesized"))
@@ -460,7 +189,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel && !needsDefaultThinking && !(profileChanged && worker.Model != "")
 	handoff := "context_injection"
 
-	grant := c.grantWorker(worker.ID, targetProf.Agent, shareContext)
+	grant := c.grantWorker(worker.ID, shareContext)
 
 	cwd := worker.WorktreePath
 	if cwd == "" {
@@ -468,13 +197,29 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	}
 
 	var preOpened WorkerSession
+	// An unsuccessful launch owns neither a live session nor an active
+	// writer slot. Record the failure even if its HTTP request was cancelled.
+	defer func() {
+		if err == nil {
+			return
+		}
+		c.mu.Lock()
+		if c.workerGrants[worker.ID].token == grant.token {
+			delete(c.workerGrants, worker.ID)
+		}
+		c.mu.Unlock()
+		if preOpened != nil {
+			err = errors.Join(err, preOpened.Close())
+		}
+		err = errors.Join(err, c.setWorkerStatus(context.WithoutCancel(ctx), task.ID, worker.ID, protocol.WorkerFailed, err.Error()))
+	}()
 	var resumeID string
 	var restored bool
 	var promptText string
 
 	if c.runtime != nil {
 		// Same driver: prefer cross-process session/load first; fall back to
-		// context injection if session/load is unsupported or fails.
+		// a fresh scoped handoff if loading fails.
 		if canLoad {
 			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, worker.NativeSessionID, grant)
 			if openErr == nil {
@@ -495,17 +240,20 @@ func (c *Coordinator) resumeOrSwitchWorker(
 		}
 
 		// Cross-profile / cross-driver OR session/load fallback: open fresh session
-		// and inject task goal, conventions, key board history, and latest diff!
+		// and inject task goal, conventions, key board history, and outstanding deliveries.
 		if preOpened == nil {
 			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, "", grant)
 			if openErr != nil {
-				_ = c.setWorkerStatus(ctx, task.ID, worker.ID, protocol.WorkerFailed, openErr.Error())
 				return protocol.WorkerActionResponse{}, openErr
 			}
 			preOpened = sess
 			resumeID = sess.NativeSessionID()
 			handoff = "context_injection"
-			promptText = c.buildHandoffPrompt(ctx, task, ws, worker, targetProf, reason, extraPrompt)
+			var err error
+			promptText, err = c.buildHandoffPrompt(ctx, task, worker, reason, extraPrompt)
+			if err != nil {
+				return protocol.WorkerActionResponse{}, err
+			}
 		}
 	} else if canLoad {
 		handoff = "session_load"
@@ -514,9 +262,6 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	}
 
 	if err := c.store.UpdateWorkerSession(ctx, worker.ID, resumeID, targetProf.ID, targetProf.Agent, worker.ForegroundModel, restored); err != nil {
-		if preOpened != nil {
-			_ = preOpened.Close()
-		}
 		return protocol.WorkerActionResponse{}, err
 	}
 
@@ -525,17 +270,11 @@ func (c *Coordinator) resumeOrSwitchWorker(
 		nextStatus = protocol.WorkerRunning
 	}
 	if err := c.setWorkerStatus(ctx, task.ID, worker.ID, nextStatus, ""); err != nil {
-		if preOpened != nil {
-			_ = preOpened.Close()
-		}
 		return protocol.WorkerActionResponse{}, err
 	}
 
 	updated, err := c.store.GetWorker(ctx, worker.ID)
 	if err != nil {
-		if preOpened != nil {
-			_ = preOpened.Close()
-		}
 		return protocol.WorkerActionResponse{}, err
 	}
 	c.touchTaskActivity(task.ID)
@@ -550,641 +289,6 @@ func (c *Coordinator) resumeOrSwitchWorker(
 		Handoff: handoff,
 	}, nil
 }
-
-// --- Verification & Rework Circuit-Breaker State Machine ---
-
-// SubmitVerify commits a worker's isolated branch (capturing an immutable HEAD
-// SHA anchor), records a submit_verify post, and wakes verifier(s).
-func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (protocol.SubmitVerifyResponse, error) {
-	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	if task.Status.Closed() {
-		return protocol.SubmitVerifyResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot submit changes to a %s task", task.Status)
-	}
-	worker, err := c.resolveTargetWorker(ctx, taskID, req.WorkerID, "")
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-
-	if worker.Round != task.Round {
-		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrConflict, "submission belongs to a previous collaboration round")
-	}
-	posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	if err := checkSubmissionAssignment(posts, worker.ID, req.AssignmentSeq); err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-
-	if req.AssignmentSeq != 0 && len(req.Verifiers) != 0 {
-		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "omit verifiers on a formal implementation submission; Swarx routes it to the assigned verifier, an available verifier, or the lead")
-	}
-	// Determine target verifier recipients (normalizing worker IDs -> names and expanding role groups).
-	workers, err := c.store.ListWorkers(ctx, taskID)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	workers = currentRoundWorkers(task.Round, workers)
-	if err := checkImplementationWorkspace(posts, workers, worker, ws.RootPath, req.AssignmentSeq); err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	recipients, err := canonicalizeRecipients(workers, worker.Name, req.Verifiers)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	communication, err := c.store.Threads(ctx, taskID)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	if communication.Isolated && len(req.Verifiers) != 0 {
-		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "omit verifiers in an isolated round; only the lead may pair a verifier")
-	}
-	// Queue for the bound verifier on the original board. Retry consumes the
-	// pending submission through the usual cursor, without rerouting history.
-	if req.AssignmentSeq > 0 {
-		for _, p := range posts {
-			if p.Seq != req.AssignmentSeq || p.Kind != protocol.PostAssignment {
-				continue
-			}
-			if id := p.MetaString("paired_verifier_id"); id != "" {
-				v := indexWorkers(workers).byID[id]
-				if v == nil || v.Role != protocol.RoleVerifier || v.Name != worker.AssignedVerifier {
-					return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrConflict, "paired verifier is not available in this round")
-				}
-				recipients = []string{v.Name}
-			}
-			break
-		}
-	}
-	hasVerifier := len(recipients) > 0
-	if !hasVerifier {
-		var activeVerifiers []protocol.Worker
-		var nonVerifiers []protocol.Worker
-		for _, w := range workers {
-			if w.Role == protocol.RoleVerifier {
-				if w.ID != worker.ID && workerStatusRoutable(w.Status) {
-					activeVerifiers = append(activeVerifiers, w)
-				}
-			} else {
-				nonVerifiers = append(nonVerifiers, w)
-			}
-		}
-
-		// 1) Prefer worker's assigned_verifier if present and not stopped.
-		if assigned := strings.TrimPrefix(strings.TrimSpace(worker.AssignedVerifier), "@"); assigned != "" {
-			for _, v := range activeVerifiers {
-				if v.Name == assigned || v.ID == assigned {
-					recipients = []string{v.Name}
-					hasVerifier = true
-					break
-				}
-			}
-		}
-		// 2) Single active verifier -> route directly to it.
-		if !communication.Isolated && !hasVerifier && len(activeVerifiers) == 1 {
-			recipients = []string{activeVerifiers[0].Name}
-			hasVerifier = true
-		}
-		// 3) Multiple active verifiers -> deterministically pick 1 by worker index in non-verifiers.
-		if !communication.Isolated && !hasVerifier && len(activeVerifiers) > 1 {
-			idx := 0
-			for i, nw := range nonVerifiers {
-				if nw.ID == worker.ID {
-					idx = i
-					break
-				}
-			}
-			chosen := activeVerifiers[idx%len(activeVerifiers)]
-			recipients = []string{chosen.Name}
-			hasVerifier = true
-		}
-	}
-	if len(recipients) == 0 {
-		recipients = []string{protocol.MemberLead}
-	}
-
-	handle, err := c.verificationHandle(ctx, worker, ws.RootPath)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	if req.AssignmentSeq > 0 && handle.Shared {
-		// This deliverable may own different files from the original spawn brief.
-		_, isGit, err := integrationWorkspaceRoot(handle.Path)
-		if err != nil {
-			return protocol.SubmitVerifyResponse{}, err
-		}
-		handle.VerifyPaths = nil
-		if !isGit {
-			handle.VerifyPaths = []string{"."}
-		}
-	}
-	commitMsg := cmp.Or(strings.TrimSpace(req.CommitMessage), fmt.Sprintf("swarm(%s): %s", worker.Name, truncateOneLine(req.Summary, 72)))
-
-	anchor, err := c.worktree.CommitAndAnchor(ctx, ws.RootPath, handle, commitMsg)
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-
-	refSHA := cmp.Or(strings.TrimSpace(anchor.HeadSHA), strings.TrimSpace(req.RefSHA), worker.HeadSHA)
-	branchName := cmp.Or(anchor.BranchName, worker.BranchName)
-	baseSHA := cmp.Or(anchor.BaseSHA, worker.BaseSHA)
-
-	worker.WorktreePath = handle.Path
-	worker.BranchName = branchName
-	worker.BaseSHA = baseSHA
-	worker.HeadSHA = refSHA
-	worker.VerifiedSHA = ""
-
-	meta := map[string]any{
-		"author_worker_id":   worker.ID,
-		"author_worker_name": worker.Name,
-		"branch_name":        branchName,
-		"worktree_path":      handle.Path,
-	}
-	if req.AssignmentSeq > 0 {
-		meta["assignment_seq"] = req.AssignmentSeq
-	}
-	if len(handle.VerifyPaths) > 0 {
-		meta["verify_paths"] = handle.VerifyPaths
-	}
-	if len(anchor.ChangedFiles) > 0 {
-		meta["changed_files"] = anchor.ChangedFiles
-	}
-	if samplePaths := cleanStringList(req.SamplePaths); len(samplePaths) > 0 {
-		meta["sample_paths"] = samplePaths
-	}
-	if verifyCommands := cleanStringList(req.VerifyCommands); len(verifyCommands) > 0 {
-		meta["verify_commands"] = verifyCommands
-	}
-	if anchor.Stat != "" {
-		meta["stat"] = anchor.Stat
-	}
-	patchSummary := nonEmpty(anchor.PatchSummary, req.PatchSummary)
-	if patchSummary != "" {
-		meta["patch_summary"] = patchSummary
-	}
-
-	post, err := c.store.AppendSubmission(ctx, protocol.BoardPost{
-		TaskID:     taskID,
-		AuthorID:   worker.Name,
-		Kind:       protocol.PostSubmitVerify,
-		Recipients: recipients,
-		RefSHA:     refSHA,
-		Body:       strings.TrimSpace(req.Summary),
-		Metadata:   meta,
-	}, worker, func(workers []protocol.Worker, posts []protocol.BoardPost) error {
-		if err := checkSubmissionAssignment(posts, worker.ID, req.AssignmentSeq); err != nil {
-			return err
-		}
-		return checkImplementationWorkspace(posts, currentRoundWorkers(worker.Round, workers), worker, ws.RootPath, req.AssignmentSeq)
-	})
-	if err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-
-	c.mu.Lock()
-	delete(c.waitingMerges[taskID], worker.ID)
-	c.mu.Unlock()
-
-	c.touchWorkerActivity(taskID, worker.ID, post.CreatedAt, true)
-	c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, worker)
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	c.wakeAddressedWorkers(ctx, taskID, post)
-
-	if hasDirectRecipient(post.Recipients, protocol.MemberLead) {
-		ev := submissionWaitEvent(post, worker.ID, worker.Name, branchName, req.Summary, anchor.ChangedFiles)
-		ev.Timestamp = time.Now().UTC()
-		c.publishWaitEvent(ctx, ev)
-	}
-
-	return protocol.SubmitVerifyResponse{
-		Worker: worker,
-		RefSHA: refSHA,
-		Post:   post,
-	}, nil
-}
-
-// ReportVerify processes a verifier's pass/fail verdict against an immutable
-// commit SHA, automatically waking the original author on failure, tripping
-// the rework circuit-breaker at task.ReworkLimit (default 3), and attempting
-// authorized merge (or pausing cleanly in waiting_merge) on pass.
-func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (protocol.ReportVerifyResponse, error) {
-	if !req.Result.Valid() {
-		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "result must be 'pass' or 'fail', got %q", req.Result)
-	}
-	if req.IntegrationSnapshotSeq < 0 {
-		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "integration_snapshot_seq must be positive")
-	}
-	if req.IntegrationSnapshotSeq > 0 {
-		return c.reportIntegrationVerify(ctx, taskID, req)
-	}
-	if req.SubmitPostSeq < 0 {
-		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "submit_post_seq must be non-negative")
-	}
-	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
-	if err != nil {
-		return protocol.ReportVerifyResponse{}, err
-	}
-	target, err := c.resolveTargetWorker(ctx, taskID, req.TargetID, "")
-	if err != nil {
-		return protocol.ReportVerifyResponse{}, err
-	}
-
-	if target.Round != task.Round {
-		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrConflict, "verification target belongs to a previous round")
-	}
-	verifierAuthor := strings.TrimSpace(req.VerifierID)
-	verifierWorkerID := ""
-	if verifierAuthor != "" {
-		if vw, err := c.resolveTargetWorker(ctx, taskID, verifierAuthor, ""); err == nil {
-			if vw.Round != task.Round {
-				return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "verifier belongs to a previous round")
-			}
-			if vw.ID == target.ID {
-				return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
-			}
-			if vw.Role != protocol.RoleVerifier {
-				return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q (role %q) is not authorized to report verification; verifier role required", vw.Name, vw.Role)
-			}
-			verifierAuthor = vw.Name
-			verifierWorkerID = vw.ID
-		} else if verifierAuthor == target.ID || verifierAuthor == target.Name {
-			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
-		}
-	} else {
-		verifierAuthor = "verifier"
-	}
-
-	if verifierWorkerID != "" {
-		state, err := c.store.Threads(ctx, taskID)
-		if err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-		if state.Isolated && (target.AssignedVerifier != verifierAuthor || req.SubmitPostSeq <= 0) {
-			return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "an isolated verdict requires an explicitly paired verifier and a visible submission sequence")
-		}
-	}
-	// Verify immutable SHA anchor is provided and has not drifted since submit_verify.
-	refSHA := strings.TrimSpace(req.RefSHA)
-	if refSHA == "" && (target.BranchName != "" || target.HeadSHA != "") {
-		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "ref_sha is required when verifying anchored worker %q", target.Name)
-	}
-	if target.HeadSHA != "" && refSHA != "" && target.HeadSHA != refSHA {
-		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "verification ref_sha %q does not match worker %q head_sha %q", refSHA, target.Name, target.HeadSHA)
-	}
-	submitSeq := req.SubmitPostSeq
-	var submission protocol.BoardPost
-	if submitSeq > 0 {
-		subPost, err := c.store.GetBoardPost(ctx, taskID, submitSeq)
-		if err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-		if verifierWorkerID != "" && subPost.Audience != nil && !slices.Contains(subPost.Audience, verifierWorkerID) {
-			return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrForbidden, "submission is not visible to this verifier")
-		}
-		if subPost.Kind != protocol.PostSubmitVerify {
-			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "board post #%d is %q, expected %q", subPost.Seq, subPost.Kind, protocol.PostSubmitVerify)
-		}
-		if !submitPostMatchesWorker(subPost, target) {
-			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "submit_verify post #%d does not belong to worker %q", subPost.Seq, target.Name)
-		}
-		subSHA := strings.TrimSpace(subPost.RefSHA)
-		if refSHA != "" && subSHA != "" && subSHA != refSHA {
-			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "submit_verify #%d ref_sha %q does not match verification ref_sha %q", subPost.Seq, subSHA, refSHA)
-		}
-		submission = subPost
-	} else {
-		posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
-		if err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-		for _, p := range slices.Backward(currentRoundPosts(posts)) {
-			if p.Kind == protocol.PostSubmitVerify && submitPostMatchesWorker(p, target) && strings.TrimSpace(p.RefSHA) == refSHA {
-				submitSeq = p.Seq
-				submission = p
-				break
-			}
-		}
-	}
-	assignmentSeq := keyForSubmission(submission).assignment
-	var checkReport func(int, []protocol.Worker, []protocol.BoardPost) error
-	if assignmentSeq > 0 {
-		checkReport = func(round int, workers []protocol.Worker, posts []protocol.BoardPost) error {
-			if target.Round != round {
-				return protocol.NewError(protocol.ErrConflict, "submission belongs to a previous collaboration round")
-			}
-			cur := indexWorkers(workers).byID[target.ID]
-			if cur == nil || !sameWorkerAnchor(target, *cur) {
-				return protocol.Errorf(protocol.ErrSHADrift, "worker @%s changed while checking submission #%d; read the board and retry", target.Name, submitSeq)
-			}
-			for _, p := range slices.Backward(currentRoundPosts(posts)) {
-				if p.Kind != protocol.PostSubmitVerify || keyForSubmission(p) != keyForSubmission(submission) {
-					continue
-				}
-				if p.Seq != submitSeq {
-					break
-				}
-				if req.Result == protocol.VerifyFail {
-					return checkImplementationWorkspace(posts, currentRoundWorkers(round, workers), target, ws.RootPath, assignmentSeq)
-				}
-				if latestSubmissionVerdict(posts, submission, target.ID, target.Name).Kind == protocol.PostVerifyFail {
-					return protocol.Errorf(protocol.ErrConflict, "submission #%d was rejected; @%s must resubmit assignment #%d before it can pass", submitSeq, target.Name, assignmentSeq)
-				}
-				return nil
-			}
-			return protocol.Errorf(protocol.ErrConflict, "submission #%d is no longer the current delivery for assignment #%d; read the board and verify its latest submission", submitSeq, assignmentSeq)
-		}
-	}
-
-	if refSHA != "" {
-		handle, err := c.submissionVerificationHandle(ctx, target, ws.RootPath, submitSeq)
-		if err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, handle, refSHA); err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-	}
-
-	if verifierWorkerID != "" {
-		c.touchWorkerActivity(taskID, verifierWorkerID, time.Now().UTC(), true)
-	} else {
-		c.touchTaskActivity(taskID)
-	}
-
-	meta := map[string]any{
-		"target_worker_id":   target.ID,
-		"target_worker_name": target.Name,
-	}
-	if submitSeq > 0 {
-		meta["submit_post_seq"] = submitSeq
-	}
-	if assignmentSeq > 0 {
-		meta["assignment_seq"] = assignmentSeq
-	}
-
-	var limit int
-	kind := protocol.PostVerifyPass
-	recipients := []string{protocol.MemberLead}
-	body := strings.TrimSpace(req.Summary)
-	if req.Result == protocol.VerifyFail {
-		kind = protocol.PostVerifyFail
-		recipients = []string{target.Name}
-		limit = task.ReworkLimit
-		if limit <= 0 {
-			limit = protocol.DefaultReworkLimit
-		}
-		meta["rework_limit"] = limit
-		bodyParts := []string{body}
-		if len(req.FailedTests) > 0 {
-			meta["failed_tests"] = req.FailedTests
-			bodyParts = append(bodyParts, "Failed tests: "+strings.Join(req.FailedTests, ", "))
-		}
-		if repro := strings.TrimSpace(req.ReproSteps); repro != "" {
-			meta["repro_steps"] = repro
-			bodyParts = append(bodyParts, "Repro steps: "+repro)
-		}
-		body = strings.Join(bodyParts, "\n")
-	} else {
-		meta["branch_name"] = target.BranchName
-	}
-
-	post, reworkCount, err := c.store.AppendVerificationReport(ctx, target.ID, protocol.BoardPost{
-		TaskID: taskID, AuthorID: verifierAuthor, Kind: kind, Recipients: recipients,
-		RefSHA: refSHA, Body: body, Metadata: meta,
-	}, checkReport)
-	if err != nil {
-		return protocol.ReportVerifyResponse{}, err
-	}
-	if req.Result == protocol.VerifyFail {
-		c.mu.Lock()
-		delete(c.waitingMerges[taskID], target.ID)
-		c.mu.Unlock()
-	}
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	if updatedTarget, gerr := c.store.GetWorker(ctx, target.ID); gerr == nil {
-		c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, updatedTarget)
-	}
-
-	if req.Result == protocol.VerifyFail {
-		if reworkCount >= limit {
-			escBody := fmt.Sprintf("Rework circuit breaker tripped for worker %s (%d/%d failures on %s).\nLatest failure:\n%s",
-				target.Name, reworkCount, limit, nonEmpty(refSHA, "workspace"), body)
-			escPost, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
-				TaskID: taskID, AuthorID: verifierAuthor, Kind: protocol.PostEscalation,
-				Recipients: []string{protocol.MemberLead}, RefSHA: refSHA, Body: escBody, Metadata: post.Metadata,
-			})
-			if err != nil {
-				return protocol.ReportVerifyResponse{}, err
-			}
-			_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingConfirmation)
-			c.events.PublishStream(protocol.StreamBoardPosted, taskID, escPost)
-			ev := reworkWaitEvent(escPost, target.ID, target.Name, body, reworkCount, limit)
-			ev.Timestamp = time.Now().UTC()
-			c.publishWaitEvent(ctx, ev)
-			return protocol.ReportVerifyResponse{Post: escPost, Escalated: true, ReworkNum: reworkCount, TaskStatus: protocol.TaskWaitingConfirmation}, nil
-		}
-
-		if task.Status == protocol.TaskWaitingMerge {
-			c.maybeRestoreTaskActive(ctx, taskID)
-			if updatedTask, err := c.store.GetTask(ctx, taskID); err == nil {
-				task = updatedTask
-			}
-		}
-		// Below circuit-breaker limit: automatically wake original author!
-		c.wakeAddressedWorkers(ctx, taskID, post)
-		return protocol.ReportVerifyResponse{Post: post, ReworkNum: reworkCount, TaskStatus: task.Status}, nil
-	}
-
-	if target.BranchName != "" {
-		// Isolated worktree branch: attempt authorized lead merge (which safely
-		// pauses in waiting_merge with MergeConflictInfo if unauthorized,
-		// conflicted, dirty, or drifted).
-		mergeResp, merr := c.MergeWorker(ctx, taskID, protocol.MergeRequest{
-			WorkerID: target.ID, ExpectedSHA: refSHA, Actor: protocol.MemberLead,
-		})
-		if merr != nil {
-			return protocol.ReportVerifyResponse{}, merr
-		}
-		return protocol.ReportVerifyResponse{Post: post, TaskStatus: mergeResp.TaskStatus}, nil
-	}
-
-	// Shared workspace: verification passed -> immediately ready for lead!
-	ev := verifiedWaitEvent(post, target.ID, target.Name, "", req.Summary)
-	ev.Timestamp = time.Now().UTC()
-	c.publishWaitEvent(ctx, ev)
-	return protocol.ReportVerifyResponse{Post: post, TaskStatus: task.Status}, nil
-}
-
-// --- Clarifications ---
-
-// AskLead raises a design/business clarification question to @lead, moves ONLY
-// the asking worker to waiting_clarification, and emits clarification_requested
-// to swarm_wait and SSE.
-func (c *Coordinator) AskLead(ctx context.Context, taskID string, req protocol.AskLeadRequest) (protocol.PostMessageResponse, error) {
-	if strings.TrimSpace(req.Question) == "" {
-		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "question is required")
-	}
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.PostMessageResponse{}, err
-	}
-	worker, err := c.resolveTargetWorker(ctx, taskID, req.WorkerID, "")
-	if err != nil {
-		return protocol.PostMessageResponse{}, err
-	}
-
-	var bodyParts []string
-	bodyParts = append(bodyParts, strings.TrimSpace(req.Question))
-	if len(req.Options) > 0 {
-		bodyParts = append(bodyParts, "Options: "+strings.Join(req.Options, " | "))
-	}
-	if strings.TrimSpace(req.Context) != "" {
-		bodyParts = append(bodyParts, "Context: "+strings.TrimSpace(req.Context))
-	}
-
-	meta := map[string]any{
-		"worker_id":   worker.ID,
-		"worker_name": worker.Name,
-	}
-	if len(req.Options) > 0 {
-		meta["options"] = req.Options
-	}
-	if strings.TrimSpace(req.Context) != "" {
-		meta["context"] = strings.TrimSpace(req.Context)
-	}
-
-	post, err := c.store.AppendRoundPost(ctx, protocol.BoardPost{
-		TaskID:     taskID,
-		AuthorID:   worker.Name,
-		Kind:       protocol.PostClarification,
-		Recipients: []string{protocol.MemberLead},
-		Body:       strings.Join(bodyParts, "\n"),
-		Metadata:   meta,
-	}, worker.Round)
-	if err != nil {
-		return protocol.PostMessageResponse{}, err
-	}
-
-	_ = c.setWorkerStatus(ctx, taskID, worker.ID, protocol.WorkerWaitingClarification, "")
-	if task.Status == protocol.TaskActive {
-		_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingConfirmation)
-	}
-
-	c.touchWorkerActivity(taskID, worker.ID, post.CreatedAt, true)
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	ev := clarificationWaitEvent(post, worker.ID, worker.Name, req.Question)
-	ev.Timestamp = time.Now().UTC()
-	c.publishWaitEvent(ctx, ev)
-
-	return protocol.PostMessageResponse{Post: post}, nil
-}
-
-// ReplyClarification records the answer and wakes a blocked worker once all of
-// that worker's pending questions have been answered.
-func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req protocol.ReplyRequest) (protocol.PostMessageResponse, error) {
-	if strings.TrimSpace(req.Body) == "" {
-		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "reply body is required")
-	}
-	if _, err := c.store.GetTask(ctx, taskID); err != nil {
-		return protocol.PostMessageResponse{}, err
-	}
-	author := strings.TrimSpace(req.AuthorID)
-	if author == "" {
-		author = protocol.MemberLead
-	}
-	if author != protocol.MemberLead && author != protocol.MemberUser {
-		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "clarification reply author must be lead or user")
-	}
-	if req.ReplyToSeq < 0 {
-		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "reply_to_seq must be positive")
-	}
-
-	var target protocol.Worker
-	var err error
-	var question protocol.BoardPost
-	if req.ReplyToSeq > 0 {
-		question, err = c.store.GetBoardPost(ctx, taskID, req.ReplyToSeq)
-		if err != nil {
-			return protocol.PostMessageResponse{}, err
-		}
-		if question.Kind != protocol.PostClarification {
-			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "board post #%d is not a clarification", question.Seq)
-		}
-	}
-	if strings.TrimSpace(req.WorkerID) != "" || strings.TrimSpace(req.WorkerName) != "" {
-		target, err = c.resolveTargetWorker(ctx, taskID, req.WorkerID, req.WorkerName)
-		if err != nil {
-			return protocol.PostMessageResponse{}, err
-		}
-	} else if question.Seq > 0 {
-		target, err = c.resolveTargetWorker(ctx, taskID, cmp.Or(question.MetaString("worker_id"), question.AuthorID), "")
-		if err != nil {
-			return protocol.PostMessageResponse{}, err
-		}
-	} else {
-		// Fall back to the single worker currently waiting for clarification.
-		workers, lerr := c.store.ListWorkers(ctx, taskID)
-		if lerr != nil {
-			return protocol.PostMessageResponse{}, lerr
-		}
-		var waiting []protocol.Worker
-		for _, w := range workers {
-			if w.Status == protocol.WorkerWaitingClarification {
-				waiting = append(waiting, w)
-			}
-		}
-		if len(waiting) == 1 {
-			target = waiting[0]
-		} else {
-			return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "worker_id, worker_name, or reply_to_seq is required")
-		}
-	}
-
-	if question.Seq > 0 && !clarificationMatchesWorker(question, target.ID, target.Name) {
-		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "clarification #%d belongs to another worker", question.Seq)
-	}
-	meta := map[string]any{
-		"target_worker_id":   target.ID,
-		"target_worker_name": target.Name,
-	}
-	if req.ReplyToSeq > 0 {
-		meta["reply_to_seq"] = req.ReplyToSeq
-	}
-
-	post, err := c.store.AppendRoundPost(ctx, protocol.BoardPost{
-		TaskID:     taskID,
-		AuthorID:   author,
-		Kind:       protocol.PostReply,
-		Recipients: []string{target.Name},
-		Body:       strings.TrimSpace(req.Body),
-		Metadata:   meta,
-	}, target.Round)
-	if err != nil {
-		return protocol.PostMessageResponse{}, err
-	}
-
-	pending, err := c.workerHasPendingClarifications(ctx, taskID, target.ID, target.Name)
-	canResume := err == nil && !pending
-	if canResume {
-		if target.Status == protocol.WorkerWaitingClarification {
-			_ = c.setWorkerStatus(ctx, taskID, target.ID, protocol.WorkerIdle, "")
-		}
-		c.maybeRestoreTaskActive(ctx, taskID)
-	}
-	c.touchTaskActivity(taskID)
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	if canResume {
-		c.wakeAddressedWorkers(ctx, taskID, post)
-	}
-
-	return protocol.PostMessageResponse{Post: post}, nil
-}
-
-// --- Background Worker Runner & Anti-Duplicate Wakeup ---
 
 func (c *Coordinator) launchWorkerRunner(
 	worker protocol.Worker,
@@ -1213,11 +317,13 @@ func (c *Coordinator) launchWorkerRunner(
 		restored:                restored,
 		workingDir:              worker.WorktreePath,
 		grant:                   grant,
-		needsVerificationOutput: worker.Role == protocol.RoleVerifier && worker.BranchName == "",
+		needsVerificationOutput: worker.Role == protocol.RoleVerifier,
+		verificationOutputDir:   worker.VerificationOutputDir,
 	}
 
 	c.mu.Lock()
 	if c.closed {
+		delete(c.workerGrants, worker.ID)
 		c.mu.Unlock()
 		cancel()
 		if preOpened != nil {
@@ -1240,28 +346,13 @@ func (c *Coordinator) launchWorkerRunner(
 func (c *Coordinator) stopWorkerRunner(workerID string) {
 	c.mu.Lock()
 	r, ok := c.runners[workerID]
-	if c.workerGrants[workerID].processScoped {
-		delete(c.workerGrants, workerID)
-	}
+	delete(c.workerGrants, workerID)
 	if ok {
 		delete(c.runners, workerID)
 	}
 	c.mu.Unlock()
 	if ok && r != nil {
 		r.stop()
-	}
-}
-
-func (c *Coordinator) stopAllTaskWorkers(ctx context.Context, taskID string) {
-	workers, err := c.store.ListWorkers(ctx, taskID)
-	if err != nil {
-		return
-	}
-	for _, w := range workers {
-		c.stopWorkerRunner(w.ID)
-		if w.Status.Active() || w.Status.Blocked() {
-			_ = c.setWorkerStatus(ctx, taskID, w.ID, protocol.WorkerStopped, "task ended")
-		}
 	}
 }
 
@@ -1316,13 +407,6 @@ func (c *Coordinator) openSessionForWorker(
 			c.recordWorkerActivity(worker.TaskID, ev)
 			c.events.PublishStream(protocol.StreamWorkerActivity, worker.TaskID, ev)
 		},
-		OnPermission: func(pctx context.Context, prompt PermissionPrompt) (bool, error) {
-			perm, err := c.EvaluateWorkerPermission(pctx, worker.TaskID, worker.ID, prompt)
-			if err != nil {
-				return false, err
-			}
-			return perm.Decision == protocol.DecisionAllow, nil
-		},
 	})
 	if err == nil && allowContext {
 		c.mu.Lock()
@@ -1357,7 +441,7 @@ func (r *workerRunner) run() {
 		r.coord.mu.Lock()
 		if cur, ok := r.coord.runners[r.workerID]; ok && cur == r {
 			delete(r.coord.runners, r.workerID)
-			if r.grant.processScoped && r.coord.workerGrants[r.workerID].token == r.grant.token {
+			if r.coord.workerGrants[r.workerID].token == r.grant.token {
 				delete(r.coord.workerGrants, r.workerID)
 			}
 		}
@@ -1372,6 +456,7 @@ func (r *workerRunner) run() {
 	if sess == nil {
 		w, err := r.coord.store.GetWorker(r.ctx, r.workerID)
 		if err != nil {
+			r.handleTurnError(err)
 			return
 		}
 		opened, err := r.coord.openSessionForWorker(r.ctx, w, r.profile, r.workingDir, "", r.grant)
@@ -1417,7 +502,7 @@ func (r *workerRunner) run() {
 		// A notification can already be buffered when the worker asks a question.
 		// Check before reading the board so the resumed prompt includes the final reply.
 		if !firstTurn {
-			pending, err := r.coord.workerHasPendingClarifications(r.ctx, r.taskID, r.workerID, r.name)
+			pending, err := r.coord.store.HasQuestion(r.ctx, r.taskID, r.round, r.workerID)
 			if err != nil {
 				if r.ctx.Err() == nil {
 					r.handleTurnError(err)
@@ -1430,7 +515,7 @@ func (r *workerRunner) run() {
 			}
 		}
 
-		posts, err := r.coord.store.ListUnprocessedAddressedPosts(r.ctx, r.taskID, r.name)
+		posts, err := r.coord.store.ListUnprocessedAddressedPosts(r.ctx, r.taskID, r.workerID)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -1443,14 +528,17 @@ func (r *workerRunner) run() {
 		var maxSeq int64
 		if len(posts) > 0 {
 			maxSeq = posts[len(posts)-1].Seq
-			_, _ = r.coord.store.MarkRead(r.ctx, r.taskID, r.name, maxSeq)
+			if _, err := r.coord.store.MarkRead(r.ctx, r.taskID, r.workerID, maxSeq); err != nil {
+				r.handleTurnError(err)
+				return
+			}
 		}
 
 		if firstTurn && strings.TrimSpace(r.initPrompt) != "" {
 			firstTurn = false
 			promptText = r.initPrompt
 			// Append EVERY unprocessed post not already embedded as r.initBriefSeq
-			// so prior @all posts and pending verify_fail/reply posts on resume
+			// so prior @all posts and pending verdict/reply posts on resume
 			// are NEVER silently dropped and marked processed.
 			var extraPosts []protocol.BoardPost
 			for _, p := range posts {
@@ -1476,12 +564,17 @@ func (r *workerRunner) run() {
 		}
 
 		if r.needsVerificationOutput {
-			dir, err := worktree.NewVerificationOutput(r.workingDir)
+			dir, err := worktree.VerificationOutput(r.coord.cfg.StateDir, r.workingDir, r.verificationOutputDir)
 			if err != nil {
 				r.handleTurnError(err)
 				return
 			}
-			_ = r.coord.store.UpdateWorkerVerificationOutputDir(context.Background(), r.workerID, dir)
+			if dir != r.verificationOutputDir {
+				if err := r.coord.store.UpdateWorkerVerificationOutputDir(r.ctx, r.workerID, dir); err != nil {
+					r.handleTurnError(errors.Join(err, worktree.CleanupVerificationOutput(r.coord.cfg.StateDir, r.workingDir, dir)))
+					return
+				}
+			}
 			promptText += fmt.Sprintf("\n\nVerification output directory: %q. Write temporary check scripts, screenshots and logs there (it is cleaned up on normal task completion; copy any requested deliverables to their target path). Include the paths of retained evidence in your report. Changes to deliverable source, dependencies or committed tests require a fresh submission before acceptance.", dir)
 			r.needsVerificationOutput = false
 		}
@@ -1510,89 +603,90 @@ func (r *workerRunner) run() {
 			}
 		}
 
-		if err := r.coord.store.RecordThreadAccess(r.ctx, r.taskID, r.workerID, "delivered", posts); err != nil {
-			r.handleTurnError(err)
-			return
-		}
 		// Mark posts processed ONLY after the turn completes so crashes/errors
 		// do not lose unprocessed wakeups, and completed posts never re-wake!
 		if maxSeq > 0 {
-			_, _ = r.coord.store.MarkProcessed(context.Background(), r.taskID, r.name, maxSeq)
+			if _, err := r.coord.store.MarkProcessed(r.ctx, r.taskID, r.workerID, maxSeq); err != nil {
+				r.handleTurnError(err)
+				return
+			}
 		}
 
 		r.coord.touchWorkerActivity(r.taskID, r.workerID, time.Now().UTC(), true)
 		// Only transition to idle if the worker wasn't paused for clarification
 		// or stopped externally during its turn.
-		if w, gerr := r.coord.store.GetWorker(context.Background(), r.workerID); gerr == nil {
-			if w.Status == protocol.WorkerRunning || w.Status == protocol.WorkerStarting {
-				_ = r.coord.setWorkerStatus(context.Background(), r.taskID, r.workerID, protocol.WorkerIdle, "")
+		w, err := r.coord.store.GetWorker(r.ctx, r.workerID)
+		if err != nil {
+			r.handleTurnError(err)
+			return
+		}
+		if w.Status.Active() {
+			if err := r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerIdle, ""); err != nil {
+				r.handleTurnError(err)
+				return
 			}
 		}
 	}
 }
 
 func (r *workerRunner) handleTurnError(err error) {
-	if errors.Is(err, context.Canceled) {
+	if r.ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
 	}
 	status := protocol.WorkerFailed
 	if protocol.IsCode(err, protocol.ErrQuotaExhausted) {
 		status = protocol.WorkerQuotaExhausted
 	}
-	_ = r.coord.setWorkerStatus(context.Background(), r.taskID, r.workerID, status, err.Error())
+	if saveErr := r.coord.setWorkerStatus(context.Background(), r.taskID, r.workerID, status, err.Error()); saveErr != nil {
+		log.Printf("record worker failure: %v", saveErr)
+		return
+	}
+	p, postErr := r.coord.store.AppendRoundPost(context.Background(), protocol.BoardPost{TaskID: r.taskID, AuthorID: protocol.MemberMonitor, Kind: protocol.PostEscalation, Recipients: []string{protocol.MemberLead}, Body: fmt.Sprintf("Worker @%s %s. Check status and retry or switch profile.", r.name, status), Metadata: map[string]any{"worker_id": r.workerID, "worker_name": r.name}}, r.round)
+	if postErr != nil {
+		log.Printf("record worker failure event: %v", postErr)
+		return
+	}
+	if err := r.coord.notifyBoardPost(context.Background(), p); err != nil {
+		log.Printf("notify worker failure: %v", err)
+	}
 }
 
-// wakeAddressedWorkers wakes any worker in taskID that has unprocessed posts
-// addressed to it (or @all), preventing duplicate wakeups via member_cursors.
-// Workers without a live runner are revived asynchronously when appropriate:
-// stopped/quota_exhausted only on direct @name mentions (not @all), and
-// idle/running on any addressed post (waiting_clarification resumes only via
-// ReplyClarification once all pending clarifications are answered).
-func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, post protocol.BoardPost) {
-	if len(post.Recipients) == 0 {
-		return
+// Only the runner reads and advances its pending posts. A wake is a hint:
+// multiple hints can coalesce and a retry replays the same durable queue.
+func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, post protocol.BoardPost) error {
+	if c.runtime == nil {
+		return nil
 	}
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil || task.Status.Closed() {
-		return
-	}
-	workers, err := c.store.ListWorkers(ctx, taskID)
+	workers, err := c.store.ListWorkers(ctx, post.TaskID)
 	if err != nil {
-		return
+		return fmt.Errorf("post #%d saved but member notification failed: %w", post.Seq, err)
 	}
-	for _, w := range currentRoundWorkers(task.Round, workers) {
-		if !hasDirectRecipient(post.Recipients, protocol.MemberAll) && !hasDirectRecipient(post.Recipients, w.Name) {
-			continue
-		}
-		if w.Name == post.AuthorID || w.ID == post.AuthorID {
+	for _, w := range workers {
+		if w.Round != post.Round || w.Name == post.AuthorID || w.ID == post.AuthorID ||
+			!slices.Contains(post.Recipients, protocol.MemberAll) && !slices.Contains(post.Recipients, w.Name) {
 			continue
 		}
 		if w.Status == protocol.WorkerFailed || w.Status == protocol.WorkerWaitingClarification {
 			continue
 		}
-		unprocessed, err := c.store.ListUnprocessedAddressedPosts(ctx, taskID, w.Name)
-		if err != nil || len(unprocessed) == 0 {
-			continue
-		}
 		c.mu.Lock()
-		runner, ok := c.runners[w.ID]
+		runner := c.runners[w.ID]
 		c.mu.Unlock()
-		if ok && runner != nil {
+		if runner != nil {
 			runner.wake()
 			continue
 		}
 		switch w.Status {
 		case protocol.WorkerStopped, protocol.WorkerQuotaExhausted:
-			if post.Kind == protocol.PostSubmitVerify && post.MetaInt64("assignment_seq") > 0 {
-				continue // Leave the delivery queued for explicit retry.
-			}
-			if hasDirectRecipient(post.Recipients, w.Name) {
-				c.reviveWorkerAsync(taskID, w.ID, "mentioned_on_board")
+			// A queued submission waits for explicit verifier retry.
+			if post.Kind != protocol.PostSubmit && slices.Contains(post.Recipients, w.Name) {
+				c.reviveWorkerAsync(post.TaskID, w.ID, "mentioned_on_board")
 			}
 		case protocol.WorkerIdle, protocol.WorkerRunning:
-			c.reviveWorkerAsync(taskID, w.ID, "addressed_on_board")
+			c.reviveWorkerAsync(post.TaskID, w.ID, "addressed_on_board")
 		}
 	}
+	return nil
 }
 
 func (c *Coordinator) reviveWorkerAsync(taskID, workerID, reason string) {
@@ -1613,7 +707,9 @@ func (c *Coordinator) reviveWorkerAsync(taskID, workerID, reason string) {
 		}()
 		rctx, cancel := context.WithTimeout(c.baseCtx, 30*time.Second)
 		defer cancel()
-		_ = c.reviveWorker(rctx, taskID, workerID, reason)
+		if err := c.reviveWorker(rctx, taskID, workerID, reason); err != nil {
+			log.Printf("resume worker: %v", err)
+		}
 	})
 	c.mu.Unlock()
 }
@@ -1634,310 +730,32 @@ func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason
 	return err
 }
 
-// --- Prompt & Context Handoff Builders ---
-
-func submitPostMatchesWorker(post protocol.BoardPost, target protocol.Worker) bool {
-	authorID := post.MetaString("author_worker_id")
-	authorName := post.MetaString("author_worker_name")
-	if authorID != "" && authorID != target.ID {
+// ValidateWorkerToken checks whether token matches the issued secret for
+// workerID (used by daemon middleware to isolate restricted worker requests).
+func (c *Coordinator) ValidateWorkerToken(workerID, token string) bool {
+	if workerID == "" || token == "" {
 		return false
 	}
-	if authorName != "" && authorName != target.Name {
-		return false
-	}
-	if authorID == "" && authorName == "" {
-		return post.AuthorID == target.Name || post.AuthorID == target.ID
-	}
-	return true
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	grant, ok := c.workerGrants[workerID]
+	return ok && subtle.ConstantTimeCompare([]byte(grant.token), []byte(token)) == 1
 }
 
-const integrationHandoff = "- For a shared-workspace integration assignment (Git or non-Git directory), read the named submissions and call worker_integration_snapshot with their covered_submit_seqs before running tests. Include any extra Git-ignored or newly built integration outputs through verify_paths. Run tests against the snapshot's worktree_path, then use worker_report_verify with integration_snapshot_seq, result, and summary. If the snapshot has drifted, take a new snapshot and rerun the tests. This is the entire handoff for an integration assignment.\n"
-
-const reviewAssignmentHandoff = "- For a board post of kind assignment with assignment_type=review, inspect the changes and run the requested checks in its worktree_path, which is the foreground task workspace. Report with worker_post using the assignment's #seq as assignment_seq, result set to pass or fail, and body summarizing your evidence. Swarx routes the verdict to lead. On recheck, keep assignment_seq and use the recheck post's #seq as review_seq. Review the version referenced by the assignment or recheck. If the workspace has changed, ask lead for a new recheck before reporting.\n"
-
-const workerCommunicationRule = "Route all user-facing communication through the foreground lead. When a decision requires user input, call worker_ask_lead with the question and context so the lead can ask the user."
-
-const initialWorkerToolsAndDiscipline = `
-Worker MCP Tools (do NOT spawn private subagents; some runtimes expose these with a server prefix such as mcp__swarx__worker_*):
-- worker_post: post coordination messages, replies, or formal verdicts on review assignments.
-- worker_submit_verify: commit/anchor your work and request verification (include sample_paths and verify_commands when applicable).
-- worker_report_verify: (verifier role only) report pass or fail for an individual submission or an integration snapshot.
-- worker_ask_lead: ask @lead for clarification when blocked on requirements or design.
-- worker_read_board: read board history via since_seq/limit or targeted seqs (use seqs to inspect specific #seq posts without advancing your unread cursor).
-- worker_thread: list your named routes and subscribe or unsubscribe to future notifications.
-- worker_diff: inspect branch/worktree diffs. In isolated rounds only your own independent worktree is available.
-
-Messaging & Cost Discipline:
-- ` + workerCommunicationRule + `
-- For ordinary worker_post messages, recipients control direct wakeups. Body @names are plain text. A named thread additionally notifies matching subscribers.
-- If given a thread, send worker_post(thread=..., content=..., body=...) there and read it with worker_read_board(thread=...). Delayed threads freeze ONE post per worker. In evidence-only rounds separate reproducible evidence from private hypotheses and remove diagnosis hints from evidence.
-- In isolated rounds unthreaded notes go only to you and lead. Use authorized threads for peers. Do not inspect another worker's material without an explicit handoff.
-- When another actor must finish work first, agree who will address you on completion and return from this turn. An addressed board post wakes you; do not sleep or poll the workspace for a handoff.
-- Do NOT use @all for progress updates or routine chatter.
-- Do NOT send greetings, acknowledgements, or "on it" replies; post only actionable results or blockers.
-- Address ONLY the next actor who must act next.
-- Address @lead ONLY when delivering final work with no dedicated verifier, or when blocked/escalating.
-- Refer to earlier posts by #seq (e.g. #4) rather than quoting them; fetch missing old posts with worker_read_board(seqs=[...]).
-
-Handoff Workflow:
-` + reviewAssignmentHandoff
-
-const verifierHandoffPrompt = `- For an individual verification assignment, inspect the submitted worktree_path, ref_sha, sample_paths, verify_commands, and #seq from wakeup messages (or use worker_diff / worker_read_board).
-- Run independent verification in the submitted worktree/workspace.
-- Report your verdict via worker_report_verify (passing target_id, ref_sha, submit_post_seq, result, summary, and failed_tests/repro_steps on fail).
-- The runtime wakes the author on fail and handles merge/lead notification on pass; do not add extra @ chatter afterwards.
-
-`
-
-const workerHandoffPrompt = `- For implementation work, make the changes and run local tests in your workspace.
-- When ready for review, call worker_submit_verify with summary (and sample_paths / verify_commands when useful for reproduction).
-- If verification fails, fix the reported issues and call worker_submit_verify again; if blocked on decisions, call worker_ask_lead.
-- Notify @lead directly ONLY if there is no verifier on the team or you hit a blocker.
-
-`
-
-func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief protocol.BoardPost, roster []protocol.Worker) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are background worker @%s (role: %s) in Swarx task %q.\n", worker.Name, worker.Role, task.Title)
-	if task.Goal != "" {
-		fmt.Fprintf(&b, "Task Goal: %s\n", task.Goal)
-	}
-	if len(task.Conventions) > 0 {
-		b.WriteString("Conventions:\n")
-		for _, conv := range task.Conventions {
-			fmt.Fprintf(&b, "- %s\n", conv)
-		}
-	}
-	if worker.BranchName != "" {
-		fmt.Fprintf(&b, "Workspace: isolated git worktree %s (branch %s).\n", worker.WorktreePath, worker.BranchName)
-	} else {
-		fmt.Fprintf(&b, "Workspace: shared directory %s.\n", worker.WorktreePath)
-		if paths := brief.MetaStrings("verify_paths"); len(paths) > 0 {
-			fmt.Fprintf(&b, "Verification inputs: %q\n", paths)
-		}
-	}
-	if worker.AssignedVerifier != "" {
-		fmt.Fprintf(&b, "Assigned Verifier: @%s\n", worker.AssignedVerifier)
-	}
-
-	b.WriteString("\nTeam Roster:\n- @lead (coordinator)\n")
-	roster = currentRoundWorkers(task.Round, roster)
-	if len(roster) == 0 {
-		roster = []protocol.Worker{worker}
-	}
-	for _, m := range roster {
-		selfMark := ""
-		if m.ID == worker.ID || m.Name == worker.Name {
-			selfMark = " [you]"
-		}
-		if m.AssignedVerifier != "" {
-			fmt.Fprintf(&b, "- @%s (role: %s, status: %s, paired_verifier: @%s)%s\n", m.Name, m.Role, m.Status, m.AssignedVerifier, selfMark)
-		} else {
-			fmt.Fprintf(&b, "- @%s (role: %s, status: %s)%s\n", m.Name, m.Role, m.Status, selfMark)
-		}
-	}
-
-	b.WriteString(initialWorkerToolsAndDiscipline)
-	if worker.Role == protocol.RoleVerifier {
-		if worker.BranchName == "" {
-			b.WriteString(integrationHandoff)
-		}
-		b.WriteString(verifierHandoffPrompt)
-	} else {
-		b.WriteString(workerHandoffPrompt)
-	}
-
-	fmt.Fprintf(&b, "Brief (#%d):\n%s\n", brief.Seq, brief.Body)
-	return b.String()
+// WorkerCanReadContext checks the grant issued to this MCP instance, not
+// just the presence of a tool in the caller's advertised tool list.
+func (c *Coordinator) WorkerCanReadContext(workerID, token string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	grant := c.workerGrants[workerID]
+	return grant.contextEnabled && subtle.ConstantTimeCompare([]byte(grant.token), []byte(token)) == 1
 }
 
-func (c *Coordinator) buildHandoffPrompt(
-	ctx context.Context,
-	task protocol.Task,
-	ws protocol.Workspace,
-	worker protocol.Worker,
-	newProf profile.Profile,
-	reason string,
-	extraPrompt string,
-) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Context handoff for worker @%s (role: %s) continuing on profile %q (agent: %s).\n", worker.Name, worker.Role, newProf.ID, newProf.Agent)
-	if reason != "" {
-		fmt.Fprintf(&b, "Handoff reason: %s\n", reason)
-	}
-	if worker.LastError != "" {
-		fmt.Fprintf(&b, "Previous error: %s\n", worker.LastError)
-	}
-	fmt.Fprintf(&b, "Task: %s\nGoal: %s\n", task.Title, task.Goal)
-	if len(task.Conventions) > 0 {
-		b.WriteString("Conventions:\n")
-		for _, conv := range task.Conventions {
-			fmt.Fprintf(&b, "- %s\n", conv)
-		}
-	}
-	if worker.BranchName != "" {
-		fmt.Fprintf(&b, "Worktree: %s (branch %s, head %s)\n", worker.WorktreePath, worker.BranchName, worker.HeadSHA)
-	} else if worker.Role == protocol.RoleVerifier {
-		b.WriteString(integrationHandoff)
-	}
-
-	b.WriteString("Use worker_thread to check current routes. Keep private work inside its assigned thread. For ordinary worker_post messages, set recipients to wake only the next actor. Body @names are plain text.\n")
-	b.WriteString(reviewAssignmentHandoff)
-
-	if worker.Round == task.Round || worker.Round <= 0 || task.Round <= 0 {
-		if posts, err := c.store.VisibleBoard(ctx, task.ID, store.BoardQuery{Viewer: worker.ID}); err == nil {
-			writeHandoffBoard(&b, currentRoundPosts(posts), worker)
-		} else {
-			b.WriteString("\nBoard history could not be loaded. Read the board before continuing.\n")
-		}
-	}
-
-	// A shared diff can contain the other investigators' unpublished answers.
-	communication, commErr := c.store.Threads(ctx, task.ID)
-	if commErr == nil && (!communication.Isolated || worker.WorkspaceScope() == protocol.WorktreeIsolated) {
-		diff, err := c.worktree.Diff(ctx, ws.RootPath, worktreeHandleFromWorker(worker, ws.RootPath))
-		if err == nil && (diff.Stat != "" || diff.Patch != "") {
-			b.WriteString("\nLatest diff summary:\n")
-			if diff.Stat != "" {
-				b.WriteString(truncatePromptBlock(diff.Stat, 1200) + "\n")
-			}
-			if diff.Patch != "" {
-				b.WriteString(truncatePromptBlock(diff.Patch, 4000) + "\n")
-			}
-		}
-	}
-
-	if extraPrompt != "" {
-		fmt.Fprintf(&b, "\nAdditional instructions:\n%s\n", extraPrompt)
-	}
-	b.WriteString("\n" + workerCommunicationRule + "\n")
-	b.WriteString("\nDo NOT spawn private subagents. Continue from the current repository state.\n")
-	return b.String()
-}
-
-func formatPostsForPrompt(posts []protocol.BoardPost) string {
-	var b strings.Builder
-	b.WriteString("New board messages addressed to you:\n")
-	for _, p := range posts {
-		fmt.Fprintf(&b, "- #%d [%s] from %s", p.Seq, p.Kind, p.AuthorID)
-		writeThreadContext(&b, p)
-		if p.RefSHA != "" {
-			fmt.Fprintf(&b, " (ref_sha=%s)", p.RefSHA)
-		}
-		b.WriteString(":\n")
-		if p.Kind == protocol.PostAssignment {
-			atype := p.MetaString("assignment_type")
-			fmt.Fprintf(&b, "  assignment_type: %s\n", atype)
-			if atype == string(protocol.AssignmentImplementation) {
-				fmt.Fprintf(&b, "  Deliver this assignment with worker_submit_verify(assignment_seq=%d, summary=...).\n", p.Seq)
-			} else {
-				fmt.Fprintf(&b, "  Report with worker_post(assignment_seq=%d, result=pass|fail, body=...).\n", p.Seq)
-			}
-		}
-		if seq := p.MetaInt64("assignment_seq"); seq > 0 {
-			fmt.Fprintf(&b, "  assignment_seq: #%d\n", seq)
-			if p.Kind == protocol.PostMonitorPing && isBoundReviewCheckpoint(p) {
-				fmt.Fprintf(&b, "  Report with worker_post(assignment_seq=%d, review_seq=%d, result=pass|fail, body=...).\n", seq, p.Seq)
-			}
-		}
-		if seq := p.MetaInt64("review_seq"); seq > 0 {
-			fmt.Fprintf(&b, "  review_seq: #%d\n", seq)
-		}
-		for _, key := range []string{"author_worker_id", "author_worker_name", "target_worker_id", "target_worker_name", "branch_name", "worktree_path"} {
-			if val := p.MetaString(key); val != "" && (key != "author_worker_name" || val != p.AuthorID) {
-				fmt.Fprintf(&b, "  %s: %s\n", key, val)
-			}
-		}
-		if seq := p.MetaInt64("submit_post_seq"); seq > 0 {
-			fmt.Fprintf(&b, "  submit_post_seq: #%d\n", seq)
-		}
-		if seq := p.MetaInt64("assignment_seq"); p.Kind == protocol.PostVerifyFail && seq > 0 {
-			fmt.Fprintf(&b, "  Resubmit this implementation with worker_submit_verify(assignment_seq=%d, summary=...).\n", seq)
-		}
-		if seq := p.MetaInt64("reply_to_seq"); seq > 0 {
-			fmt.Fprintf(&b, "  reply_to_seq: #%d\n", seq)
-		}
-		for _, list := range []struct{ key, sep string }{
-			{"changed_files", ", "}, {"verify_paths", ""}, {"sample_paths", ", "}, {"verify_commands", "; "},
-		} {
-			if vals := p.MetaStrings(list.key); len(vals) > 0 {
-				if list.sep == "" {
-					fmt.Fprintf(&b, "  %s: %q\n", list.key, vals)
-				} else {
-					fmt.Fprintf(&b, "  %s: %s\n", list.key, strings.Join(vals, list.sep))
-				}
-			}
-		}
-		for _, block := range []struct {
-			key string
-			cap int
-		}{{"stat", 600}, {"patch_summary", 1200}} {
-			if val := strings.TrimSpace(p.MetaString(block.key)); val != "" {
-				fmt.Fprintf(&b, "  %s: %s\n", block.key, truncatePromptBlock(val, block.cap))
-			}
-		}
-		fmt.Fprintf(&b, "%s\n", p.Body)
-		if p.Evidence != "" && p.Evidence != p.Body {
-			fmt.Fprintf(&b, "  Evidence: %s\n", p.Evidence)
-		}
-	}
-	return b.String()
-}
-
-func truncateUTF8(s string, maxBytes int, suffix string, trimRight bool) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= len(suffix) {
-		return utf8Prefix(s, maxBytes)
-	}
-	prefix := utf8Prefix(s, maxBytes-len(suffix))
-	if trimRight {
-		prefix = strings.TrimRight(prefix, " \t\r\n")
-	}
-	return prefix + suffix
-}
-
-func truncatePromptBlock(s string, maxBytes int) string {
-	s = strings.TrimSpace(s)
-	if maxBytes <= 0 {
-		return s
-	}
-	return truncateUTF8(s, maxBytes, "... (truncated)", true)
-}
-
-func truncateOneLine(s string, max int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
-	return truncateUTF8(s, max, "...", false)
-}
-
-func truncateActivityChunkText(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 3 {
-		return s[len(s)-maxBytes:]
-	}
-	start := len(s) - (maxBytes - 3)
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return "..." + s[start:]
-}
-
-func utf8Prefix(s string, limit int) string {
-	for limit > 0 && limit < len(s) && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit]
-}
-
-func nonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
-	}
-	return b
+// WorkerToken returns the issued secret token for workerID (intended for
+// daemon wiring and testing).
+func (c *Coordinator) WorkerToken(workerID string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	grant, ok := c.workerGrants[workerID]
+	return grant.token, ok && grant.token != ""
 }

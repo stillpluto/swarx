@@ -116,229 +116,78 @@ func equalWireBody(got []byte, want string) bool {
 }
 
 func TestDefaultSocketPath(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv(EnvStateDir, state)
 	t.Setenv(EnvSocketPath, "/tmp/custom-swarx.sock")
 	if got := DefaultSocketPath(); got != "/tmp/custom-swarx.sock" {
 		t.Fatalf("expected env override socket path, got %q", got)
 	}
 	t.Setenv(EnvSocketPath, "")
+	if got := DefaultSocketPath(); got != filepath.Join(state, "swarxd.sock") {
+		t.Fatalf("state override lost when socket omitted: %q", got)
+	}
+	t.Setenv(EnvStateDir, "")
 	wantSuffix := filepath.Join(".local", "state", "swarx", "swarxd.sock")
 	if got := DefaultSocketPath(); !strings.HasSuffix(got, wantSuffix) {
 		t.Fatalf("expected default socket path ending with %q, got %q", wantSuffix, got)
 	}
 }
 
-func TestOlderDaemonCompatibilityRejections(t *testing.T) {
-	legacy := wireExchange{line: "GET /v1/health", response: `{"status":"ok"}`}
-	assignOnly := wireExchange{line: "GET /v1/health", response: `{"status":"ok","assignment_workflow_supported":true}`}
-	codexModelOnly := wireExchange{line: "GET /v1/health", response: `{"status":"ok","foreground_model_supported":true}`}
-
-	cases := []struct {
-		name      string
-		exchanges []wireExchange
-		wantText  string
-		call      func(context.Context, *Client) error
-	}{
-		{
-			name: "assignment post on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "restart the updated daemon",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Recipients: []string{"reviewer"}, Body: "Review"})
-				return err
-			},
-		},
-		{
-			name: "assignment seq verdict on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "restart the updated daemon",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{AssignmentSeq: 17, Result: protocol.VerifyPass, Body: "Reviewed"})
-				return err
-			},
-		},
-		{
-			name: "result verdict on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "restart the updated daemon",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{Result: protocol.VerifyFail, Body: "Reviewed"})
-				return err
-			},
-		},
-		{
-			name: "submit verify with assignment_seq on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "restart the updated daemon",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.SubmitVerify(ctx, "task-1", protocol.SubmitVerifyRequest{AssignmentSeq: 18, Summary: "Impl"})
-				return err
-			},
-		},
-		{
-			name: "review assignment without checkpoint support", exchanges: []wireExchange{assignOnly},
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Recipients: []string{"qa"}, Body: "review"})
-				return err
-			},
-		},
-		{
-			name: "review verdict without checkpoint support", exchanges: []wireExchange{assignOnly},
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{AssignmentSeq: 2, ReviewSeq: 4, Result: protocol.VerifyPass, Body: "reviewed"})
-				return err
-			},
-		},
-		{
-			name: "foreground model on legacy daemon", exchanges: []wireExchange{legacy},
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.SpawnWorker(ctx, "task", protocol.SpawnWorkerRequest{ProfileID: "self", ForegroundModel: "chosen-model"})
-				return err
-			},
-		},
-		{
-			name: "foreground model for non-codex on codex-only daemon",
-			exchanges: []wireExchange{
-				codexModelOnly,
-				{line: "GET /v1/tasks/agy-task", response: `{"task":{"lead_agent":"agy"}}`},
-			},
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.SpawnWorker(ctx, "agy-task", protocol.SpawnWorkerRequest{ProfileID: "self", ForegroundModel: "current-agy-model"})
-				return err
-			},
-		},
-		{
-			name: "task reuse on legacy daemon", exchanges: []wireExchange{legacy},
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.CreateTask(ctx, protocol.CreateTaskRequest{ReuseTaskID: "closed"})
-				return err
-			},
-		},
-		{
-			name: "thread post on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "does not support communication threads",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.PostMessage(ctx, "task-1", protocol.PostMessageRequest{Thread: "blind", Body: "first-round hypothesis"})
-				return err
-			},
-		},
-		{
-			name: "thread board filter on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "does not support communication threads",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.ListBoard(ctx, "task-1", ListBoardOptions{Thread: "blind"})
-				return err
-			},
-		},
-		{
-			name: "isolation on legacy daemon", exchanges: []wireExchange{legacy}, wantText: "does not support communication threads",
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.Thread(ctx, "task-1", protocol.ThreadRequest{Action: "isolate"})
-				return err
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cli := startWireClient(t, Options{}, tc.exchanges...)
-			err := tc.call(t.Context(), cli)
-			if !protocol.IsCode(err, protocol.ErrConflict) {
-				t.Fatalf("expected ErrConflict, got %v", err)
-			}
-			if tc.wantText != "" && !strings.Contains(err.Error(), tc.wantText) {
-				t.Fatalf("expected error containing %q, got %v", tc.wantText, err)
-			}
-		})
-	}
-
-	// Ordinary chat and unassigned submissions still bypass health checks.
-	cli := startWireClient(t, Options{},
-		wireExchange{line: "POST /v1/tasks/task-1/board", status: http.StatusCreated,
-			request: `{"author_id":"","kind":"","body":"Ordinary chat"}`, response: `{"post":{"seq":1,"kind":"progress"}}`},
-		wireExchange{line: "POST /v1/tasks/task-1/submit-verify", status: http.StatusCreated,
-			request: `{"worker_id":"","summary":"Unassigned"}`, response: `{"post":{"seq":2,"kind":"submit_verify"}}`},
-	)
-	_, err := cli.PostMessage(t.Context(), "task-1", protocol.PostMessageRequest{Body: "Ordinary chat"})
-	testutil.NoError(t, err, "ordinary PostMessage")
-	_, err = cli.SubmitVerify(t.Context(), "task-1", protocol.SubmitVerifyRequest{Summary: "Unassigned"})
-	testutil.NoError(t, err, "unassigned SubmitVerify")
-}
-
-func TestThreadWireContract(t *testing.T) {
-	supported := wireExchange{line: "GET /v1/health", response: `{"status":"ok","threads_supported":true}`}
-	cli := startWireClient(t, Options{WorkerID: "w-1", WorkerToken: "worker-tok"},
-		supported,
-		wireExchange{line: "POST /v1/tasks/t-1/threads", request: `{}`, response: `{"isolated":true,"threads":[{"name":"blind"}]}`},
-		supported,
-		wireExchange{line: "POST /v1/tasks/t-1/board", status: http.StatusCreated,
-			request:  `{"author_id":"w-1","kind":"progress","thread":"blind","body":"candidate","content":"hypothesis","evidence":"reproduction","cites":[2,4]}`,
-			response: `{"post":{"seq":5,"thread":"blind"}}`},
-		supported,
-		wireExchange{line: "GET /v1/tasks/t-1/board?member_id=w-1&seqs=5&thread=blind",
-			response: `{"task_id":"t-1","posts":[{"seq":5,"thread":"blind","body":"candidate"}]}`},
-	)
-	threads, err := cli.Thread(t.Context(), "t-1", protocol.ThreadRequest{})
-	if err != nil || !threads.Isolated || len(threads.Threads) != 1 || threads.Threads[0].Name != "blind" {
-		t.Fatalf("unexpected default thread list: %+v err=%v", threads, err)
-	}
-	post, err := cli.PostMessage(t.Context(), "t-1", protocol.PostMessageRequest{
-		AuthorID: "w-1", Kind: protocol.PostProgress, Thread: "blind", Body: "candidate",
-		Content: "hypothesis", Evidence: "reproduction", Cites: []int64{2, 4},
-	})
-	if err != nil || post.Post.Seq != 5 || post.Post.Thread != "blind" {
-		t.Fatalf("unexpected thread post: %+v err=%v", post, err)
-	}
-	board, err := cli.ListBoard(t.Context(), "t-1", ListBoardOptions{MemberID: "w-1", Thread: "blind", Seqs: []int64{5}})
-	if err != nil || len(board.Posts) != 1 || board.Posts[0].Body != "candidate" {
-		t.Fatalf("unexpected thread board: %+v err=%v", board, err)
+func TestDaemonProtocolMismatch(t *testing.T) {
+	for _, x := range []wireExchange{
+		{line: "GET /v2/health", status: 404, response: "404 page not found"},
+		{line: "GET /v2/health", response: `{"status":"ok","api_version":1}`},
+	} {
+		cli := startWireClient(t, Options{}, x)
+		if err := cli.EnsureDaemon(t.Context()); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "Restart") {
+			t.Fatalf("expected restart advice: %v", err)
+		}
 	}
 }
 
 func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	cli := startWireClient(t, Options{WorkerToken: "tok-secret", WorkerID: "w-1"},
-		wireExchange{line: "GET /v1/health", response: `{"status":"ok","pid":4242}`},
-		wireExchange{line: "POST /v1/profiles", request: `{"workspace_path":"/repo","include_detect":true}`,
+		wireExchange{line: "GET /v2/health", response: `{"status":"ok","api_version":2,"pid":4242}`},
+		wireExchange{line: "POST /v2/profiles", request: `{"workspace_path":"/repo","include_detect":true}`,
 			response: `{"profiles":[{"id":"self","agent":"agy","available":true}],"candidates":[{"agent":"codex","binary":"codex","installed":true}]}`},
-		wireExchange{line: "POST /v1/profiles/set", request: `{"id":"codex-v","agent":"codex","best_for":"verify"}`,
+		wireExchange{line: "POST /v2/profiles/set", request: `{"id":"codex-v","agent":"codex","best_for":"verify"}`,
 			response: `{"id":"codex-v","agent":"codex","best_for":"verify","available":true}`},
-		wireExchange{line: "POST /v1/profiles/allow", request: `{"workspace_path":"/repo","allow_profiles":["self"]}`,
+		wireExchange{line: "POST /v2/profiles/allow", request: `{"workspace_path":"/repo","allow_profiles":["self"]}`,
 			response: `{"profiles":[{"id":"self","agent":"agy","available":true}]}`},
-		wireExchange{line: "POST /v1/profiles/validate", request: `{"workspace_path":"/repo"}`,
+		wireExchange{line: "POST /v2/profiles/validate", request: `{"workspace_path":"/repo"}`,
 			response: `{"valid":true,"profiles":[{"id":"self"}],"issues":[{"profile_id":"codex","severity":"warning","code":"unsupported_thinking","message":"ignored"}]}`},
-		wireExchange{line: "POST /v1/tasks", status: http.StatusCreated,
-			request:  `{"workspace_path":"/repo","title":"Fix CSV","goal":"Fix export","lead_agent":"agy","lead_approval_mode":"lead_delegated","allow_lead_merge":true}`,
-			response: `{"task":{"id":"t-1","title":"Fix CSV","goal":"Fix export","lead_agent":"agy","lead_approval_mode":"lead_delegated","allow_lead_merge":true,"status":"active"}}`},
-		wireExchange{line: "GET /v1/tasks?status=active&workspace_id=ws-1", response: `{"tasks":[{"id":"t-1","title":"Fix CSV","status":"active"}]}`},
-		wireExchange{line: "GET /v1/tasks/t-1", response: `{"task":{"id":"t-1","title":"Fix CSV","status":"active"},"latest_board_seq":5}`},
-		wireExchange{line: "POST /v1/tasks/t-1/workers", status: http.StatusCreated,
+		wireExchange{line: "POST /v2/tasks", status: http.StatusCreated,
+			request:  `{"workspace_path":"/repo","title":"Fix CSV","goal":"Fix export","lead_agent":"agy","isolated":true}`,
+			response: `{"task":{"id":"t-1","title":"Fix CSV","goal":"Fix export","lead_agent":"agy","isolated":true,"status":"active"}}`},
+		wireExchange{line: "GET /v2/tasks?status=active&workspace_id=ws-1", response: `{"tasks":[{"id":"t-1","title":"Fix CSV","status":"active"}]}`},
+		wireExchange{line: "GET /v2/tasks/t-1", response: `{"task":{"id":"t-1","title":"Fix CSV","status":"active"},"latest_board_seq":5}`},
+		wireExchange{line: "POST /v2/tasks/t-1/workers", status: http.StatusCreated,
 			request:  `{"name":"fixer","role":"fixer","profile_id":"self","brief":"fix it"}`,
-			response: `{"worker":{"id":"w-1","name":"fixer","role":"fixer","profile_id":"self","status":"running"},"brief_post":{"id":"p-1","seq":1,"kind":"brief","body":"fix it"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/workers/w-1/stop", request: `{"reason":"pause"}`, response: `{"worker":{"id":"w-1","status":"stopped"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/workers/w-1/retry", request: `{"prompt":"continue"}`, response: `{"worker":{"id":"w-1","status":"running"},"resumed":true}`},
-		wireExchange{line: "POST /v1/tasks/t-1/workers/w-1/switch-profile", request: `{"profile_id":"codex-v","reason":"quota"}`,
+			response: `{"worker":{"id":"w-1","name":"fixer","role":"fixer","profile_id":"self","status":"running"},"assignment_post":{"id":"p-1","seq":1,"kind":"assignment","body":"fix it"}}`},
+		wireExchange{line: "POST /v2/tasks/t-1/workers/w-1/stop", request: `{"reason":"pause"}`, response: `{"worker":{"id":"w-1","status":"stopped"}}`},
+		wireExchange{line: "POST /v2/tasks/t-1/workers/w-1/retry", request: `{"prompt":"continue"}`, response: `{"worker":{"id":"w-1","status":"running"},"resumed":true}`},
+		wireExchange{line: "POST /v2/tasks/t-1/workers/w-1/switch-profile", request: `{"profile_id":"codex-v","reason":"quota"}`,
 			response: `{"worker":{"id":"w-1","profile_id":"codex-v","status":"running"},"resumed":true,"handoff":"context_injection"}`},
-		wireExchange{line: "GET /v1/tasks/t-1/board?limit=20&member_id=w-1&since_seq=1",
+		wireExchange{line: "GET /v2/tasks/t-1/board?limit=20&member_id=w-1&since_seq=1",
 			response: `{"task_id":"t-1","posts":[{"id":"p-1","seq":2,"body":"hello"}],"latest_seq":2}`},
-		wireExchange{line: "POST /v1/tasks/t-1/board", status: http.StatusCreated,
+		wireExchange{line: "POST /v2/tasks/t-1/board", status: http.StatusCreated,
 			request:  `{"author_id":"lead","kind":"progress","body":"update"}`,
 			response: `{"post":{"id":"p-2","seq":3,"author_id":"lead","kind":"progress","body":"update"}}`},
-		wireExchange{line: "GET /v1/tasks/t-1/inbox?member_id=lead",
-			response: `{"task_id":"t-1","member_id":"lead","cursor":{"task_id":"t-1","member_id":"lead","last_read_seq":3}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/reply", request: `{"author_id":"lead","worker_id":"w-1","body":"use RFC 4180"}`,
-			response: `{"post":{"id":"p-3","seq":4,"kind":"reply","body":"use RFC 4180"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/submit-verify", request: `{"worker_id":"w-1","summary":"ready"}`,
-			response: `{"worker":{"id":"w-1","head_sha":"abc123"},"ref_sha":"abc123","post":{"id":"p-4","seq":5,"kind":"submit_verify","ref_sha":"abc123"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/report-verify",
-			request:  `{"verifier_id":"w-2","target_id":"w-1","ref_sha":"abc123","result":"fail","summary":"failed"}`,
-			response: `{"post":{"id":"p-5","seq":6,"kind":"verify_fail"},"escalated":true,"rework_num":3,"task_status":"waiting_confirmation"}`},
-		wireExchange{line: "POST /v1/tasks/t-1/ask-lead", request: `{"worker_id":"w-1","question":"quote all fields?"}`,
+		wireExchange{line: "POST /v2/tasks/t-1/submit", request: `{"worker_id":"w-1","summary":"ready"}`,
+			response: `{"worker":{"id":"w-1","head_sha":"abc123"},"ref_sha":"abc123","post":{"id":"p-4","seq":5,"kind":"submit","ref_sha":"abc123"}}`},
+		wireExchange{line: "POST /v2/tasks/t-1/verdict",
+			request:  `{"actor_id":"w-2","delivery_seq":5,"ref_sha":"abc123","result":"fail","summary":"failed"}`,
+			response: `{"post":{"id":"p-5","seq":6,"kind":"verdict"},"escalated":true,"rework_num":3,"task_status":"waiting_confirmation"}`},
+		wireExchange{line: "POST /v2/tasks/t-1/ask-lead", request: `{"worker_id":"w-1","question":"quote all fields?"}`,
 			response: `{"post":{"id":"p-6","seq":7,"kind":"clarification","body":"quote all fields?"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/wait", request: `{"since_seq":1,"timeout_seconds":5}`,
+		wireExchange{line: "POST /v2/tasks/t-1/wait", request: `{"since_seq":1,"timeout_seconds":5}`,
 			response: `{"event":{"type":"ready_for_lead","task_id":"t-1","seq":7,"summary":"verified"}}`},
-		wireExchange{line: "GET /v1/tasks/t-1/permissions?pending_only=true",
-			response: `{"task_id":"t-1","mode":"lead_delegated","permissions":[{"id":"perm-1","worker_id":"w-1","decision":"pending"}]}`},
-		wireExchange{line: "POST /v1/tasks/t-1/permissions/perm-1/approve", request: `{"decision":"allow","decided_by":"lead_delegated"}`,
-			response: `{"permission":{"id":"perm-1","decision":"allow","decided_by":"lead_delegated"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/approval-mode", request: `{"mode":"always_allow","updated_by":"user"}`,
-			response: `{"task":{"id":"t-1","lead_approval_mode":"always_allow"}}`},
-		wireExchange{line: "POST /v1/tasks/t-1/merge-authorization", request: `{"allow_lead_merge":true}`,
-			response: `{"id":"t-1","allow_lead_merge":true}`},
-		wireExchange{line: "POST /v1/tasks/t-1/merge", request: `{"worker_name":"fixer","actor":"lead"}`,
+		wireExchange{line: "POST /v2/tasks/t-1/merge", request: `{"worker_name":"fixer","target_branch":"main","expected_sha":"def456","user_authorized":true}`,
 			response: `{"merged":true,"task_status":"active","branch_name":"swarm/t-1/fixer","merged_sha":"def456"}`},
-		wireExchange{line: "GET /v1/tasks/t-1/diff?worker_name=fixer",
+		wireExchange{line: "GET /v2/tasks/t-1/diff?worker_name=fixer",
 			response: `{"task_id":"t-1","diffs":[{"worker_name":"fixer","head_sha":"abc123","patch":"+fixed"}]}`},
-		wireExchange{line: "POST /v1/tasks/t-1/complete", request: `{"summary":"done"}`, response: `{"id":"t-1","status":"completed"}`},
-		wireExchange{line: "POST /v1/tasks/t-1/cancel", request: `{"reason":"test"}`, response: `{"id":"t-1","status":"cancelled"}`},
+		wireExchange{line: "POST /v2/tasks/t-1/complete", request: `{"summary":"done"}`, response: `{"id":"t-1","status":"completed"}`},
+		wireExchange{line: "POST /v2/tasks/t-1/cancel", request: `{"reason":"test"}`, response: `{"id":"t-1","status":"cancelled"}`},
 	)
 	ctx := t.Context()
 	check := func(name string, ok bool, err error) {
@@ -360,15 +209,15 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	check("ValidateProfiles", val != nil && val.Valid && len(val.Issues) == 1, err)
 	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: "/repo", Title: "Fix CSV", Goal: "Fix export",
-		LeadAgent: protocol.AgentAntigravity, LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true,
+		LeadAgent: protocol.AgentAntigravity, Isolated: true,
 	})
-	check("CreateTask", created != nil && created.Task.ID == "t-1" && created.Task.AllowLeadMerge, err)
+	check("CreateTask", created != nil && created.Task.ID == "t-1" && created.Task.Isolated, err)
 	tasks, err := cli.ListTasks(ctx, ListTasksFilter{WorkspaceID: "ws-1", Status: protocol.TaskActive})
 	check("ListTasks", tasks != nil && len(tasks.Tasks) == 1, err)
 	snap, err := cli.GetTask(ctx, "t-1")
 	check("GetTask", snap != nil && snap.LatestBoardSeq == 5, err)
 	spawned, err := cli.SpawnWorker(ctx, "t-1", protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix it"})
-	check("SpawnWorker", spawned != nil && spawned.Worker.ID == "w-1" && spawned.BriefPost != nil, err)
+	check("SpawnWorker", spawned != nil && spawned.Worker.ID == "w-1" && spawned.AssignmentPost != nil, err)
 	stopped, err := cli.StopWorker(ctx, "t-1", "w-1", protocol.StopWorkerRequest{Reason: "pause"})
 	check("StopWorker", stopped != nil && stopped.Worker.Status == protocol.WorkerStopped, err)
 	retry, err := cli.RetryWorker(ctx, "t-1", "w-1", protocol.RetryWorkerRequest{Prompt: "continue"})
@@ -379,27 +228,15 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	check("ListBoard", board != nil && board.LatestSeq == 2, err)
 	posted, err := cli.PostMessage(ctx, "t-1", protocol.PostMessageRequest{AuthorID: "lead", Kind: protocol.PostProgress, Body: "update"})
 	check("PostMessage", posted != nil && posted.Post.Seq == 3, err)
-	inbox, err := cli.Inbox(ctx, "t-1", "lead")
-	check("Inbox", inbox != nil && inbox.MemberID == "lead", err)
-	reply, err := cli.Reply(ctx, "t-1", protocol.ReplyRequest{AuthorID: "lead", WorkerID: "w-1", Body: "use RFC 4180"})
-	check("Reply", reply != nil && reply.Post.Seq == 4 && reply.Post.Kind == protocol.PostReply, err)
-	sub, err := cli.SubmitVerify(ctx, "t-1", protocol.SubmitVerifyRequest{WorkerID: "w-1", Summary: "ready"})
-	check("SubmitVerify", sub != nil && sub.RefSHA == "abc123", err)
-	rep, err := cli.ReportVerify(ctx, "t-1", protocol.ReportVerifyRequest{VerifierID: "w-2", TargetID: "w-1", RefSHA: "abc123", Result: protocol.VerifyFail, Summary: "failed"})
-	check("ReportVerify", rep != nil && rep.Escalated && rep.ReworkNum == 3, err)
+	sub, err := cli.Submit(ctx, "t-1", protocol.SubmitRequest{WorkerID: "w-1", Summary: "ready"})
+	check("Submit", sub != nil && sub.RefSHA == "abc123", err)
+	rep, err := cli.Verdict(ctx, "t-1", protocol.VerdictRequest{ActorID: "w-2", DeliverySeq: 5, RefSHA: "abc123", Result: protocol.VerdictFail, Summary: "failed"})
+	check("Verdict", rep != nil && rep.Escalated && rep.ReworkNum == 3, err)
 	question, err := cli.AskLead(ctx, "t-1", protocol.AskLeadRequest{WorkerID: "w-1", Question: "quote all fields?"})
 	check("AskLead", question != nil && question.Post.Seq == 7 && question.Post.Kind == protocol.PostClarification, err)
-	waitResp, err := cli.Wait(ctx, "t-1", protocol.WaitRequest{SinceSeq: 1, TimeoutSeconds: 5})
+	waitResp, err := cli.Wait(ctx, "t-1", protocol.WaitRequest{SinceSeq: new(int64(1)), TimeoutSeconds: 5})
 	check("Wait", waitResp != nil && waitResp.Event.Type == protocol.EventReadyForLead, err)
-	perms, err := cli.ListPermissions(ctx, "t-1", true)
-	check("ListPermissions", perms != nil && len(perms.Permissions) == 1, err)
-	appr, err := cli.ApprovePermission(ctx, "t-1", "perm-1", protocol.ApprovePermissionRequest{Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByLeadDelegated})
-	check("ApprovePermission", appr != nil && appr.Permission.DecidedBy == protocol.DecidedByLeadDelegated, err)
-	modeResp, err := cli.SetApprovalMode(ctx, "t-1", protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: protocol.MemberUser})
-	check("SetApprovalMode", modeResp != nil && modeResp.Task.LeadApprovalMode == protocol.ApprovalAlwaysAllow, err)
-	authTask, err := cli.SetLeadMergeAuthorization(ctx, "t-1", true)
-	check("SetLeadMergeAuthorization", authTask != nil && authTask.AllowLeadMerge, err)
-	mergeResp, err := cli.Merge(ctx, "t-1", protocol.MergeRequest{WorkerName: "fixer", Actor: "lead"})
+	mergeResp, err := cli.Merge(ctx, "t-1", protocol.MergeRequest{WorkerName: "fixer", TargetBranch: "main", ExpectedSHA: "def456", UserAuthorized: true})
 	check("Merge", mergeResp != nil && mergeResp.Merged && mergeResp.MergedSHA == "def456", err)
 	diffResp, err := cli.Diff(ctx, "t-1", DiffOptions{WorkerName: "fixer"})
 	check("Diff", diffResp != nil && len(diffResp.Diffs) == 1, err)
@@ -418,7 +255,7 @@ func TestClientStructuredErrorDecoding(t *testing.T) {
 		})
 	})
 
-	_, err := cli.Merge(t.Context(), "t-1", protocol.MergeRequest{WorkerName: "fixer"})
+	_, err := cli.Merge(t.Context(), "t-1", protocol.MergeRequest{WorkerName: "fixer", TargetBranch: "main", ExpectedSHA: "abc", UserAuthorized: true})
 	var pe *protocol.Error
 	if !protocol.IsCode(err, protocol.ErrMergeConflict) || !errors.As(err, &pe) || pe.Details["files"] == nil {
 		t.Fatalf("expected structured ErrMergeConflict with details, got %v", err)
@@ -438,7 +275,7 @@ func TestClientLazyStartSingleflightDisabledAndTimeout(t *testing.T) {
 				testutil.StartUnixHTTPGracefully(t, socketPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
 					case protocol.PathHealth:
-						testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", PID: 99})
+						testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", APIVersion: 2, PID: 99})
 					case protocol.PathTasks:
 						testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: []protocol.Task{{ID: "t-lazy"}}})
 					default:
@@ -530,7 +367,7 @@ func TestClientListBoardSeqs(t *testing.T) {
 
 	cli := startMockClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/tasks/t-1/board":
 			gotSeqsQuery = r.URL.Query().Get("seqs")
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
 				TaskID: "t-1", Posts: []protocol.BoardPost{{Seq: 1}, {Seq: 4}, {Seq: 7}},

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strings"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/stillpluto/swarx/internal/daemon"
 	"github.com/stillpluto/swarx/internal/mcp"
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 )
 
 func init() {
@@ -28,12 +28,12 @@ func (a *invocation) cmdDaemon(ctx context.Context, args []string) int {
 	cfg := DaemonConfig{
 		SocketPath: a.socketPath,
 		ConfigDir:  defaultConfigDir(),
-		StateDir:   strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")),
+		StateDir:   strings.TrimSpace(os.Getenv(client.EnvStateDir)),
 		Foreground: true,
 	}
 
 	fs := a.newFlagSet("daemon")
-	fs.StringVar(&cfg.DBPath, "db", "", "SQLite database path (defaults to <state-dir>/state.db)")
+	fs.StringVar(&cfg.DBPath, "db", "", "SQLite database path (defaults to <state-dir>/"+store.DefaultDBName+")")
 	fs.StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "Global configuration directory ($SWARX_CONFIG_DIR or ~/.config/swarx)")
 	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "State directory ($SWARX_STATE_DIR or derived from --socket)")
 	fs.BoolVar(&cfg.Foreground, "foreground", cfg.Foreground, "Run daemon in foreground")
@@ -68,7 +68,7 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		modeStr   = string(mcp.ModeLead)
 		taskID    string
 		workerID  string
-		token     = os.Getenv(client.EnvWorkerToken)
+		token     string
 		workspace string
 		leadAgent string
 	)
@@ -85,18 +85,21 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		return code
 	}
 
+	if token == "" {
+		token = os.Getenv(client.EnvWorkerToken)
+	}
 	mode := mcp.Mode(strings.TrimSpace(modeStr))
 	if !mode.Valid() {
 		return a.failArg("invalid --mode %q (want lead or worker)", modeStr)
+	}
+	if mode == mcp.ModeWorker && strings.TrimSpace(token) == "" {
+		return a.failArg("worker mode requires --token or %s", client.EnvWorkerToken)
 	}
 	if mode == mcp.ModeLead && workspace == "" {
 		workspace = a.defaultWorkspace("")
 	}
 
 	cli := a.openClient(a.globalOpts, func(opts *client.Options) {
-		if mode == mcp.ModeLead && foregroundSessionSource() == "" {
-			opts.LeadSource = fmt.Sprintf("mcp:%d", os.Getpid())
-		}
 		if mode == mcp.ModeWorker {
 			opts.WorkerToken = token
 			opts.WorkerID = workerID
@@ -104,9 +107,8 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 	})
 
 	srv, err := mcp.NewServer(cli, mcp.Config{
-		Mode:                 mode,
-		ViewMode:             a.viewMode,
-		OpenView:             a.openTaskView,
+		Mode: mode,
+
 		TaskID:               taskID,
 		WorkerID:             workerID,
 		WorkerToken:          token,

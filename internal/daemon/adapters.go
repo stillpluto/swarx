@@ -2,19 +2,15 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/stillpluto/swarx/internal/acp"
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/policy"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/swarm"
-	"github.com/stillpluto/swarx/internal/worktree"
 )
 
 // --- ACP Runtime Adapter ---
@@ -88,35 +84,8 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			}
 		},
 	}
-	if cfg.OnPermission != nil {
-		spec.OnPermission = func(pctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
-			userApprovalReason, defaultUserApprovalReason := workerUserApprovalReasons(req, scopedWorkerMCP)
-			prompt := swarm.PermissionPrompt{
-				ToolName:                  req.Normalized.ToolName,
-				Action:                    classifyNormalizedAction(req),
-				Command:                   req.Normalized.Command,
-				Paths:                     req.Normalized.Paths,
-				Cwd:                       req.Normalized.Cwd,
-				CommandOrPath:             req.Normalized.CommandOrPath,
-				RawParams:                 req.Normalized.RawParams,
-				UserApprovalReason:        userApprovalReason,
-				DefaultUserApprovalReason: defaultUserApprovalReason,
-			}
-			if len(req.Normalized.Paths) > 0 {
-				prompt.Path = req.Normalized.Paths[0]
-			}
-			allowed, err := cfg.OnPermission(pctx, prompt)
-			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return acp.PermissionResolution{Outcome: acp.PermissionCancelled}, nil
-				}
-				return acp.PermissionResolution{}, err
-			}
-			if allowed {
-				return acp.PermissionResolution{Outcome: acp.PermissionAllowOnce}, nil
-			}
-			return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
-		}
+	spec.OnPermission = func(_ context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
+		return resolveWorkerPermission(req), nil
 	}
 	if cfg.OnCatalog != nil {
 		spec.OnNewSessionConfig = func(options []acp.ConfigOption) error {
@@ -143,20 +112,25 @@ func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) 
 	return supportsScopedMCP(cfg.Profile.Agent) && swarm.IsScopedWorkerMCP(servers, cfg.TaskID, cfg.WorkerID)
 }
 
-func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
-	if !supportsScopedMCP(req.Driver) {
-		return "", ""
+// resolveWorkerPermission is independent of task state, storage and approval UI.
+func resolveWorkerPermission(req acp.PermissionPrompt) acp.PermissionResolution {
+	tc := req.Normalized
+	if req.Driver == protocol.AgentCodex && tc.ToolName == "request_permissions" {
+		return acp.PermissionResolution{
+			Outcome: acp.PermissionRejectOnce,
+			Reason:  "Additional sandbox access requires the lead to address the request in the original conversation.",
+		}
 	}
-	if req.Driver == protocol.AgentCodex && req.Normalized.ToolName == "request_permissions" {
-		return "Additional sandbox access requires user approval. Review the requested scopes in the permission details.", ""
+	command := tc.Command
+	// MCP arguments named "command" may be evidence or ordinary text.
+	if tc.MCPServer != "" {
+		command = ""
 	}
-	if server := req.Normalized.MCPServer; server != "" && !(scopedWorkerMCP && server == "swarx") {
-		return "", "This MCP tool is outside the task's scoped Swarx server and has no matching policy rule. User approval is required."
+	decision := policy.CheckGuardrail(policy.GuardRequest{ToolName: tc.ToolName, Command: command})
+	if decision.Blocked {
+		return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce, Reason: decision.Reason}
 	}
-	if req.Driver == protocol.AgentOpenCode && req.Normalized.ToolKind == "other" && req.Normalized.MCPServer == "" {
-		return "", "OpenCode reported an unclassified tool with no matching policy rule. User approval is required."
-	}
-	return "", ""
+	return acp.PermissionResolution{Outcome: acp.PermissionAllowOnce}
 }
 
 type acpSessionAdapter struct {
@@ -169,181 +143,6 @@ func (s *acpSessionAdapter) Prompt(ctx context.Context, text string) (swarm.Turn
 		return swarm.TurnResult{}, err
 	}
 	return swarm.TurnResult{StopReason: res.StopReason, Text: res.Text}, nil
-}
-
-func classifyNormalizedAction(req acp.PermissionPrompt) policy.ActionKind {
-	tc := req.Normalized
-	if req.Driver == protocol.AgentOpenCode || req.Driver == protocol.AgentClaude {
-		switch tc.ToolKind {
-		case "read", "edit", "search":
-			if len(tc.Paths) == 0 {
-				return policy.ActionUnresolvedTarget
-			}
-		case "execute":
-			if tc.Command == "" {
-				return policy.ActionUnresolvedTarget
-			}
-		}
-	}
-	name := strings.ToLower(strings.TrimSpace(tc.ToolName))
-	kind := strings.ToLower(strings.TrimSpace(tc.ToolKind))
-	if tc.MCPServer != "" || strings.HasPrefix(name, "mcp_") || strings.HasPrefix(name, "worker_") || strings.HasPrefix(name, "swarm_") {
-		return policy.ActionMCPTool
-	}
-	if strings.TrimSpace(tc.Command) != "" || kind == "execute" {
-		return policy.ActionCommand
-	}
-	switch kind {
-	case "read", "search":
-		return policy.ActionFileRead
-	case "edit", "write", "delete", "move":
-		return policy.ActionFileWrite
-	}
-	if strings.Contains(name, "read") || strings.Contains(name, "view") || strings.Contains(name, "search") || strings.Contains(name, "list") || strings.Contains(name, "grep") {
-		return policy.ActionFileRead
-	}
-	if strings.Contains(name, "write") || strings.Contains(name, "edit") || strings.Contains(name, "patch") || strings.Contains(name, "create") || strings.Contains(name, "delete") {
-		return policy.ActionFileWrite
-	}
-	if len(tc.Paths) > 0 {
-		return policy.ActionFileWrite
-	}
-	return policy.ActionUnknown
-}
-
-// --- Worktree Manager Adapter ---
-
-type worktreeManagerAdapter struct {
-	opts []worktree.Option
-
-	mu       sync.Mutex
-	managers map[string]*worktree.Manager
-}
-
-// NewWorktreeManager constructs a swarm.WorktreeManager backed by
-// internal/worktree. Non-git workspace directories gracefully fall back to
-// shared-directory mode.
-func NewWorktreeManager(opts ...worktree.Option) swarm.WorktreeManager {
-	return &worktreeManagerAdapter{
-		opts:     opts,
-		managers: make(map[string]*worktree.Manager),
-	}
-}
-
-func (w *worktreeManagerAdapter) managerFor(repoRoot string) (*worktree.Manager, error) {
-	clean := filepath.Clean(repoRoot)
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if m, ok := w.managers[clean]; ok {
-		return m, nil
-	}
-	m, err := worktree.NewManager(clean, w.opts...)
-	if err != nil {
-		return nil, err
-	}
-	w.managers[clean] = m
-	return m, nil
-}
-
-func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, opts swarm.WorktreePrepareOptions) (swarm.WorktreeHandle, error) {
-	m, err := w.managerFor(repoRoot)
-	if err != nil {
-		// Non-git directory: fall back to shared directory when isolation wasn't explicitly forced.
-		if opts.Mode != protocol.WorktreeOn {
-			return swarm.WorktreeHandle{
-				TaskID:         opts.TaskID,
-				WorkerID:       opts.WorkerID,
-				WorkerName:     opts.WorkerName,
-				Mode:           protocol.WorktreeOff,
-				Shared:         true,
-				FallbackReason: protocol.WorktreeReasonGitUnavailable,
-				Path:           filepath.Clean(repoRoot),
-			}, nil
-		}
-		return swarm.WorktreeHandle{}, err
-	}
-
-	return m.Prepare(ctx, opts)
-}
-
-func (w *worktreeManagerAdapter) CommitAndAnchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, commitMessage string) (swarm.WorktreeAnchor, error) {
-	m, err := w.managerFor(repoRoot)
-	if err != nil {
-		if handle.Shared && len(handle.VerifyPaths) > 0 {
-			sha, err := worktree.SharedInputAnchor(ctx, handle.Path, handle.VerifyPaths)
-			return swarm.WorktreeAnchor{HeadSHA: sha}, err
-		}
-		if handle.Shared {
-			return swarm.WorktreeAnchor{
-				BranchName: handle.BranchName,
-				BaseSHA:    handle.BaseSHA,
-				HeadSHA:    handle.HeadSHA,
-			}, nil
-		}
-		return swarm.WorktreeAnchor{}, err
-	}
-	return m.CommitAnchor(ctx, handle, commitMessage)
-}
-
-func (w *worktreeManagerAdapter) VerifyAnchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, expectedSHA string) error {
-	m, err := w.managerFor(repoRoot)
-	if err != nil {
-		if handle.Shared && len(handle.VerifyPaths) > 0 {
-			return worktree.VerifySharedAnchor(ctx, handle, expectedSHA)
-		}
-		if handle.Shared {
-			return nil
-		}
-		return err
-	}
-	return m.VerifyAnchor(ctx, handle, expectedSHA)
-}
-
-func (w *worktreeManagerAdapter) Diff(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle) (protocol.BranchDiff, error) {
-	m, err := w.managerFor(repoRoot)
-	if err != nil {
-		if handle.Shared {
-			return protocol.BranchDiff{
-				WorkerID:   handle.WorkerID,
-				WorkerName: handle.WorkerName,
-			}, nil
-		}
-		return protocol.BranchDiff{}, err
-	}
-	return m.Diff(ctx, handle)
-}
-
-func (w *worktreeManagerAdapter) Merge(ctx context.Context, repoRoot string, opts swarm.WorktreeMergeOptions) (swarm.WorktreeMergeResult, error) {
-	m, err := w.managerFor(repoRoot)
-	if err != nil {
-		if opts.Handle.Shared {
-			return swarm.WorktreeMergeResult{
-				Merged:    true,
-				MergedSHA: opts.Handle.HeadSHA,
-			}, nil
-		}
-		return swarm.WorktreeMergeResult{}, err
-	}
-	res, err := m.Merge(ctx, opts)
-	// worktree.Manager.Merge returns BOTH a populated res.Conflict AND a
-	// typed error for all safe-pause states (unauthorized, sha_drift,
-	// dirty_worktree, merge_conflict). Preserve res.Conflict so Coordinator
-	// transitions cleanly to TaskWaitingMerge instead of aborting with an error.
-	if err != nil && res.Conflict == nil {
-		return swarm.WorktreeMergeResult{}, err
-	}
-	return res, nil
-}
-
-func (w *worktreeManagerAdapter) Cleanup(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, confirmedMerged bool, explicitDiscard bool) error {
-	m, err := w.managerFor(repoRoot)
-	if err != nil {
-		return nil
-	}
-	return m.Cleanup(ctx, handle, worktree.CleanupOptions{
-		ConfirmedMerged: confirmedMerged,
-		ExplicitDiscard: explicitDiscard,
-	})
 }
 
 // DefaultWorkerMCPConfig builds the restricted worker MCP server configuration

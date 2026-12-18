@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mattn/go-isatty"
 
@@ -29,7 +31,7 @@ func (a *invocation) cmdTeam(ctx context.Context, args []string) int {
   swarx team                            Guided setup in this directory
   swarx team [flags] "goal"             Two separate reviews, shared files
   swarx team --fix [flags] "goal"       One writer and an independent verifier
-  swarx team --task ID                  Follow an existing task without taking over
+  swarx team --task ID                  Follow a task using read-only snapshots
 
 Quote the goal and put all flags before it. Both members use your accounts.
 Review is a read-only instruction, not a filesystem sandbox. Fix edits in place.
@@ -37,7 +39,7 @@ Ctrl+C detaches. JSON returns the launch receipt or a single task report.`)
 		fs.PrintDefaults()
 	}
 	fs.StringVar(&req.WorkspacePath, "workspace", "", "Project root (defaults to cwd)")
-	fs.StringVar(&req.LeadAgent, "agent", "", "Client for self, e.g. codex or agy (defaults to the foreground client)")
+	fs.StringVar(&req.LeadAgent, "agent", "", "Client for self, agy, codex, claude, pi or opencode (defaults to the foreground client)")
 	fs.StringVar(&req.Profile, "profile", "", "Allowed profile for both members (defaults to self)")
 	fs.StringVar(&req.Reviewer, "reviewer", "", "Override second reviewer or verifier with another allowed profile")
 	fs.StringVar(&req.ForegroundModel, "foreground-model", "", "Model ID for synthesized self, or current to read the active Codex or Antigravity turn")
@@ -67,13 +69,10 @@ Ctrl+C detaches. JSON returns the launch receipt or a single task report.`)
 		input.scanner = bufio.NewScanner(stdin)
 	}
 	if taskID != "" {
-		if flags["view"] && a.viewMode != "off" {
-			return a.failArg("open an existing task with swarx view --task %s", taskID)
-		}
 		if fs.NArg() != 0 || req.DryRun || req.Fix || req.WorkspacePath != "" || req.Profile != "" || req.Reviewer != "" || req.LeadAgent != "" || req.ForegroundModel != "" {
 			return a.failArg("task %s already selected. Use team --task %s to follow it, or start a new team outside that task", taskID, taskID)
 		}
-		return a.followTeam(ctx, taskID, detach, input)
+		return a.followTeam(ctx, taskID, detach)
 	}
 	if fs.NArg() > 1 {
 		return a.failArg("quote the goal as one argument and put all flags before it")
@@ -111,7 +110,7 @@ Ctrl+C detaches. JSON returns the launch receipt or a single task report.`)
 				if n < 1 || n > len(open) {
 					return a.failArg("choose a listed task or enter a new goal")
 				}
-				return a.followTeam(ctx, open[n-1].ID, false, input)
+				return a.followTeam(ctx, open[n-1].ID, false)
 			}
 		} else {
 			req.Goal = input.ask("What should the team deliver? ")
@@ -132,11 +131,10 @@ Ctrl+C detaches. JSON returns the launch receipt or a single task report.`)
 		return a.failArg("a goal is required")
 	}
 	if req.LeadAgent == "" {
+		host, _, _ := strings.Cut(foregroundSessionSource(), ":")
 		switch {
-		case strings.HasPrefix(foregroundSessionSource(), "codex:"):
-			req.LeadAgent = protocol.AgentCodex
-		case strings.HasPrefix(foregroundSessionSource(), "agy:"):
-			req.LeadAgent = protocol.AgentAntigravity
+		case slices.Contains(teamAgents, host):
+			req.LeadAgent = host
 		case req.Profile != "" && req.Profile != "self" && req.Reviewer != "self":
 			req.LeadAgent = "shell"
 		default:
@@ -171,16 +169,12 @@ Ctrl+C detaches. JSON returns the launch receipt or a single task report.`)
 	if err := p.Launch(ctx, a.client()); err != nil {
 		return a.fail(err)
 	}
-	p.View = a.openTaskView(ctx, p.Task.ID, a.viewMode)
-	if !a.jsonOut {
-		printView(a.Stdout, p.View)
-	}
 	if a.jsonOut || detach {
 		return a.succeed(p, func(w io.Writer) {
-			fmt.Fprintf(w, "Dispatched %s  ·  approval=%s\nFollow: swarx team --task %s\n", p.Task.ID, p.Task.LeadApprovalMode, p.Task.ID)
+			fmt.Fprintf(w, "Dispatched %s\nFollow: swarx team --task %s\n", p.Task.ID, p.Task.ID)
 		})
 	}
-	return a.followTeam(ctx, p.Task.ID, false, input)
+	return a.followTeam(ctx, p.Task.ID, false)
 }
 
 type teamInput struct {
@@ -214,7 +208,7 @@ func (a *invocation) pickTeamProfile(ctx context.Context, r *team.Request, in *t
 	type choice struct{ agent, profile, label string }
 	var choices []choice
 	var profiles []protocol.ProfileView
-	for _, agent := range []string{protocol.AgentCodex, protocol.AgentAntigravity} {
+	for _, agent := range teamAgents {
 		list, err := a.client().ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: r.WorkspacePath, LeadAgent: agent, IncludeDetect: true})
 		if err != nil {
 			return err
@@ -276,4 +270,37 @@ func printTeamPlan(w io.Writer, p *team.Plan) {
 		fmt.Fprintf(w, "  @%-8s %s / %s  [%s]\n            %s.\n", m.Name, m.Agent, model, m.Profile, strings.TrimSuffix(duty, "."))
 	}
 	fmt.Fprintln(w)
+}
+
+var teamAgents = []string{protocol.AgentCodex, protocol.AgentAntigravity, protocol.AgentPi, protocol.AgentClaude, protocol.AgentOpenCode}
+
+// Follow only changes to the daemon's display. Never advance the lead wait cursor.
+func (a *invocation) followTeam(ctx context.Context, id string, once bool) int {
+	var previous string
+	for {
+		snap, err := a.client().GetTask(ctx, id)
+		if ctx.Err() != nil {
+			return 0
+		}
+		if err != nil {
+			return a.fail(err)
+		}
+		if once || a.jsonOut {
+			return a.succeed(snap, func(w io.Writer) { printSnapshot(w, snap) })
+		}
+		var out bytes.Buffer
+		printSnapshot(&out, snap)
+		if text := out.String(); text != previous {
+			fmt.Fprint(a.Stdout, text)
+			previous = text
+		}
+		if snap.Task.Status.Closed() {
+			return 0
+		}
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-time.After(5 * time.Second):
+		}
+	}
 }

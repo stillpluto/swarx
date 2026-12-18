@@ -22,7 +22,7 @@ const (
 func (s *ACPSession) routeCodexApprovals(ctx context.Context) error {
 	mode, ok := s.findConfigOption(codexModeConfigID, codexModeConfigID)
 	if !ok || mode.CurrentValue == "" {
-		s.recordWarning(string(s.sessionID), "Codex ACP did not report its permission mode. Swarx evaluates and audits only permission requests forwarded by the driver.")
+		s.recordWarning(string(s.sessionID), "Codex ACP did not report its permission mode. Swarx guardrails apply to permission requests forwarded by the driver.")
 		return nil
 	}
 	switch mode.CurrentValue {
@@ -33,7 +33,7 @@ func (s *ACPSession) routeCodexApprovals(ctx context.Context) error {
 			return s.selectCodexWorkspaceMode(ctx, mode.ID)
 		}
 	}
-	s.recordWarning(string(s.sessionID), fmt.Sprintf("Codex ACP retained permission mode %q. Swarx evaluates and audits only permission requests forwarded by the driver.", mode.CurrentValue))
+	s.recordWarning(string(s.sessionID), fmt.Sprintf("Codex ACP retained permission mode %q. Swarx guardrails apply to permission requests forwarded by the driver.", mode.CurrentValue))
 	return nil
 }
 

@@ -70,7 +70,7 @@ func TestOpenCodeWorkerSelectsAdvertisedConfiguration(t *testing.T) {
 			if err := json.Unmarshal([]byte(openedSpec.Env["OPENCODE_CONFIG_CONTENT"]), &config); err != nil {
 				t.Fatal("cannot parse injected OpenCode configuration")
 			}
-			if config.Model != "opencode/fixture-default" || config.Agent["custom"].Mode != "primary" || config.Agent["compaction"].Temperature != 0.3 || config.Agent[openedSpec.Mode].Permission["*"] != "ask" || config.Agent[openedSpec.Mode].Permission["task"] != "deny" {
+			if config.Model != "opencode/fixture-default" || config.Agent["custom"].Mode != "primary" || config.Agent["compaction"].Temperature != 0.3 || config.Agent[openedSpec.Mode].Permission["*"] != "" || config.Agent[openedSpec.Mode].Permission["task"] != "deny" {
 				t.Fatal("worker permission mode or caller configuration was lost")
 			}
 			if tc.model == "" {

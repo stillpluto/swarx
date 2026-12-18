@@ -54,11 +54,13 @@ func (a *invocation) cmdContext(ctx context.Context, args []string) int {
 	if strings.TrimSpace(*id) == "" || fs.NArg() != 0 {
 		return a.failArg("usage: %s", usage)
 	}
+	var source string
 	switch req.Action {
 	case "enable":
-		host, conversation, _ := strings.Cut(currentLeadSource(), ":")
+		source = foregroundSessionSource()
+		host, conversation, _ := strings.Cut(source, ":")
 		if !evidence.KnownHost(host) || !evidence.ValidID(conversation) {
-			return a.failArg("run context enable in the foreground host session that owns the task")
+			return a.failArg("run context enable in the foreground host session")
 		}
 		if host != "agy" && (req.Scope != evidence.ScopeTools || os.Getenv("ANTIGRAVITY_SOURCE_METADATA") != "" || os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "") {
 			return a.failArg("use --scope tools from the current foreground session; tests-only sharing requires agy")
@@ -66,12 +68,13 @@ func (a *invocation) cmdContext(ctx context.Context, args []string) int {
 		if host == "agy" {
 			id, step := agysession.CurrentCommandStep()
 			if id == "" || id != conversation {
-				return a.failArg("run context enable from the foreground agy run_command step that owns this task")
+				return a.failArg("run context enable from the foreground agy run_command step")
 			}
 			req.Step = &step
 		}
 		req.Root = a.defaultWorkspace("")
 	case "import":
+		source = foregroundSessionSource()
 		req.Root = a.defaultWorkspace("")
 		if stdin {
 			if req.Path != "" || evidence.ImportSource(req.Source) == "" {
@@ -87,7 +90,10 @@ func (a *invocation) cmdContext(ctx context.Context, args []string) int {
 			return a.failArg("provide --path or --stdin --source LABEL")
 		}
 	}
-	res, err := a.client().ControlContext(ctx, *id, req)
+	cli := a.openClient(a.globalOpts, func(opts *client.Options) {
+		opts.ContextSource = source
+	})
+	res, err := cli.ControlContext(ctx, *id, req)
 	if err == nil && req.Action == "enable" && req.Scope == evidence.ScopeTools && res.Scope != req.Scope {
 		return a.fail(protocol.NewError(protocol.ErrConflict, "daemon did not confirm tools scope; check swarx doctor and restart the daemon"))
 	}
@@ -170,4 +176,22 @@ func (a *invocation) ingestHook(ctx context.Context, args []string) int {
 		}
 	}
 	return 0
+}
+
+func foregroundSessionSource() string {
+	for _, pair := range [][2]string{
+		{"agy:", agysession.CurrentConversationID()},
+		// A project plugin identifies the active OpenCode shell even when
+		// the client was launched from a parent with its own thread ID.
+		{"opencode:", os.Getenv("SWARX_OPENCODE_SESSION_ID")},
+		{"pi:", os.Getenv("PI_SESSION_ID")},
+		{"codex:", os.Getenv("CODEX_THREAD_ID")},
+		{"claude:", os.Getenv("CLAUDE_CODE_SESSION_ID")},
+		{"claude:", os.Getenv("CLAUDE_SESSION_ID")},
+	} {
+		if id := strings.TrimSpace(pair[1]); id != "" {
+			return pair[0] + id
+		}
+	}
+	return ""
 }

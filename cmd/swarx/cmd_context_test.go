@@ -53,7 +53,6 @@ func TestContextIngestNeverStartsDaemonOrChangesToolResult(t *testing.T) {
 
 func TestContextEnableUsesForegroundCommandNotTaskEnvironment(t *testing.T) {
 	for _, key := range []string{
-		"SWARX_LEAD_SOURCE",
 		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
 		"CODEX_THREAD_ID",
 		"SWARX_OPENCODE_SESSION_ID",
@@ -91,13 +90,13 @@ func TestContextEnableUsesForegroundCommandNotTaskEnvironment(t *testing.T) {
 	t.Setenv(client.EnvWorkerToken, "")
 	runAppOK(t, md.sock, "context", "enable", "--task", "task")
 	req := md.Last()
-	if req.Path != "/v1/tasks/task/context" || req.Headers.Get(protocol.HeaderLeadSource) != "agy:current" || req.Body["root"] != "/repo" || req.Body["step"] != float64(7) || req.Body["action"] != "enable" {
+	if req.Path != "/v2/tasks/task/context" || req.Headers.Get(client.HeaderContextSource) != "agy:current" || req.Body["root"] != "/repo" || req.Body["step"] != float64(7) || req.Body["action"] != "enable" {
 		t.Fatal("binding was not tied to the current agy command and explicit task")
 	}
 }
 
 func TestContextHostShellIdentity(t *testing.T) {
-	for _, key := range []string{"SWARX_LEAD_SOURCE", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_ROOT_CONVERSATION_ID", "SWARX_OPENCODE_SESSION_ID", "PI_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", client.EnvWorkerToken} {
+	for _, key := range []string{"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA", "ANTIGRAVITY_ROOT_CONVERSATION_ID", "SWARX_OPENCODE_SESSION_ID", "PI_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", client.EnvWorkerToken} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("CODEX_THREAD_ID", "parent")
@@ -115,7 +114,7 @@ func TestContextHostShellIdentity(t *testing.T) {
 			})
 			runAppOK(t, md.sock, "context", "enable", "--task", "task", "--scope", "tools")
 			req := md.Last()
-			if req.Headers.Get(protocol.HeaderLeadSource) != host.name+":native" || req.Body["scope"] != "tools" || req.Body["step"] != nil {
+			if req.Headers.Get(client.HeaderContextSource) != host.name+":native" || req.Body["scope"] != "tools" || req.Body["step"] != nil {
 				t.Fatal("did not use the active native session")
 			}
 		})

@@ -21,14 +21,16 @@ func fakeLookPath(bins map[string]string) LookPathFunc {
 }
 
 var defaultLP = fakeLookPath(map[string]string{
-	"agy":       "/opt/homebrew/bin/agy",
-	"codex":     "/opt/homebrew/bin/codex",
-	"codex-acp": "/opt/homebrew/bin/codex-acp",
-	"pi":        "/opt/homebrew/bin/pi",
-	"claude":    "/opt/homebrew/bin/claude",
+	"agy":             "/opt/homebrew/bin/agy",
+	"codex":           "/opt/homebrew/bin/codex",
+	"codex-acp":       "/opt/homebrew/bin/codex-acp",
+	"pi":              "/opt/homebrew/bin/pi",
+	"claude":          "/opt/homebrew/bin/claude",
+	"claude-code-acp": "/opt/homebrew/bin/claude-code-acp",
+	"opencode":        "/opt/homebrew/bin/opencode",
 })
 
-func TestDefaultSelfSynthesisNeverAuthorizesOtherLocalCLIs(t *testing.T) {
+func TestDefaultSelfSynthesisAndAllDriverDiscovery(t *testing.T) {
 	globalPath := filepath.Join(t.TempDir(), "global", "profiles.yaml") // intentionally absent
 	res, err := Resolve(ResolveOptions{
 		GlobalPath: globalPath,
@@ -49,15 +51,12 @@ func TestDefaultSelfSynthesisNeverAuthorizesOtherLocalCLIs(t *testing.T) {
 	for _, c := range res.Candidates {
 		found[c.Agent] = c
 	}
-	if !found["agy"].Installed || !found["agy"].Authorized {
-		t.Fatalf("expected agy installed+authorized, got %+v", found["agy"])
-	}
-	if !found["codex"].Authorized || !res.CatalogDriverAllowed("codex") {
-		t.Fatalf("expected default Codex catalog authorization")
-	}
-	for _, unauth := range []string{"pi", "claude"} {
-		if c := found[unauth]; !c.Installed || c.Authorized {
-			t.Fatalf("expected %s installed=true authorized=false, got %+v", unauth, c)
+	for _, agent := range []string{"agy", "codex", "pi", "opencode", "claude"} {
+		if !res.CatalogDriverAllowed(agent) {
+			t.Fatalf("expected %s catalog discovery enabled by default", agent)
+		}
+		if c := found[agent]; !c.Authorized {
+			t.Fatalf("expected %s authorized=true by default, got %+v", agent, c)
 		}
 	}
 }
@@ -141,12 +140,12 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 		codes[iss.ProfileID+":"+iss.Code] = iss.Severity
 	}
 	for key, want := range map[string]string{
-		"claude-thinking:thinking_unsupported":  "warning",
-		"pi-thinking:thinking_unsupported":      "",
-		"pi-thinking:driver_unavailable":        "",
+		"claude-thinking:thinking_unsupported":   "warning",
+		"pi-thinking:thinking_unsupported":       "",
+		"pi-thinking:driver_unavailable":         "",
 		"pi-bad-thinking:thinking_unknown_level": "warning",
-		"codex-fb:driver_npx_fallback":          "warning",
-		"bad-fallback:invalid_fallback":         "error",
+		"codex-fb:driver_npx_fallback":           "warning",
+		"bad-fallback:invalid_fallback":          "error",
 	} {
 		if codes[key] != want {
 			t.Fatalf("issue %s = %q, want %q (all=%+v)", key, codes[key], want, report.Issues)
@@ -204,20 +203,35 @@ func TestShellLeadDoesNotSynthesizeBrokenSelfProfile(t *testing.T) {
 	}
 }
 
-func TestPiSelfHiddenWhenExplicitPresetExcludedFromTask(t *testing.T) {
-	globalPath := filepath.Join(t.TempDir(), "profiles.yaml")
-	testutil.NoError(t, SetProfile(globalPath, Profile{ID: "pi-worker", Agent: protocol.AgentPi, BestFor: "Pi worker"}), "SetProfile")
-	res, err := Resolve(ResolveOptions{
-		GlobalPath:    globalPath,
-		LeadAgent:     protocol.AgentPi,
-		TaskAllowlist: []string{"self"},
-		LookPath:      defaultLP,
-	})
-	testutil.NoError(t, err, "Resolve")
-	if res.AgentAuthorized(protocol.AgentPi) {
-		t.Fatalf("expected pi NOT authorized when task allowlist excluded pi-worker")
-	}
-	if _, ok := res.ByID["self"]; ok {
-		t.Fatalf("expected synthesized pi self removed from ByID when explicit pi preset was narrowed out, got %+v", res.Profiles)
+func TestAllFiveDriversSynthesizeSelfEqually(t *testing.T) {
+	for _, agent := range []string{
+		protocol.AgentAntigravity,
+		protocol.AgentCodex,
+		protocol.AgentPi,
+		protocol.AgentOpenCode,
+		protocol.AgentClaude,
+	} {
+		res, err := Resolve(ResolveOptions{
+			DisableGlobal: true,
+			LeadAgent:     agent,
+			TaskAllowlist: []string{"self"},
+			LookPath:      defaultLP,
+		})
+		testutil.NoError(t, err, "Resolve "+agent)
+		p, ok := res.ByID["self"]
+		if !ok || p.Agent != agent || p.Source != "synthesized" {
+			t.Fatalf("expected synthesized self for %s, got ok=%v profile=%+v", agent, ok, p)
+		}
+		if !res.AgentAuthorized(agent) {
+			t.Fatalf("expected %s authorized via synthesized self", agent)
+		}
+		for _, candidate := range res.Candidates {
+			if candidate.Agent != agent && (candidate.Authorized || res.CatalogDriverAllowed(candidate.Agent)) {
+				t.Fatalf("self-only allowlist incorrectly authorizes %s", candidate.Agent)
+			}
+		}
+		if res.CatalogDriverAllowed(agent) {
+			t.Fatalf("self-only allowlist authorizes unrestricted %s model catalog", agent)
+		}
 	}
 }

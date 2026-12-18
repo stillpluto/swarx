@@ -1,11 +1,9 @@
 // Package worktree manages shared workspaces and on-demand isolated Git
 // worktrees for Swarx background workers.
 //
-// Isolated workers always commit to their own branch (`swarm/<task>/<worker>`)
-// producing an immutable commit SHA anchor for verification. Merging into the
-// main workspace/branch requires explicit authorization (`AllowLeadMerge` or
-// `Actor == "user"`), passes SHA drift and dirty-worktree guards, and safely
-// aborts without losing user edits on any conflict.
+// Isolated workers submit an existing commit on their dedicated branch for
+// verification. Merging requires the confirmed target branch and verified
+// commit SHA and preserves both workspaces on conflicts.
 package worktree
 
 import (
@@ -30,16 +28,15 @@ import (
 
 // Machine-readable reasons populated in protocol.MergeConflictInfo.Reason.
 const (
-	ReasonUnauthorized  = "unauthorized"
-	ReasonMergeConflict = "merge_conflict"
-	ReasonDirtyWorktree = "dirty_worktree"
-	ReasonSHADrift      = "sha_drift"
+	ReasonNonFastForward = "non_fast_forward"
+	ReasonMergeConflict  = "merge_conflict"
+	ReasonDirtyWorktree  = "dirty_worktree"
+	ReasonSHADrift       = "sha_drift"
 )
 
-const (
-	defaultAuthorName  = "Swarx"
-	defaultAuthorEmail = "swarx@local"
-)
+// ErrNotGitRepository distinguishes an ordinary non-Git directory from an
+// inaccessible or otherwise broken Git workspace.
+var ErrNotGitRepository = errors.New("not a Git repository")
 
 var invalidRefChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
@@ -77,12 +74,12 @@ type PrepareOptions struct {
 	WorkerName            string
 	Mode                  protocol.WorktreeMode
 	ExistingActiveWriters int
+	BaseSHA               string
 }
 
 // Handle identifies a prepared working directory for a worker (either the
 // shared repository root or an isolated Git worktree on its own branch).
 type Handle struct {
-	VerifyPaths     []string                 `json:"verify_paths,omitempty"`
 	TaskID          string                   `json:"task_id"`
 	WorkerID        string                   `json:"worker_id,omitempty"`
 	WorkerName      string                   `json:"worker_name"`
@@ -97,28 +94,26 @@ type Handle struct {
 	HeadSHA         string                   `json:"head_sha"`
 }
 
-// Anchor is the immutable commit snapshot created when a worker submits work
-// for verification.
+// Anchor is the immutable revision snapshot created when a worker submits work
+// for verification: a commit SHA for isolated branches, or a Git tree object ID
+// for shared Git workspaces.
 type Anchor struct {
-	BranchName   string   `json:"branch_name,omitempty"`
-	BaseSHA      string   `json:"base_sha"`
-	HeadSHA      string   `json:"head_sha"`
-	Committed    bool     `json:"committed"`
-	HasChanges   bool     `json:"has_changes"`
-	ChangedFiles []string `json:"changed_files,omitempty"`
-	Stat         string   `json:"stat,omitempty"`
-	PatchSummary string   `json:"patch_summary,omitempty"`
+	VersionKind  protocol.VersionKind `json:"version_kind"`
+	BranchName   string               `json:"branch_name,omitempty"`
+	BaseSHA      string               `json:"base_sha"`
+	HeadSHA      string               `json:"head_sha"`
+	HasChanges   bool                 `json:"has_changes"`
+	ChangedFiles []string             `json:"changed_files,omitempty"`
+	Stat         string               `json:"stat,omitempty"`
+	PatchSummary string               `json:"patch_summary,omitempty"`
 }
 
-// MergeOptions configures an attempt to merge a worker's verified branch into
-// the main branch/workspace.
+// MergeOptions configures an attempt to fast-forward merge a worker's verified
+// branch into the main branch/workspace.
 type MergeOptions struct {
-	Handle         Handle
-	ExpectedSHA    string
-	AllowLeadMerge bool
-	Actor          string // "user" or "lead" (defaults to "lead")
-	CleanupAfter   bool
-	CommitMessage  string
+	Handle       Handle
+	ExpectedSHA  string
+	TargetBranch string
 }
 
 // MergeResult captures the outcome of a merge attempt. When Merged is false,
@@ -128,7 +123,6 @@ type MergeResult struct {
 	BranchName      string                      `json:"branch_name,omitempty"`
 	MergedSHA       string                      `json:"merged_sha,omitempty"`
 	FastForward     bool                        `json:"fast_forward,omitempty"`
-	CleanedUp       bool                        `json:"cleaned_up,omitempty"`
 	Conflict        *protocol.MergeConflictInfo `json:"conflict,omitempty"`
 	ConflictedFiles []string                    `json:"conflicted_files,omitempty"`
 	Message         string                      `json:"message,omitempty"`
@@ -152,10 +146,14 @@ func NewManager(repoRoot string, opts ...Option) (*Manager, error) {
 	}
 	top, err := revParse(context.Background(), abs, "--show-toplevel")
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrInvalidArgument, "not a git repository", err)
+		if gitExited(err, 128) && strings.Contains(err.Error(), "not a git repository") {
+			return nil, ErrNotGitRepository
+		}
+		return nil, protocol.WrapError(protocol.ErrInvalidArgument, "resolve Git workspace", err)
 	}
-	if resolved, err := canonicalPath(top); err == nil {
-		top = resolved
+	top, err = canonicalPath(top)
+	if err != nil {
+		return nil, protocol.WrapError(protocol.ErrInternal, "resolve Git workspace path", err)
 	}
 
 	m := &Manager{repoRoot: top}
@@ -190,9 +188,20 @@ func ShouldIsolate(mode protocol.WorktreeMode, existingActiveWriters int) bool {
 	}
 }
 
+// A lossy Git ref conversion must never select a different candidate's
+// checkout. Keep simple names readable and disambiguate transformed names.
+func workerRefSegment(name string) string {
+	segment := sanitizeRefSegment(name, "worker")
+	if segment == name {
+		return segment
+	}
+	sum := sha256.Sum256([]byte(name))
+	return segment + "-" + hex.EncodeToString(sum[:6])
+}
+
 func branchName(taskID string, round int, workerName string) string {
 	taskSeg := sanitizeRefSegment(taskID, "task")
-	workerSeg := sanitizeRefSegment(workerName, "worker")
+	workerSeg := workerRefSegment(workerName)
 	if round > 1 {
 		// Use a distinct top-level ref prefix (`swarm-r<round>/...`) so a
 		// round-1 worker named `r2` (`swarm/<task>/r2`) can never cause a Git
@@ -204,7 +213,7 @@ func branchName(taskID string, round int, workerName string) string {
 
 func worktreePath(worktreeRoot, taskID string, round int, workerName string) string {
 	taskSeg := sanitizeRefSegment(taskID, "task")
-	workerSeg := sanitizeRefSegment(workerName, "worker")
+	workerSeg := workerRefSegment(workerName)
 	return filepath.Join(worktreeRoot, fmt.Sprintf("r%d", max(round, 1)), taskSeg, workerSeg)
 }
 
@@ -231,9 +240,16 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		return Handle{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", mode)
 	}
 
-	baseSHA, err := revParse(ctx, m.repoRoot, "--verify", "HEAD^{commit}")
+	baseRef := strings.TrimSpace(opts.BaseSHA)
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+	baseSHA, err := revParse(ctx, m.repoRoot, "--verify", baseRef+"^{commit}")
 	if err != nil {
-		return Handle{}, protocol.WrapError(protocol.ErrInvalidArgument, `resolve base ref "HEAD"`, err)
+		return Handle{}, protocol.WrapError(protocol.ErrInvalidArgument, "resolve worktree base commit", err)
+	}
+	if opts.BaseSHA != "" && baseSHA != opts.BaseSHA {
+		return Handle{}, protocol.NewError(protocol.ErrInvalidArgument, "base_sha must be the full commit SHA")
 	}
 
 	rootKind, rootBranch := taskRootGitCheckout(ctx, m.repoRoot)
@@ -270,8 +286,14 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 	}
 
 	// Attach an existing branch (e.g. resumed worker without checkout dir) or create a new one.
-	if branchExists(ctx, m.repoRoot, branch) {
-		_, _ = runGit(ctx, m.repoRoot, "worktree", "prune")
+	exists, err := findBranch(ctx, m.repoRoot, branch)
+	if err != nil {
+		return Handle{}, err
+	}
+	if exists {
+		if _, err := runGit(ctx, m.repoRoot, "worktree", "prune"); err != nil {
+			return Handle{}, protocol.WrapError(protocol.ErrInternal, "prune stale Git worktrees", err)
+		}
 		if _, err := runGit(ctx, m.repoRoot, "worktree", "add", wtPath, branch); err != nil {
 			return Handle{}, protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("attach existing branch %q worktree", branch), err)
 		}
@@ -307,78 +329,53 @@ func taskRootGitCheckout(ctx context.Context, repoRoot string) (protocol.TaskRoo
 	return protocol.TaskRootGitCheckout, branch
 }
 
-// CommitAnchor stages and commits any uncommitted changes in an isolated
-// worktree to its dedicated branch, returning an immutable commit SHA anchor.
-//
-// In shared workspace mode, it does not create a commit on the user's active
-// branch; instead it returns a content-hashed anchor (HEAD SHA when clean, or
-// HEAD+patch:<hash> when dirty) and working-tree diff summary.
-func (m *Manager) CommitAnchor(ctx context.Context, handle Handle, commitMessage string) (Anchor, error) {
+// Anchor records the version already present in the workspace. Isolated
+// delivery requires a clean worktree with a commit newer than its baseline.
+// The caller is responsible for explicitly authorizing and performing commits.
+func (m *Manager) Anchor(ctx context.Context, handle Handle) (Anchor, error) {
 	if strings.TrimSpace(handle.Path) == "" {
 		return Anchor{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
 
-	var (
-		headSHA    string
-		committed  bool
-		diffHandle = handle
-		err        error
-	)
-
+	versionKind := protocol.VersionCommit
+	var headRef string
+	var err error
 	if handle.Shared {
-		if headSHA, err = sharedHandleAnchor(ctx, handle); err != nil {
-			return Anchor{}, err
-		}
-	} else {
-		if handle.BranchName != "" {
-			curBranch, err := revParse(ctx, handle.Path, "--abbrev-ref", "HEAD")
-			if err != nil {
-				return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree branch", err)
-			}
-			if curBranch != handle.BranchName {
-				return Anchor{}, protocol.Errorf(protocol.ErrConflict, "worktree is on branch %q, expected %q", curBranch, handle.BranchName)
-			}
-		}
-
-		dirty, _, err := isDirty(ctx, handle.Path)
+		versionKind = protocol.VersionTree
+		headRef, err = SharedTreeID(ctx, handle.Path)
 		if err != nil {
 			return Anchor{}, err
 		}
-		if dirty {
-			if _, err := runGit(ctx, handle.Path, "add", "-A"); err != nil {
-				return Anchor{}, protocol.WrapError(protocol.ErrInternal, "stage worktree changes", err)
-			}
-			msg := strings.TrimSpace(commitMessage)
-			if msg == "" {
-				msg = fmt.Sprintf("swarm(%s): changes from %s", handle.TaskID, handle.WorkerName)
-			}
-			if _, err := runGit(ctx, handle.Path, gitCommitArgs("commit", "-m", msg)...); err != nil {
-				return Anchor{}, protocol.WrapError(protocol.ErrInternal, "commit worktree changes", err)
-			}
-			committed = true
-		}
-
-		if headSHA, err = revParse(ctx, handle.Path, "HEAD"); err != nil {
+	} else {
+		headRef, err = revParse(ctx, handle.Path, "HEAD")
+		if err != nil {
 			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD SHA", err)
 		}
-		diffHandle.HeadSHA = headSHA
+		if err := m.VerifyAnchor(ctx, handle, headRef); err != nil {
+			return Anchor{}, err
+		}
+		if handle.BaseSHA == "" || headRef == handle.BaseSHA {
+			return Anchor{}, protocol.NewError(protocol.ErrConflict, "isolated delivery requires a commit beyond the original baseline")
+		}
 	}
 
-	diff, err := m.Diff(ctx, diffHandle)
+	diff, err := m.Diff(ctx, handle)
 	if err != nil {
 		return Anchor{}, err
 	}
-	hasChanges := headSHA != handle.BaseSHA
-	branch := handle.BranchName
+	hasChanges := headRef != handle.BaseSHA
 	if handle.Shared {
-		branch = ""
-		hasChanges = len(diff.ChangedFiles) > 0 || (len(handle.VerifyPaths) == 0 && headSHA != handle.BaseSHA)
+		baseTree, err := revParse(ctx, handle.Path, "HEAD^{tree}")
+		if err != nil {
+			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read current commit tree", err)
+		}
+		hasChanges = headRef != baseTree
 	}
 	return Anchor{
-		BranchName:   branch,
+		VersionKind:  versionKind,
+		BranchName:   handle.BranchName,
 		BaseSHA:      handle.BaseSHA,
-		HeadSHA:      headSHA,
-		Committed:    committed,
+		HeadSHA:      headRef,
 		HasChanges:   hasChanges,
 		ChangedFiles: diff.ChangedFiles,
 		Stat:         diff.Stat,
@@ -412,17 +409,27 @@ func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA s
 			WithDetails(map[string]any{"branch": handle.BranchName, "expected_sha": expectedSHA, "actual_sha": branchSHA})
 	}
 
-	if handle.Path != "" {
-		if info, err := os.Stat(handle.Path); err == nil && info.IsDir() {
-			dirty, dirtyFiles, err := isDirty(ctx, handle.Path)
-			if err != nil {
-				return err
-			}
-			if dirty {
-				return protocol.Errorf(protocol.ErrSHADrift, "worktree %q has uncommitted modifications after anchor %s", handle.Path, expectedSHA).
-					WithDetails(map[string]any{"branch": handle.BranchName, "expected_sha": expectedSHA, "dirty_files": dirtyFiles})
-			}
-		}
+	if strings.TrimSpace(handle.Path) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "isolated worktree path is required")
+	}
+	curBranch, err := revParse(ctx, handle.Path, "--abbrev-ref", "HEAD")
+	if err != nil {
+		return protocol.WrapError(protocol.ErrInternal, "read worktree branch", err)
+	}
+	actualHead, err := revParse(ctx, handle.Path, "HEAD")
+	if err != nil {
+		return protocol.WrapError(protocol.ErrInternal, "read worktree HEAD", err)
+	}
+	if curBranch != handle.BranchName || actualHead != expectedSHA {
+		return protocol.Errorf(protocol.ErrSHADrift, "worktree %q no longer contains verified commit %s on branch %q", handle.Path, expectedSHA, handle.BranchName)
+	}
+	dirty, dirtyFiles, err := isDirty(ctx, handle.Path)
+	if err != nil {
+		return err
+	}
+	if dirty {
+		return protocol.Errorf(protocol.ErrSHADrift, "worktree %q has uncommitted modifications after anchor %s", handle.Path, expectedSHA).
+			WithDetails(map[string]any{"branch": handle.BranchName, "expected_sha": expectedSHA, "dirty_files": dirtyFiles})
 	}
 	return nil
 }
@@ -433,85 +440,39 @@ func (m *Manager) Diff(ctx context.Context, handle Handle) (protocol.BranchDiff,
 	if strings.TrimSpace(handle.Path) == "" {
 		return protocol.BranchDiff{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
-	if handle.Shared {
-		headSHA, err := revParse(ctx, handle.Path, "HEAD")
-		if err != nil {
-			return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "read HEAD SHA", err)
-		}
-		return readSharedDiff(func(args ...string) (string, error) {
-			return runGit(ctx, handle.Path, args...)
-		}, handle, headSHA, "HEAD")
-	}
-
-	headRef := handle.HeadSHA
-	if headRef == "" && handle.BranchName != "" {
-		headRef, _ = revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
-	}
-	if headRef == "" {
-		headRef, _ = revParse(ctx, handle.Path, "HEAD")
+	headRef, err := revParse(ctx, handle.Path, "HEAD")
+	if err != nil {
+		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD", err)
 	}
 	baseRef := handle.BaseSHA
-	if baseRef == "" {
+	if handle.Shared || baseRef == "" {
 		baseRef = headRef
 	}
-
-	diffRange := baseRef + ".." + headRef
-	namesOut, err := runGit(ctx, m.repoRoot, "diff", "--name-only", diffRange)
-	if err != nil {
-		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute diff file list", err)
-	}
-	statOut, err := runGit(ctx, m.repoRoot, "diff", "--stat", diffRange)
-	if err != nil {
-		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute diff stat", err)
-	}
-	patchOut, err := runGit(ctx, m.repoRoot, "diff", diffRange)
-	if err != nil {
-		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute unified diff", err)
-	}
-
-	return protocol.BranchDiff{
-		WorkerID:     handle.WorkerID,
-		WorkerName:   handle.WorkerName,
-		BranchName:   handle.BranchName,
-		BaseSHA:      baseRef,
-		HeadSHA:      headRef,
-		Stat:         strings.TrimSpace(statOut),
-		Patch:        patchOut,
-		ChangedFiles: splitNonEmptyLines(namesOut),
-	}, nil
+	return readWorkspaceDiff(ctx, handle, baseRef, headRef)
 }
 
-// Merge merges a verified isolated worker branch into the main repository
-// branch/workspace ONLY when authorized (`AllowLeadMerge == true` or
-// `Actor == "user"`).
+// Merge fast-forward merges a verified isolated worker branch into the main
+// repository branch/workspace. Authorization is handled in the foreground
+// conversation rather than a runtime switch.
 //
-// If unauthorized, SHA-drifted, main worktree is dirty, or git merge encounters
-// a conflict, Merge safely aborts without modifying or losing any user edits,
-// keeps the worker worktree and branch intact, and returns both a populated
-// MergeResult.Conflict and a structured *protocol.Error.
+// If the target branch mismatches, the verified SHA drifted, the main worktree
+// is dirty, or the branch cannot be fast-forwarded cleanly, Merge pauses
+// without modifying user edits or rewriting history and keeps the branch intact.
 func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	m.mergeMu.Lock()
 	defer m.mergeMu.Unlock()
 
 	h := opts.Handle
 	if h.Shared {
-		headSHA, err := m.MainHeadSHA(ctx)
-		if err != nil {
-			return MergeResult{}, err
-		}
-		return MergeResult{Merged: true, MergedSHA: headSHA, Message: "shared workspace already operates directly on main worktree"}, nil
+		return MergeResult{}, protocol.NewError(protocol.ErrInvalidArgument, "shared workspace has no isolated branch to merge")
 	}
 	if strings.TrimSpace(h.BranchName) == "" {
 		return MergeResult{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree branch name is required for merge")
 	}
 
-	actor := strings.TrimSpace(opts.Actor)
-	if actor == "" {
-		actor = protocol.MemberLead
-	}
 	expectedSHA := strings.TrimSpace(opts.ExpectedSHA)
-	if expectedSHA == "" {
-		expectedSHA = strings.TrimSpace(h.HeadSHA)
+	if expectedSHA == "" || strings.TrimSpace(opts.TargetBranch) == "" {
+		return MergeResult{}, protocol.NewError(protocol.ErrInvalidArgument, "explicit expected SHA and target branch are required")
 	}
 
 	makeConflict := func(reason string, code protocol.ErrorCode, msg string, files []string, actualHead string) (MergeResult, error) {
@@ -536,21 +497,17 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		return MergeResult{BranchName: h.BranchName, Conflict: info, ConflictedFiles: files, Message: msg}, err
 	}
 
-	// 1. Authorization gate.
-	if actor != protocol.MemberUser && !opts.AllowLeadMerge {
-		return makeConflict(ReasonUnauthorized, protocol.ErrMergeNotAuthorized,
-			fmt.Sprintf("merge of branch %q requires explicit user authorization (allow_lead_merge=false)", h.BranchName),
-			nil, expectedSHA)
+	// 1. Verify the explicit target branch is currently checked out.
+	target := strings.TrimSpace(opts.TargetBranch)
+	curBranch, err := revParse(ctx, m.repoRoot, "--abbrev-ref", "HEAD")
+	if err != nil {
+		return MergeResult{}, protocol.WrapError(protocol.ErrInternal, "read main branch", err)
+	}
+	if curBranch == "HEAD" || curBranch != target {
+		return MergeResult{}, protocol.Errorf(protocol.ErrConflict, "main workspace is on branch %q, expected %q", curBranch, target)
 	}
 
-	// 2. Immutable SHA drift gate.
-	if expectedSHA == "" {
-		sha, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+h.BranchName)
-		if err != nil {
-			return MergeResult{}, protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("resolve branch %q", h.BranchName), err)
-		}
-		expectedSHA = sha
-	}
+	// 2. Check the verified immutable SHA and worker checkout.
 	if err := m.VerifyAnchor(ctx, h, expectedSHA); err != nil {
 		if !protocol.IsCode(err, protocol.ErrSHADrift) {
 			return MergeResult{}, err
@@ -583,20 +540,23 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		return MergeResult{}, err
 	}
 
-	// 4. Merge using the verified immutable commit SHA directly (no TOCTOU drift).
-	mergeMsg := strings.TrimSpace(opts.CommitMessage)
-	if mergeMsg == "" {
-		mergeMsg = fmt.Sprintf("Merge branch '%s' (verified %s)", h.BranchName, shortSHA(expectedSHA))
-	}
-	if _, err := runGit(ctx, m.repoRoot, gitCommitArgs("merge", "--no-edit", "-m", mergeMsg, expectedSHA)...); err != nil {
-		conflictedOut, _ := runGit(ctx, m.repoRoot, "diff", "--name-only", "--diff-filter=U")
-		conflicted := splitNonEmptyLines(conflictedOut)
-		_, _ = runGit(ctx, m.repoRoot, "merge", "--abort")
-		msg := fmt.Sprintf("merge conflict while merging branch %q into main workspace", h.BranchName)
-		if len(conflicted) > 0 {
-			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(conflicted, ", "))
+	// 4. Fast-forward merge using the verified immutable commit SHA.
+	// An already-integrated commit is also a valid fast-forward outcome.
+	if _, err := runGit(ctx, m.repoRoot, "merge-base", "--is-ancestor", beforeHead, expectedSHA); err != nil {
+		if !gitExited(err, 1) {
+			return MergeResult{}, protocol.WrapError(protocol.ErrInternal, "check fast-forward ancestry", err)
 		}
-		return makeConflict(ReasonMergeConflict, protocol.ErrMergeConflict, msg, conflicted, expectedSHA)
+		alreadyMerged, err := m.IsMerged(ctx, expectedSHA)
+		if err != nil {
+			return MergeResult{}, err
+		}
+		if !alreadyMerged {
+			msg := fmt.Sprintf("branch %q (%s) cannot be fast-forwarded onto %s; preserve the branch, update/rebase per repository rules, and re-verify before merging", h.BranchName, shortSHA(expectedSHA), shortSHA(beforeHead))
+			return makeConflict(ReasonNonFastForward, protocol.ErrMergeConflict, msg, nil, expectedSHA)
+		}
+	}
+	if _, err := runGit(ctx, m.repoRoot, "merge", "--ff-only", expectedSHA); err != nil {
+		return MergeResult{}, protocol.WrapError(protocol.ErrInternal, "fast-forward merge verified commit", err)
 	}
 
 	afterHead, err := m.MainHeadSHA(ctx)
@@ -607,17 +567,10 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		Merged:      true,
 		BranchName:  h.BranchName,
 		MergedSHA:   afterHead,
-		FastForward: afterHead == expectedSHA && beforeHead != afterHead,
-		Message:     fmt.Sprintf("merged branch %q at %s", h.BranchName, shortSHA(afterHead)),
+		FastForward: true,
+		Message:     fmt.Sprintf("fast-forward merged branch %q at %s", h.BranchName, shortSHA(afterHead)),
 	}
-	if opts.CleanupAfter {
-		cleanupHandle := h
-		cleanupHandle.HeadSHA = expectedSHA
-		if err := m.Cleanup(ctx, cleanupHandle, CleanupOptions{ConfirmedMerged: true}); err != nil {
-			return res, err
-		}
-		res.CleanedUp = true
-	}
+
 	return res, nil
 }
 
@@ -661,7 +614,11 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 		}
 
 		var shasToVerify []string
-		if strings.TrimSpace(handle.BranchName) != "" && branchExists(ctx, m.repoRoot, handle.BranchName) {
+		exists, err := findBranch(ctx, m.repoRoot, handle.BranchName)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(handle.BranchName) != "" && exists {
 			tip, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
 			if err != nil {
 				return protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("resolve branch tip %q", handle.BranchName), err)
@@ -693,25 +650,27 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 		}
 		if _, err := os.Stat(handle.Path); err == nil {
 			if _, err := runGit(ctx, m.repoRoot, "worktree", "remove", "--force", handle.Path); err != nil {
-				if rmErr := os.RemoveAll(handle.Path); rmErr != nil {
-					return protocol.WrapError(protocol.ErrInternal, "remove worktree directory", err)
-				}
+				return protocol.WrapError(protocol.ErrInternal, "remove worktree directory", err)
 			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return protocol.WrapError(protocol.ErrInternal, "inspect worktree directory", err)
 		}
-		_, _ = runGit(ctx, m.repoRoot, "worktree", "prune")
+		if _, err := runGit(ctx, m.repoRoot, "worktree", "prune"); err != nil {
+			return protocol.WrapError(protocol.ErrInternal, "prune Git worktrees", err)
+		}
 		pruneEmptyWorktreeParents(handle.Path, m.worktreeRoot)
 	}
 
-	if strings.TrimSpace(handle.BranchName) != "" && branchExists(ctx, m.repoRoot, handle.BranchName) {
+	exists, err := findBranch(ctx, m.repoRoot, handle.BranchName)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(handle.BranchName) != "" && exists {
 		if _, err := runGit(ctx, m.repoRoot, "branch", "-D", handle.BranchName); err != nil {
 			return protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("delete worktree branch %q", handle.BranchName), err)
 		}
 	}
 	return nil
-}
-
-func gitCommitArgs(args ...string) []string {
-	return append([]string{"-c", "user.name=" + defaultAuthorName, "-c", "user.email=" + defaultAuthorEmail}, args...)
 }
 
 func canonicalPath(p string) (string, error) {
@@ -809,164 +768,146 @@ func truncateSummary(s string, maxBytes int) string {
 	return s[:cut] + "\n... (truncated)"
 }
 
-func branchExists(ctx context.Context, repoRoot, branch string) bool {
-	_, err := runGit(ctx, repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
-	return err == nil
-}
-
-func verificationGitArgs(args, paths []string) []string {
-	if len(paths) == 0 {
-		return args
+func findBranch(ctx context.Context, repoRoot, branch string) (bool, error) {
+	if strings.TrimSpace(branch) == "" {
+		return false, nil
 	}
-	return append(append(append([]string{"--literal-pathspecs"}, args...), "--"), paths...)
+	_, err := runGit(ctx, repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if err != nil && !gitExited(err, 1) {
+		return false, protocol.WrapError(protocol.ErrInternal, "check Git branch", err)
+	}
+	return err == nil, nil
 }
 
-func isDirty(ctx context.Context, dir string, paths ...string) (bool, []string, error) {
-	return readDirtyFiles(func(args ...string) (string, error) {
-		return runGit(ctx, dir, args...)
-	}, paths)
-}
-
-func readDirtyFiles(git func(...string) (string, error), paths []string) (bool, []string, error) {
-	out, err := git(verificationGitArgs([]string{"status", "--porcelain"}, paths)...)
+func isDirty(ctx context.Context, dir string) (bool, []string, error) {
+	out, err := runGit(ctx, dir, "status", "--porcelain", "-z", "--untracked-files=all")
 	if err != nil {
 		return false, nil, protocol.WrapError(protocol.ErrInternal, "check git status", err)
 	}
-	trimmed := strings.TrimRight(out, "\r\n")
-	if trimmed == "" {
-		return false, nil, nil
-	}
-	lines := strings.Split(trimmed, "\n")
-	files := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if len(line) < 4 {
+	records := strings.Split(strings.TrimSuffix(out, "\x00"), "\x00")
+	var files []string
+	for i := 0; i < len(records); i++ {
+		record := records[i]
+		if len(record) < 4 {
 			continue
 		}
-		path := strings.TrimSpace(line[3:])
-		if _, renamed, ok := strings.Cut(path, " -> "); ok {
-			path = strings.TrimSpace(renamed)
-		}
-		if path = strings.Trim(path, `"`); path != "" {
-			files = append(files, path)
+		files = append(files, record[3:])
+		// Porcelain -z emits the destination first and the old path as a
+		// separate NUL-terminated record for renames and copies.
+		if strings.ContainsAny(record[:2], "RC") {
+			i++
 		}
 	}
 	return len(files) > 0, files, nil
 }
 
-func splitNonEmptyLines(s string) []string {
-	trimmed := strings.TrimRight(s, "\r\n")
-	if trimmed == "" {
-		return nil
+// SharedTreeID returns a Git tree object ID capturing the complete tracked and
+// unignored working-tree state of repoPath without modifying the user's index,
+// branch, or commit history.
+func SharedTreeID(ctx context.Context, repoPath string) (string, error) {
+	top, err := revParse(ctx, repoPath, "--show-toplevel")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "resolve shared Git root", err)
 	}
-	raw := strings.Split(trimmed, "\n")
-	out := make([]string, 0, len(raw))
-	for _, line := range raw {
-		if t := strings.TrimSpace(line); t != "" {
-			out = append(out, t)
+	unmerged, err := runGit(ctx, top, "ls-files", "--unmerged")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "check unresolved git conflicts", err)
+	}
+	if strings.TrimSpace(unmerged) != "" {
+		return "", protocol.NewError(protocol.ErrConflict, "shared Git workspace has unresolved merge conflicts; resolve them before anchoring")
+	}
+
+	dirty, _, err := isDirty(ctx, top)
+	if err != nil {
+		return "", err
+	}
+	if !dirty {
+		treeID, err := revParse(ctx, top, "HEAD^{tree}")
+		if err != nil {
+			return "", protocol.WrapError(protocol.ErrInternal, "read clean HEAD tree ID", err)
 		}
+		return treeID, nil
 	}
-	return out
+
+	indexRel, err := revParse(ctx, top, "--git-path", "index")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "locate git index", err)
+	}
+	indexPath := indexRel
+	if !filepath.IsAbs(indexPath) {
+		indexPath = filepath.Join(top, indexPath)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "swarx-tree-*")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "create temporary index dir", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	tmpIndex := filepath.Join(tmpDir, "index")
+	if src, openErr := os.Open(indexPath); openErr == nil {
+		// Git detects racily clean entries by comparing the index mtime
+		// with each cached file mtime. Keep the original index timestamp
+		// so copying it cannot suppress that detection.
+		info, statErr := src.Stat()
+		if statErr != nil {
+			_ = src.Close()
+			return "", protocol.WrapError(protocol.ErrInternal, "stat original Git index", statErr)
+		}
+		dst, createErr := os.OpenFile(tmpIndex, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if createErr != nil {
+			_ = src.Close()
+			return "", protocol.WrapError(protocol.ErrInternal, "create temporary git index", createErr)
+		}
+		_, copyErr := io.Copy(dst, src)
+		_ = src.Close()
+		closeErr := dst.Close()
+		if copyErr != nil || closeErr != nil {
+			return "", protocol.WrapError(protocol.ErrInternal, "copy git index", errors.Join(copyErr, closeErr))
+		}
+		if err := os.Chtimes(tmpIndex, info.ModTime(), info.ModTime()); err != nil {
+			return "", protocol.WrapError(protocol.ErrInternal, "preserve temporary Git index timestamp", err)
+		}
+	} else if !errors.Is(openErr, os.ErrNotExist) {
+		return "", protocol.WrapError(protocol.ErrInternal, "read git index", openErr)
+	}
+
+	runWithTmpIndex := func(args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = top
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_INDEX_FILE="+tmpIndex)
+		out, err := runGitCommand(cmd)
+		return strings.TrimSpace(string(out)), err
+	}
+	if _, err := runWithTmpIndex("add", "-A"); err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "stage working tree into temporary index", err)
+	}
+	treeID, err := runWithTmpIndex("write-tree")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "write temporary Git tree", err)
+	}
+	if treeID == "" {
+		return "", protocol.NewError(protocol.ErrInternal, "Git write-tree returned an empty tree ID")
+	}
+	return treeID, nil
 }
 
-func streamGitToHash(ctx context.Context, dir string, args ...string) (sum []byte, n int64, err error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
+// VerifySharedAnchor verifies that the shared Git workspace's current tree ID
+// still matches expectedTreeID.
+func VerifySharedAnchor(ctx context.Context, handle Handle, expectedTreeID string) error {
+	expectedTreeID = strings.TrimSpace(expectedTreeID)
+	if expectedTreeID == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "expected tree ID is required")
+	}
+	actual, err := SharedTreeID(ctx, handle.Path)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
-	if err := cmd.Start(); err != nil {
-		return nil, 0, err
+	if actual != expectedTreeID {
+		return protocol.Errorf(protocol.ErrSHADrift, "shared workspace tree drifted from verified %s to %s", shortSHA(expectedTreeID), shortSHA(actual)).
+			WithDetails(map[string]any{"expected_sha": expectedTreeID, "actual_sha": actual})
 	}
-	h := sha256.New()
-	copied, copyErr := io.Copy(h, stdout)
-	waitErr := cmd.Wait()
-	if copyErr != nil {
-		return nil, 0, copyErr
-	}
-	if waitErr != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = waitErr.Error()
-		}
-		return nil, 0, fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
-	}
-	return h.Sum(nil), copied, nil
-}
-
-func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor, headSHA string, err error) {
-	headSHA, err = revParse(ctx, repoPath, "HEAD")
-	if err != nil {
-		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace HEAD", err)
-	}
-	diffSum, diffLen, err := streamGitToHash(ctx, repoPath, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
-	if err != nil {
-		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace diff", err)
-	}
-	untrackedRaw, err := runGitBytes(ctx, repoPath, "ls-files", "--others", "--exclude-standard", "-z")
-	if err != nil {
-		return "", "", protocol.WrapError(protocol.ErrInternal, "list shared workspace untracked files", err)
-	}
-
-	var untracked []string
-	for _, entry := range bytes.Split(untrackedRaw, []byte{0}) {
-		if len(entry) > 0 {
-			untracked = append(untracked, string(entry))
-		}
-	}
-	slices.Sort(untracked)
-
-	if diffLen == 0 && len(untracked) == 0 {
-		return headSHA, headSHA, nil
-	}
-
-	hasher := newFramedHasher()
-	hasher.writeString(headSHA)
-	hasher.h.Write([]byte("\x00diff\x00"))
-	hasher.writeUint64(uint64(diffLen))
-	hasher.writeBytes(diffSum)
-	hasher.h.Write([]byte("\x00untracked\x00"))
-	hasher.writeUint64(uint64(len(untracked)))
-
-	for _, relPath := range untracked {
-		fullPath := filepath.Join(repoPath, filepath.FromSlash(relPath))
-		info, lstatErr := os.Lstat(fullPath)
-		if lstatErr != nil {
-			return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("stat untracked file %q", relPath), lstatErr)
-		}
-		hasher.writeString(relPath)
-		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			target, readlinkErr := os.Readlink(fullPath)
-			if readlinkErr != nil {
-				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked symlink %q", relPath), readlinkErr)
-			}
-			hasher.writeString("symlink")
-			hasher.writeString(target)
-		case info.IsDir():
-			hasher.writeString("dir")
-			hasher.writeBytes(nil)
-		default:
-			f, openErr := os.Open(fullPath)
-			if openErr != nil {
-				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("open untracked file %q", relPath), openErr)
-			}
-			fileHash := sha256.New()
-			size, copyErr := io.Copy(fileHash, f)
-			_ = f.Close()
-			if copyErr != nil {
-				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked file %q", relPath), copyErr)
-			}
-			hasher.writeString("file")
-			hasher.writeUint64(uint64(size))
-			hasher.writeBytes(fileHash.Sum(nil))
-		}
-	}
-
-	return fmt.Sprintf("%s+patch:%s", headSHA, hasher.sumHex()[:16]), headSHA, nil
+	return nil
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
@@ -977,7 +918,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	return runGitCommand(cmd)
 }
 
@@ -1004,26 +945,55 @@ func gitExited(err error, code int) bool {
 	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
 }
 
-func readSharedDiff(git func(...string) (string, error), handle Handle, headSHA, revision string) (protocol.BranchDiff, error) {
-	stat, err := git(verificationGitArgs([]string{"diff", "--stat", revision}, handle.VerifyPaths)...)
+// readWorkspaceDiff compares the baseline with the actual working directory,
+// including staged, unstaged and untracked changes without writing the index.
+func readWorkspaceDiff(ctx context.Context, handle Handle, baseRef, headRef string) (protocol.BranchDiff, error) {
+	names, err := runGit(ctx, handle.Path, "diff", "--name-only", "-z", baseRef, "--")
 	if err != nil {
-		return protocol.BranchDiff{}, err
+		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute diff file list", err)
 	}
-	patch, err := git(verificationGitArgs([]string{"diff", revision}, handle.VerifyPaths)...)
+	stat, err := runGit(ctx, handle.Path, "diff", "--stat", baseRef, "--")
 	if err != nil {
-		return protocol.BranchDiff{}, err
+		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute diff stat", err)
 	}
-	_, dirtyFiles, err := readDirtyFiles(git, handle.VerifyPaths)
+	patch, err := runGit(ctx, handle.Path, "diff", baseRef, "--")
 	if err != nil {
-		return protocol.BranchDiff{}, err
+		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute unified diff", err)
 	}
+	untracked, err := runGit(ctx, handle.Path, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "list untracked files", err)
+	}
+	changed := splitPaths(names)
+	for _, path := range splitPaths(untracked) {
+		changed = append(changed, path)
+		fileStat, err := runGit(ctx, handle.Path, "diff", "--no-index", "--stat", "--", os.DevNull, path)
+		if err != nil && !gitExited(err, 1) {
+			return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute untracked diff stat", err)
+		}
+		filePatch, err := runGit(ctx, handle.Path, "diff", "--no-index", "--", os.DevNull, path)
+		if err != nil && !gitExited(err, 1) {
+			return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "compute untracked diff", err)
+		}
+		stat += fileStat
+		patch += filePatch
+	}
+
 	return protocol.BranchDiff{
 		WorkerID:     handle.WorkerID,
 		WorkerName:   handle.WorkerName,
-		BaseSHA:      handle.BaseSHA,
-		HeadSHA:      headSHA,
+		BranchName:   handle.BranchName,
+		BaseSHA:      baseRef,
+		HeadSHA:      headRef,
 		Stat:         strings.TrimSpace(stat),
 		Patch:        patch,
-		ChangedFiles: dirtyFiles,
+		ChangedFiles: changed,
 	}, nil
+}
+
+func splitPaths(output string) []string {
+	if output == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(output, "\x00"), "\x00")
 }

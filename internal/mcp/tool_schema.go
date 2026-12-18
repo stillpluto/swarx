@@ -26,38 +26,44 @@ func registerToolImpl[Args any](s *Server, name, description string, withTask bo
 	schema, nonblank := toolSchema(reflect.TypeFor[Args](), s.cfg.Mode, withTask)
 	tool := Tool{Name: name, Description: description, InputSchema: schema}
 	call := func(ctx context.Context, raw json.RawMessage) (any, error) {
-		var task leadTaskArgs
+		var provided map[string]json.RawMessage
+		if err := decodeArgs(raw, &provided); err != nil {
+			return nil, err
+		}
+		properties := schema["properties"].(map[string]any)
+		for field := range provided {
+			if _, ok := properties[field]; !ok {
+				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unknown argument %q for %s", field, name)
+			}
+		}
+		var taskID string
 		if withTask {
-			if err := decodeArgs(raw, &task); err != nil {
+			if err := decodeArgs(provided["task_id"], &taskID); err != nil {
 				return nil, err
+			}
+			taskID = s.resolveMCPTaskID(taskID)
+			if taskID == "" {
+				return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 			}
 		}
 		var args Args
 		if err := decodeArgs(raw, &args); err != nil {
 			return nil, err
 		}
-		if withTask {
-			taskID := s.resolveMCPTaskID(task.TaskID)
-			if taskID == "" {
-				return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-			}
-			task.TaskID = taskID
-		}
 		for _, field := range nonblank {
 			if strings.TrimSpace(reflect.ValueOf(args).FieldByIndex(field.index).String()) == "" {
 				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "%s is required", field.name)
 			}
 		}
-		return handler(ctx, task.TaskID, args)
+		return handler(ctx, taskID, args)
 	}
 	s.tools = append(s.tools, registeredTool{Tool: tool, call: call})
 }
 
 // The mcp tag describes fields advertised to callers (mcpWorker overrides or
 // hides a field when empty in worker mode, and exposes worker-only fields when
-// mcp is absent). JSON fields without an active tag can still be decoded for
-// aliases, older clients, or explicit permission checks. The required tag lists
-// fields in the schema; "nonblank" also validates text before tool-specific rules.
+// mcp is absent). The required tag lists fields in the schema. "nonblank"
+// also validates text before tool-specific rules.
 func toolSchema(args reflect.Type, mode Mode, withTask bool) (map[string]any, []textField) {
 	properties := map[string]any{}
 	var required []string
@@ -107,7 +113,7 @@ func toolSchema(args reflect.Type, mode Mode, withTask bool) (map[string]any, []
 			}
 		}
 	}
-	schema := map[string]any{"type": "object", "properties": properties}
+	schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
 	if len(required) > 0 {
 		schema["required"] = required
 	}

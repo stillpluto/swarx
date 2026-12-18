@@ -1,6 +1,6 @@
 # Swarx development and delivery guidelines
 
-Swarx uses Go for its local multi-agent runtime (single-binary CLI, MCP server, and `swarxd` local daemon). See the [design](DESIGN.md), [approval policy](docs/policy.md), and [communication guide](docs/communication-results.md) for the current architecture and behavior.
+Swarx uses Go for its local multi-agent runtime (single-binary CLI, MCP server, and `swarxd` local daemon). See the [design](DESIGN.md), [authorization and guardrails](docs/policy.md), and [communication guide](docs/communication-results.md) for the current architecture and behavior.
 
 ## Agent lint
 
@@ -57,7 +57,8 @@ go test -count=1 -race ./...
 ## Architecture and safety requirements
 
 - **CGO-free builds.** Use `modernc.org/sqlite` for SQLite. All packages, unit tests, and release builds must work with `CGO_ENABLED=0`.
-- **Local CLI authorization.** Use the effective Swarx authorization for both model discovery and worker execution. Apply user and project configuration, project and task allowlists, and any narrower instructions for this session. Drivers authorized for the requested operation may run without separate confirmation, including opt-in drivers such as `pi` or `claude` with an effective explicit profile. Limit discovery of unauthorized candidates to `exec.LookPath`.
-- **Permissions and auditing.** Merge configuration in order from global settings to project settings to per-task overrides. Enforce hard `deny` rules in every mode, including `always_allow`. These rules protect credential directories such as `~/.ssh`, `~/.aws`, and `~/.gnupg` and cover high-risk forced operations. Record `decided_by` for every approval decision using `policy_auto`, `user`, `lead_delegated`, or `always_allow`.
-- **Worktrees and merges.** When a member uses an isolated worktree, commit its changes on its own branch before verification to establish an immutable commit SHA. Pause and preserve the worktree if the SHA changes during verification, the main worktree has conflicting uncommitted changes, or the lead lacks `allow_lead_merge` authorization. Preserve the user's uncommitted work.
-- **Git operations.** Committing, pushing, and rewriting history require an explicit user instruction.
+- **Local CLI authorization.** All five drivers support `self` and model discovery. Apply global and project profiles, project and task allowlists, and narrower instructions from the current conversation to both scans and worker execution. Limit unauthorized discovery to `exec.LookPath`. Creating or previewing a task must not start a catalog probe.
+- **User authorization.** Keep the scope of edits, commits, merges and service access in the original conversation. Use in-memory single-use permission responses, reject destructive operations and decline Codex sandbox expansion. Local drivers enforce their own execution limits. Route unresolved decisions through the foreground lead.
+- **Collaboration.** Persist a numbered assignment before opening a session. Scope board, replay, evidence and verification to the current round and worker instance. Status and board reads must not consume wait notifications. Discarding a candidate preserves its files and branch.
+- **Worktrees and merges.** Verify a clean existing commit on an isolated branch, a Git tree ID in a shared checkout, or a clearly unversioned result outside Git. Never stage or commit as a side effect of submission. Require explicit user authorization, an exact verified SHA and target branch before a fast-forward merge. Preserve work on drift, conflicts or a dirty checkout.
+- **Git operations.** Committing, pushing, rewriting history, deleting branches and removing worktrees each require an explicit user instruction. Respect the repository's linear history rules.

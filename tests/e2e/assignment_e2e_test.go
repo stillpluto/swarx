@@ -3,7 +3,6 @@ package e2e_test
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -18,176 +17,204 @@ import (
 )
 
 func TestE2EAssignmentRouting(t *testing.T) {
-	ctx := context.Background()
 	type delivery struct{ name, prompt string }
-	deliveries := make(chan delivery, 10)
+	deliveries := make(chan delivery, 20)
 	capture := func(name string) e2eWorkerHandler {
 		return func(_ context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
-			if strings.Contains(tc.PromptText, "[assignment]") {
-				deliveries <- delivery{name, tc.PromptText}
-			}
+			deliveries <- delivery{name, tc.PromptText}
 			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 		}
 	}
-	rig := newE2ERig(t, e2eRigOptions{
-		MonitorInterval: -1,
-		Handlers: map[string]e2eWorkerHandler{
-			"alice": capture("alice"), "bob": capture("bob"), "isolated": capture("isolated"),
-		},
-	})
-	reviewRoot, err := filepath.EvalSymlinks(rig.repoDir)
-	testutil.NoError(t, err)
+	rig := newE2ERig(t, e2eRigOptions{Handlers: map[string]e2eWorkerHandler{
+		"alice": capture("alice"), "bob": capture("bob"),
+	}})
 	lead := rig.newLeadMCP()
 	defer lead.close()
-
-	var created protocol.CreateTaskResponse
-	lead.callTool("swarm_create_task", map[string]any{
-		"workspace_path": rig.repoDir, "title": "Route assignments", "goal": "Check one assignee per deliverable",
-		"lead_agent": protocol.AgentAntigravity, "worktree_mode": protocol.WorktreeOff,
-	}, &created)
-	id := created.Task.ID
-	spawn := func(name string, role protocol.WorkerRole, mode protocol.WorktreeMode) protocol.Worker {
-		t.Helper()
-		return lead.spawn(id, e2eAssignment{name: name, role: role, brief: "Initial context", worktree: mode}).Worker
-	}
-	alice := spawn("alice", protocol.RoleFixer, protocol.WorktreeOff)
-	bob := spawn("bob", protocol.RoleVerifier, protocol.WorktreeOff)
-	isolated := spawn("isolated", protocol.RoleFixer, protocol.WorktreeOn)
-	if alice.WorktreePath != bob.WorktreePath || isolated.WorktreePath == alice.WorktreePath {
-		t.Fatalf("expected one shared worktree and one independent worktree: alice=%q bob=%q isolated=%q", alice.WorktreePath, bob.WorktreePath, isolated.WorktreePath)
-	}
-	rig.waitForIdle(ctx, id, "all workers are idle", alice.ID, bob.ID, isolated.ID)
-
-	token, ok := rig.srv.Coordinator().WorkerToken(alice.ID)
-	if !ok {
-		t.Fatal("missing worker token")
-	}
-	worker := client.New(client.Options{SocketPath: rig.sockPath, DisableAutoStart: true, WorkerID: alice.ID, WorkerToken: token})
-	defer worker.Close()
-	note := lead.postToBoard(id, "For the board @alice and @bob")
-	if note.Post.Kind != protocol.PostProgress || len(note.Post.Recipients) != 0 {
-		t.Fatalf("ordinary note changed behavior: %+v", note.Post)
-	}
-	assign := protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation,
-		Body: "Please implement follow-up @bob", Recipients: []string{alice.Name},
-	}
-	if _, err := worker.PostMessage(ctx, id, assign); !protocol.IsCode(err, protocol.ErrForbidden) {
-		t.Fatalf("authenticated worker was not denied an assignment as lead: %v", err)
-	}
-	for _, tc := range []struct {
-		name       string
-		recipients []string
+	id := rig.createTask(lead, "Route assignments", "Check named recipient routing", map[string]any{"worktree_mode": protocol.WorktreeOff})
+	alice := lead.spawn(id, e2eAssignment{name: "alice", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Original Alice review"})
+	bob := lead.spawn(id, e2eAssignment{name: "bob", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Original Bob review"})
+	rig.waitForIdle(t.Context(), id, "initial turns", alice.Worker.ID, bob.Worker.ID)
+	aliceMCP := rig.workerMCP(alice.Worker)
+	defer aliceMCP.close()
+	for _, check := range []struct {
+		got, want []string
 	}{
-		{name: "omitted"},
-		{name: "broadcast", recipients: []string{" @all "}},
-		{name: "group with one member", recipients: []string{" @VERIFIERS "}},
-		{name: "lead", recipients: []string{"@lead"}},
-		{name: "multiple", recipients: []string{alice.Name, bob.ID}},
-		{name: "unknown", recipients: []string{"unknown"}},
+		{lead.listTools(), []string{"swarm_team", "swarm_list_profiles", "swarm_create", "swarm_spawn", "swarm_status", "swarm_board", "swarm_post", "swarm_wait", "swarm_manage"}},
+		{aliceMCP.listTools(), []string{"worker_post", "worker_submit", "worker_verdict", "worker_ask_lead", "worker_read_board", "worker_diff"}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := assign
-			req.Recipients = tc.recipients
-			if _, err := rig.cli.PostMessage(ctx, id, req); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-				t.Fatalf("invalid recipient accepted: %v", err)
-			}
-		})
-	}
-	for _, req := range []protocol.PostMessageRequest{
-		{Kind: protocol.PostAssignment, Body: "missing assignment type", Recipients: []string{alice.Name}},
-		{Kind: protocol.PostProgress, AssignmentType: protocol.AssignmentImplementation, Body: "assignment type on progress"},
-	} {
-		if _, err := rig.cli.PostMessage(ctx, id, req); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-			t.Fatalf("invalid assignment type accepted: %v", err)
+		slices.Sort(check.got)
+		slices.Sort(check.want)
+		if !slices.Equal(check.got, check.want) {
+			t.Fatalf("unexpected default MCP tools: got %v, want %v", check.got, check.want)
 		}
 	}
-	if _, err := rig.cli.StopWorker(ctx, id, alice.ID, protocol.StopWorkerRequest{Reason: "pause assignment intake"}); err != nil {
-		t.Fatal(err)
+	if alice.AssignmentPost == nil || bob.AssignmentPost == nil || alice.AssignmentPost.Seq == bob.AssignmentPost.Seq {
+		t.Fatalf("spawn did not persist distinct numbered assignments: %+v %+v", alice, bob)
 	}
-	if _, err := rig.cli.PostMessage(ctx, id, assign); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "stopped") {
-		t.Fatalf("expected stopped worker assignment conflict, got %v", err)
+	question := callMCP[protocol.PostMessageResponse](aliceMCP, "worker_ask_lead", map[string]any{
+		"question": "Which sample should the review use?",
+	})
+	snapshot := rig.snapshot(id)
+	if len(snapshot.PendingClarifications) != 1 || snapshot.PendingClarifications[0].Seq != question.Post.Seq {
+		t.Fatalf("clarification did not appear in the authoritative task snapshot: %+v", snapshot.PendingClarifications)
 	}
-	if _, err := rig.cli.RetryWorker(ctx, id, alice.ID, protocol.RetryWorkerRequest{Prompt: "Ready to receive more work"}); err != nil {
-		t.Fatal(err)
-	}
-	snap, err := rig.cli.GetTask(ctx, id)
-	if err != nil || snap.LatestBoardSeq != note.Post.Seq {
-		t.Fatalf("invalid requests changed the board: %+v (%v)", snap, err)
-	}
-
-	expectDelivery := func(kind protocol.AssignmentType, assignee protocol.Worker, post protocol.BoardPost) {
-		t.Helper()
-		if post.Kind != protocol.PostAssignment || !slices.Equal(post.Recipients, []string{assignee.Name}) ||
-			post.Metadata["assignment_type"] != string(kind) || post.Metadata["target_worker_id"] != assignee.ID {
-			t.Fatalf("assignment has wrong routing or metadata: %+v", post)
-		}
-		board, err := rig.cli.ListBoard(ctx, id, client.ListBoardOptions{Seqs: []int64{post.Seq}})
-		if err != nil || len(board.Posts) != 1 || !slices.Equal(board.Posts[0].Recipients, []string{assignee.Name}) {
-			t.Fatalf("assignment not persisted to its canonical recipient: %+v (%v)", board, err)
-		}
+	const answer = "Use the contract sample from the user"
+	callMCP[protocol.PostMessageResponse](lead, "swarm_post", map[string]any{
+		"task_id": id, "kind": "reply", "reply_to_seq": question.Post.Seq, "body": answer,
+	})
+	waitUntilE2E(t, 5*time.Second, "reply resumes the waiting reviewer", func() bool {
 		select {
 		case got := <-deliveries:
-			if got.name != assignee.Name || !strings.Contains(got.prompt, fmt.Sprintf("#%d [assignment] from lead", post.Seq)) ||
-				!strings.Contains(got.prompt, "assignment_type: "+string(kind)) || !strings.Contains(got.prompt, post.Body) {
-				t.Fatalf("wrong worker or prompt for assignment: %+v", got)
-			}
-			if kind == protocol.AssignmentReview && (post.Metadata["worktree_path"] != reviewRoot || !strings.Contains(got.prompt, "worktree_path: "+reviewRoot)) {
-				t.Fatalf("review did not use the task workspace: %+v (%q)", post.Metadata, got.prompt)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("assignment #%d did not wake @%s", post.Seq, assignee.Name)
+			return got.name == "alice" && strings.Contains(got.prompt, answer)
+		default:
+			return false
 		}
+	})
+	rig.waitForIdle(t.Context(), id, "reviewer resumed", alice.Worker.ID)
+	if pending := rig.snapshot(id).PendingClarifications; len(pending) != 0 {
+		t.Fatalf("answered clarification still pending: %+v", pending)
 	}
-	var posted protocol.PostMessageResponse
-	lead.callTool("swarm_assign", map[string]any{
-		"task_id": id, "assignment_type": "implementation", "body": assign.Body,
-		"member": " @" + alice.ID + " ",
-	}, &posted)
-	expectDelivery(protocol.AssignmentImplementation, alice, posted.Post)
-
-	for _, target := range []string{alice.ID, bob.ID} {
-		req := assign
-		req.Recipients = []string{target}
-		if _, err := rig.cli.PostMessage(ctx, id, req); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), fmt.Sprintf("#%d", posted.Post.Seq)) {
-			t.Fatalf("expected conflict naming pending assignment for %s, got %v", target, err)
-		}
-	}
-	for _, candidate := range []struct {
-		worker protocol.Worker
-		kind   protocol.AssignmentType
-	}{{bob, protocol.AssignmentReview}, {isolated, protocol.AssignmentImplementation}} {
-		req := assign
-		req.Recipients = []string{candidate.worker.ID}
-		req.AssignmentType = candidate.kind
-		req.Metadata = map[string]any{"assignment_type": "unknown", "target_worker_id": alice.ID}
-		resp, err := rig.cli.PostMessage(ctx, id, req)
-		if err != nil {
-			t.Fatalf("assign %s to @%s: %v", candidate.kind, candidate.worker.Name, err)
-		}
-		expectDelivery(candidate.kind, candidate.worker, resp.Post)
+	report := aliceMCP.submit("Original review complete", alice.AssignmentPost.Seq)
+	lead.manageVerdict(id, report, "accept")
+	note := lead.postToBoard(id, "For the board @alice and @bob")
+	if note.Post.Kind != protocol.PostProgress || len(note.Post.Recipients) != 0 {
+		t.Fatalf("ordinary note should be a non-addressed update: %+v", note.Post)
 	}
 
-	if _, err := rig.cli.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Interrupt: true, Reason: "End routing fixture"}); err != nil {
-		t.Fatal(err)
+	token, ok := rig.srv.Coordinator().WorkerToken(alice.Worker.ID)
+	if !ok {
+		t.Fatal("missing worker credential")
 	}
-	if _, err := rig.cli.PostMessage(ctx, id, assign); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("assignment reopened a completed task: %v", err)
+	authenticatedWorker := client.New(client.Options{SocketPath: rig.sockPath, DisableAutoStart: true, WorkerID: alice.Worker.ID, WorkerToken: token})
+	defer authenticatedWorker.Close()
+	request := protocol.PostMessageRequest{
+		AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment,
+		AssignmentType: protocol.AssignmentReview, Body: "Review follow-up",
+		Recipients: []string{bob.Worker.Name},
 	}
-	closed, err := rig.cli.GetTask(ctx, id)
-	if err != nil || closed.Task.Status != protocol.TaskCompleted || closed.Task.Round != created.Task.Round {
-		t.Fatalf("rejected assignment changed the completed round: %+v (%v)", closed, err)
+	if _, err := authenticatedWorker.PostMessage(t.Context(), id, request); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("worker masqueraded as lead to issue work: %v", err)
 	}
-	reopened, err := rig.cli.ReopenTask(ctx, id, protocol.ReopenTaskRequest{Reason: "Start a new round"})
-	if err != nil || reopened.Task.Round <= closed.Task.Round {
-		t.Fatalf("reopen task: %+v (%v)", reopened, err)
+
+	const followup = "Please review the remaining edge case"
+	posted := callMCP[protocol.PostMessageResponse](lead, "swarm_post", map[string]any{
+		"task_id": id, "kind": "assignment", "assignment_type": "review", "body": followup, "to": []string{alice.Worker.ID},
+	}).Post
+	if posted.Kind != protocol.PostAssignment || posted.Seq <= alice.AssignmentPost.Seq {
+		t.Fatalf("follow-up did not create a distinct assignment: %+v", posted)
 	}
-	assign.Recipients = []string{alice.ID}
-	if _, err := rig.cli.PostMessage(ctx, id, assign); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("assignment accepted a previous round worker: %v", err)
+	waitUntilE2E(t, 5*time.Second, "explicit assignment wakes only Alice", func() bool {
+		select {
+		case got := <-deliveries:
+			if !strings.Contains(got.prompt, followup) {
+				return false
+			}
+			if got.name != "alice" {
+				t.Fatalf("assignment routed to wrong member: %+v", got)
+			}
+			return strings.Contains(got.prompt, fmt.Sprintf("#%d", posted.Seq))
+		default:
+			return false
+		}
+	})
+	got, err := rig.cli.ListBoard(t.Context(), id, client.ListBoardOptions{Seqs: []int64{posted.Seq}})
+	testutil.NoError(t, err)
+	if len(got.Posts) != 1 || got.Posts[0].Seq != posted.Seq || got.Posts[0].Body != followup {
+		t.Fatalf("explicitly addressed assignment missing by sequence: %+v", got)
 	}
-	round, err := rig.cli.GetTask(ctx, id)
-	if err != nil || round.LatestBoardSeq != reopened.LatestBoardSeq {
-		t.Fatalf("stale worker assignment changed board: %+v (%v)", round, err)
+}
+
+func TestE2EBlindReviewReopenAndReadOnlyNotificationCursor(t *testing.T) {
+	rig := newE2ERig(t, e2eRigOptions{})
+	lead := rig.newLeadMCP()
+	defer lead.close()
+	id := rig.createTask(lead, "Blind reviews", "Independently investigate the issue", map[string]any{"isolated": true, "worktree_mode": protocol.WorktreeOff})
+	a := lead.spawn(id, e2eAssignment{name: "a", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Review independently"})
+	b := lead.spawn(id, e2eAssignment{name: "b", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Review independently"})
+	rig.waitForIdle(t.Context(), id, "both blind reviewers ready", a.Worker.ID, b.Worker.ID)
+	aMCP, bMCP := rig.workerMCP(a.Worker), rig.workerMCP(b.Worker)
+	defer aMCP.close()
+	defer bMCP.close()
+	const secretA = "private draft from reviewer A"
+	const secretB = "private draft from reviewer B"
+	reportA := aMCP.submit(secretA, a.AssignmentPost.Seq)
+	reportB := bMCP.submit(secretB, b.AssignmentPost.Seq)
+	if reportA.Delivery.VersionKind != protocol.VersionReport || reportB.Delivery.VersionKind != protocol.VersionReport {
+		t.Fatalf("independent observations should be report deliveries: %+v %+v", reportA.Delivery, reportB.Delivery)
+	}
+
+	for _, check := range []struct {
+		who     *mcpSession
+		other   protocol.SubmitResponse
+		content string
+	}{{aMCP, reportB, secretB}, {bMCP, reportA, secretA}} {
+		if posts := check.who.readWorkerBoard(check.other.Post.Seq); len(posts) != 0 {
+			t.Fatalf("isolated member can read another report by sequence: %+v", posts)
+		}
+		if posts := check.who.readWorkerBoard(); slices.ContainsFunc(posts, func(p protocol.BoardPost) bool {
+			return strings.Contains(p.Body, check.content)
+		}) {
+			t.Fatal("isolated member can read another report through a board page")
+		}
+	}
+	aMCP.expectToolError("worker_post", map[string]any{"body": secretA, "to": []string{b.Worker.Name}})
+
+	// Reading a specific report through the lead's normal MCP board endpoint
+	// and then checking status must leave the server-side wait cursor untouched.
+	before := rig.snapshot(id)
+	board := callMCP[protocol.ListBoardResponse](lead, "swarm_board", map[string]any{
+		"task_id": id, "seqs": []int64{reportA.Post.Seq, reportB.Post.Seq},
+	})
+	if len(board.Posts) != 2 {
+		t.Fatalf("lead could not read both reports: %+v", board)
+	}
+	callMCP[protocol.TaskSnapshot](lead, "swarm_status", map[string]any{"task_id": id})
+	after := rig.snapshot(id)
+	if after.Task.LeadWaitSeq != before.Task.LeadWaitSeq || after.UnreadLeadCount != before.UnreadLeadCount {
+		t.Fatalf("lead board/status consumed notification: %d -> %d", before.Task.LeadWaitSeq, after.Task.LeadWaitSeq)
+	}
+	seenA := false
+	for i := 0; i < 12; i++ {
+		waited := callMCP[protocol.WaitResponse](lead, "swarm_wait", map[string]any{"task_id": id, "timeout_seconds": 1})
+		event := waited.Event
+		if event.Seq == reportA.Post.Seq || (event.Post != nil && event.Post.Seq == reportA.Post.Seq) {
+			seenA = true
+			break
+		}
+		if event.Type == protocol.EventHeartbeat {
+			break
+		}
+	}
+	if !seenA {
+		t.Fatal("previously read report was not returned by the normal wait path")
+	}
+
+	lead.manageVerdict(id, reportA, "accept")
+	lead.manageVerdict(id, reportB, "accept")
+	if completed := lead.completeTask(id, "Round one independent results retained"); completed.Status != protocol.TaskCompleted {
+		t.Fatalf("round one failed to close: %+v", completed)
+	}
+	reopened := callMCP[protocol.CreateTaskResponse](lead, "swarm_create", map[string]any{
+		"reuse_task_id": id, "reopen": true, "workspace_path": rig.repoDir,
+		"title": "Discuss disagreement", "goal": "Discuss only the forwarded issue", "lead_agent": "agy",
+		"worktree_mode": protocol.WorktreeOff,
+	})
+	if reopened.Task.ID != id || reopened.Task.Round != 2 || reopened.Task.Isolated {
+		t.Fatalf("explicit reopening did not start a fresh shared round: %+v", reopened)
+	}
+	newA := lead.spawn(id, e2eAssignment{name: "a", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Discuss forwarded issue"})
+	newB := lead.spawn(id, e2eAssignment{name: "b", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Discuss forwarded issue"})
+	if newA.Worker.ID == a.Worker.ID || newB.Worker.ID == b.Worker.ID {
+		t.Fatal("same-name workers reused old round identity")
+	}
+	rig.waitForIdle(t.Context(), id, "round two workers ready", newA.Worker.ID, newB.Worker.ID)
+	member := rig.workerMCP(newA.Worker)
+	defer member.close()
+	if posts := member.readWorkerBoard(reportA.Post.Seq, reportB.Post.Seq); len(posts) != 0 {
+		t.Fatalf("round two same-name worker read blind drafts: %+v", posts)
+	}
+	forwarded := lead.postToBoard(id, "Forwarded disagreement: compare the ordering only", newA.Worker.Name, newB.Worker.Name)
+	if posts := member.readWorkerBoard(forwarded.Post.Seq); len(posts) != 1 || posts[0].Body != forwarded.Post.Body {
+		t.Fatalf("round two did not receive explicitly forwarded discussion: %+v", posts)
 	}
 }

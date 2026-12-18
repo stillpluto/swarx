@@ -1,5 +1,5 @@
 // Package team composes the existing lead operations into two small workflows.
-// The daemon remains authoritative for policy, delivery, and verification.
+// The daemon remains authoritative for dispatch, delivery, and verification.
 package team
 
 import (
@@ -17,15 +17,13 @@ import (
 
 type Backend interface {
 	ListProfiles(context.Context, protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
-	Health(context.Context) (*protocol.HealthResponse, error)
 	CreateTask(context.Context, protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
-	Thread(context.Context, string, protocol.ThreadRequest) (*protocol.ThreadResponse, error)
 	SpawnWorker(context.Context, string, protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error)
 }
 
 type Request struct {
 	WorkspacePath   string `json:"workspace_path" mcp:"Project directory, defaults to the server working directory."`
-	LeadAgent       string `json:"lead_agent" mcp:"Foreground client for self (codex or agy)."`
+	LeadAgent       string `json:"lead_agent" mcp:"Foreground client for self (agy, codex, claude, pi or opencode)."`
 	Goal            string `json:"goal" mcp:"Goal, scope and observable acceptance criteria." required:"nonblank"`
 	Fix             bool   `json:"fix,omitempty" mcp:"Allow one writer in the shared workspace and pair it with a verifier. Omit for two independent review assignments."`
 	Profile         string `json:"profile,omitempty" mcp:"Allowlisted profile for the first member. Defaults to self."`
@@ -50,13 +48,12 @@ type Member struct {
 }
 
 type Plan struct {
-	PreviewNote   string             `json:"preview_note,omitempty"`
-	View          *protocol.TaskView `json:"view,omitempty"`
-	WorkspacePath string             `json:"workspace_path"`
-	Goal          string             `json:"goal"`
-	Mode          string             `json:"mode"`
-	Members       []Member           `json:"members"`
-	Task          *protocol.Task     `json:"task,omitempty"`
+	PreviewNote   string         `json:"preview_note,omitempty"`
+	WorkspacePath string         `json:"workspace_path"`
+	Goal          string         `json:"goal"`
+	Mode          string         `json:"mode"`
+	Members       []Member       `json:"members"`
+	Task          *protocol.Task `json:"task,omitempty"`
 	leadAgent     string
 }
 
@@ -64,7 +61,7 @@ const (
 	trace     = "Trace the affected code and its callers. Check correctness and compatibility against the goal. Cite concrete file locations and inputs."
 	probe     = "Check the goal from the user's entry point. Exercise a normal case and a counterexample. Report reproducible steps, expected and observed results."
 	implement = "Reproduce the problem, make the smallest change that meets the goal and run targeted checks. Submit with the assignment number, changed paths and reproducible commands. On failure, fix and resubmit the same assignment."
-	verify    = "Independently verify each submission from @builder, including a boundary case. Wait for a submission before testing its exact version against the goal. Report the submission number, actual results and any failing reproducer via worker_report_verify. Recheck each resubmission."
+	verify    = "Independently verify each submission from @builder, including a boundary case. Wait for a submission before testing its exact version against the goal. Report the submission number, actual results and any failing reproducer via worker_verdict. Recheck each resubmission."
 )
 
 // Prepare performs passive discovery only. Never infer a preset from list order
@@ -99,7 +96,7 @@ func Prepare(ctx context.Context, b Backend, r Request) (*Plan, error) {
 	if r.Fix {
 		p.Mode = "fix"
 		p.Members = []Member{
-			{Name: "check", Role: protocol.RoleVerifier, Profile: r.Reviewer, Duty: verify},
+			{Name: "check", Role: protocol.RoleVerifier, Profile: r.Reviewer, Duty: verify, Assignment: protocol.AssignmentReview},
 			{Name: "builder", Role: protocol.RoleFixer, Profile: r.Profile, Duty: implement, Verifier: "check", Assignment: protocol.AssignmentImplementation},
 		}
 	}
@@ -112,9 +109,6 @@ func Prepare(ctx context.Context, b Backend, r Request) (*Plan, error) {
 		m := &p.Members[i]
 		idx := slices.IndexFunc(list.Profiles, func(v protocol.ProfileView) bool { return v.ID == m.Profile })
 		if idx < 0 {
-			if m.Profile == "self" && (p.leadAgent == protocol.AgentPi || p.leadAgent == protocol.AgentClaude) {
-				return nil, protocol.Errorf(protocol.ErrProfileNotAllowed, "%s requires an explicit profile in this team. Choose an allowed %s preset with --profile or --reviewer. Set its model to pin a specific version", p.leadAgent, p.leadAgent)
-			}
 			return nil, protocol.Errorf(protocol.ErrProfileNotAllowed, "profile %q is missing or outside the project allowlist. Choose an allowed profile with --profile or --reviewer", m.Profile)
 		}
 		v := list.Profiles[idx]
@@ -139,16 +133,6 @@ func Prepare(ctx context.Context, b Backend, r Request) (*Plan, error) {
 	if !usedModel && r.ForegroundModel != "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "foreground_model requires a synthesized self member")
 	}
-	h, err := b.Health(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if r.ForegroundModel != "" && !h.ForegroundModelForAllDrivers && !(h.ForegroundModelSupported && p.leadAgent == protocol.AgentCodex) {
-		return nil, protocol.NewError(protocol.ErrConflict, "running swarxd cannot inherit this model. Restart the updated daemon after active tasks finish")
-	}
-	if !h.InitialAssignmentSupported || !h.AssignmentWorkflowSupported || (!r.Fix && (!h.ReviewCheckpointSupported || !h.ThreadsSupported)) {
-		return nil, protocol.NewError(protocol.ErrConflict, "running swarxd lacks the required workflow support. Restart the updated daemon after active tasks finish")
-	}
 	if r.DryRun {
 		p.PreviewNote = "Local configuration and driver paths checked. Model availability, login and quota are unverified until launch."
 	}
@@ -170,23 +154,17 @@ func (p *Plan) Launch(ctx context.Context, b Backend) error {
 	} else {
 		rules = append(rules, "Only @builder may edit the shared workspace. @check must not edit it.")
 	}
-	created, err := b.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: p.WorkspacePath, Title: string(title), Goal: p.Goal, LeadAgent: p.leadAgent, AllowedProfiles: p.profiles(), WorktreeMode: protocol.WorktreeOff, Conventions: rules})
+	created, err := b.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: p.WorkspacePath, Title: string(title), Goal: p.Goal, LeadAgent: p.leadAgent, AllowedProfiles: p.profiles(), WorktreeMode: protocol.WorktreeOff, Conventions: rules, Isolated: p.Mode == "review"})
 	if err != nil {
 		return err
 	}
 	p.Task = &created.Task
 	id := p.Task.ID
 	partial := func(step string, err error) error {
-		return protocol.Errorf(protocol.CodeOf(err), "task %s: %s failed (%v). Inspect this task before retrying: swarx team --task %s", id, step, err, id).WithDetails(map[string]any{"task_id": id, "step": step, "members": p.Members})
+		return protocol.Errorf(protocol.CodeOf(err), "task %s: %s failed (%v). Inspect this task before retrying: swarx status --task %s", id, step, err, id).WithDetails(map[string]any{"task_id": id, "step": step, "members": p.Members})
 	}
-	if p.Mode == "review" {
-		state, err := b.Thread(ctx, id, protocol.ThreadRequest{Action: "isolate"})
-		if err != nil {
-			return partial("isolate", err)
-		}
-		if !state.Isolated {
-			return partial("isolate", protocol.NewError(protocol.ErrConflict, "board isolation not confirmed"))
-		}
+	if p.Mode == "review" && !p.Task.Isolated {
+		return partial("isolate", protocol.NewError(protocol.ErrConflict, "board isolation not confirmed"))
 	}
 	// In fix mode, register the verifier before releasing the writer.
 	for i := range p.Members {
@@ -199,13 +177,11 @@ func (p *Plan) Launch(ctx context.Context, b Backend) error {
 			return partial("spawn @"+m.Name, err)
 		}
 		m.WorkerID = spawned.Worker.ID
-		if m.Assignment != "" {
-			post := spawned.AssignmentPost
-			if post == nil || post.Kind != protocol.PostAssignment || post.Seq <= 0 || post.MetaString("target_worker_id") != m.WorkerID {
-				return partial("assign @"+m.Name, protocol.NewError(protocol.ErrConflict, "initial assignment was not confirmed"))
-			}
-			m.AssignmentSeq = post.Seq
+		post := spawned.AssignmentPost
+		if post == nil || post.Kind != protocol.PostAssignment || post.Seq <= 0 {
+			return partial("assign @"+m.Name, protocol.NewError(protocol.ErrConflict, "initial assignment was not confirmed"))
 		}
+		m.AssignmentSeq = post.Seq
 	}
 	return nil
 }

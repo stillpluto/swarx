@@ -11,24 +11,22 @@ import (
 type ErrorCode string
 
 const (
-	ErrInvalidArgument        ErrorCode = "invalid_argument"
-	ErrNotFound               ErrorCode = "not_found"
-	ErrConflict               ErrorCode = "conflict"
-	ErrUnauthorized           ErrorCode = "unauthorized"
-	ErrForbidden              ErrorCode = "forbidden"
-	ErrProfileNotFound        ErrorCode = "profile_not_found"
-	ErrProfileNotAllowed      ErrorCode = "profile_not_allowed"
-	ErrApprovalNotDelegated   ErrorCode = "approval_not_delegated"
-	ErrNonDelegablePermission ErrorCode = "non_delegable_permission"
-	ErrMergeNotAuthorized     ErrorCode = "merge_not_authorized"
-	ErrMergeConflict          ErrorCode = "merge_conflict"
-	ErrDirtyWorktree          ErrorCode = "dirty_worktree"
-	ErrSHADrift               ErrorCode = "sha_drift"
-	ErrQuotaExhausted         ErrorCode = "quota_exhausted"
-	ErrDriverUnavailable      ErrorCode = "driver_unavailable"
-	ErrDaemonUnavailable      ErrorCode = "daemon_unavailable"
-	ErrTimeout                ErrorCode = "timeout"
-	ErrInternal               ErrorCode = "internal"
+	ErrInvalidArgument    ErrorCode = "invalid_argument"
+	ErrNotFound           ErrorCode = "not_found"
+	ErrConflict           ErrorCode = "conflict"
+	ErrUnauthorized       ErrorCode = "unauthorized"
+	ErrForbidden          ErrorCode = "forbidden"
+	ErrProfileNotFound    ErrorCode = "profile_not_found"
+	ErrProfileNotAllowed  ErrorCode = "profile_not_allowed"
+	ErrMergeNotAuthorized ErrorCode = "merge_not_authorized"
+	ErrMergeConflict      ErrorCode = "merge_conflict"
+	ErrDirtyWorktree      ErrorCode = "dirty_worktree"
+	ErrSHADrift           ErrorCode = "sha_drift"
+	ErrQuotaExhausted     ErrorCode = "quota_exhausted"
+	ErrDriverUnavailable  ErrorCode = "driver_unavailable"
+	ErrDaemonUnavailable  ErrorCode = "daemon_unavailable"
+	ErrTimeout            ErrorCode = "timeout"
+	ErrInternal           ErrorCode = "internal"
 )
 
 // Error is the structured wire error shared by swarxd, CLI, MCP, and GUI.
@@ -114,8 +112,6 @@ func HTTPStatusForCode(code ErrorCode) int {
 		return http.StatusUnauthorized
 	case ErrForbidden,
 		ErrProfileNotAllowed,
-		ErrApprovalNotDelegated,
-		ErrNonDelegablePermission,
 		ErrMergeNotAuthorized:
 		return http.StatusForbidden
 	case ErrConflict,

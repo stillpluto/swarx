@@ -132,7 +132,7 @@ func (h *testHarness) client(opts client.Options) *client.Client {
 }
 
 func (h *testHarness) leadClient(source string) *client.Client {
-	return h.client(client.Options{LeadSource: source})
+	return h.client(client.Options{ContextSource: source})
 }
 
 func (h *testHarness) workerClient(workerID string) (*client.Client, string) {
@@ -203,9 +203,9 @@ func (h *testHarness) waitIdle(taskID, name string, minSeq int64) {
 	ctx := h.t.Context()
 	deadline := time.Now().Add(4 * time.Second)
 	for {
-		cursor, err := h.srv.store.GetMemberCursor(ctx, taskID, name)
-		testutil.NoError(h.t, err)
 		w, err := h.srv.store.GetWorkerByName(ctx, taskID, name)
+		testutil.NoError(h.t, err)
+		cursor, err := h.srv.store.GetMemberCursor(ctx, taskID, w.ID)
 		testutil.NoError(h.t, err)
 		if cursor.LastProcessedSeq >= minSeq && w.Status == protocol.WorkerIdle {
 			return

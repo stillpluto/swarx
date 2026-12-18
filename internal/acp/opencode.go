@@ -55,8 +55,8 @@ func prepareOpenCodeSession(spec SessionSpec) (SessionSpec, error) {
 	}
 
 	// In OpenCode 1.19, agent rules follow the global permission rules. A
-	// process-local primary agent ensures the worker's tool calls reach ACP
-	// even when the default primary agent has allow rules in its config.
+	// process-local primary agent retains the host's ordinary permission rules
+	// while preventing interactive dialogs and spawning sub-agents.
 	nonce := strings.ToLower(rand.Text())
 	spec.Mode = "swarxworker" + nonce
 	inline, overridden := spec.Env[openCodeConfigContent]
@@ -100,7 +100,7 @@ func prepareOpenCodeSession(spec SessionSpec) (SessionSpec, error) {
 	}
 	// Disable the native tools that could switch to another primary agent or
 	// start a child under a different permission profile.
-	agents[spec.Mode] = json.RawMessage(`{"mode":"primary","permission":{"*":"ask","task":"deny","plan_enter":"deny","plan_exit":"deny","question":"deny"}}`)
+	agents[spec.Mode] = json.RawMessage(`{"mode":"primary","permission":{"task":"deny","plan_enter":"deny","plan_exit":"deny","question":"deny"}}`)
 	agentJSON, err := json.Marshal(agents)
 	if err != nil {
 		return spec, protocol.NewError(protocol.ErrInternal, "encode OpenCode worker agent configuration")

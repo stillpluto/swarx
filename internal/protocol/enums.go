@@ -1,11 +1,14 @@
-// Package protocol defines the shared wire contract for swarxd, the
-// swarx CLI / MCP server, and the MyGo desktop GUI.
+// Package protocol defines the shared wire contract for swarxd and the swarx
+// CLI / MCP server.
 //
 // All enums serialize as explicit lowercase snake_case strings in JSON and
 // SQLite. Call Valid() on incoming values at API and config boundaries.
 package protocol
 
 import "strings"
+
+// APIVersion is the single wire protocol version checked between CLI/MCP and swarxd.
+const APIVersion = 2
 
 // TaskStatus represents the lifecycle state of a swarm task.
 type TaskStatus string
@@ -47,7 +50,6 @@ const (
 	WorkerStarting             WorkerStatus = "starting"
 	WorkerRunning              WorkerStatus = "running"
 	WorkerIdle                 WorkerStatus = "idle"
-	WorkerWaitingPermission    WorkerStatus = "waiting_permission"
 	WorkerWaitingClarification WorkerStatus = "waiting_clarification"
 	WorkerFailed               WorkerStatus = "failed"
 	WorkerQuotaExhausted       WorkerStatus = "quota_exhausted"
@@ -56,8 +58,8 @@ const (
 
 func (s WorkerStatus) Valid() bool {
 	switch s {
-	case WorkerStarting, WorkerRunning, WorkerIdle, WorkerWaitingPermission,
-		WorkerWaitingClarification, WorkerFailed, WorkerQuotaExhausted, WorkerStopped:
+	case WorkerStarting, WorkerRunning, WorkerIdle, WorkerWaitingClarification,
+		WorkerFailed, WorkerQuotaExhausted, WorkerStopped:
 		return true
 	}
 	return false
@@ -67,9 +69,7 @@ func (s WorkerStatus) Valid() bool {
 func (s WorkerStatus) Active() bool { return s == WorkerStarting || s == WorkerRunning }
 
 // Blocked reports whether the worker is paused waiting for external input.
-func (s WorkerStatus) Blocked() bool {
-	return s == WorkerWaitingPermission || s == WorkerWaitingClarification
-}
+func (s WorkerStatus) Blocked() bool { return s == WorkerWaitingClarification }
 
 // WorkerRole represents the responsibility assigned to a background worker.
 type WorkerRole string
@@ -88,28 +88,24 @@ func (r WorkerRole) Valid() bool {
 type PostKind string
 
 const (
-	PostBrief               PostKind = "brief"
-	PostAssignment          PostKind = "assignment"
-	PostProgress            PostKind = "progress"
-	PostSubmitVerify        PostKind = "submit_verify"
-	PostIntegrationSnapshot PostKind = "integration_snapshot"
-	PostVerifyPass          PostKind = "verify_pass"
-	PostVerifyFail          PostKind = "verify_fail"
-	PostReviewPass          PostKind = "review_pass"
-	PostReviewFail          PostKind = "review_fail"
-	PostTaskCompleted       PostKind = "task_completed"
-	PostTaskReopened        PostKind = "task_reopened"
-	PostClarification       PostKind = "clarification"
-	PostReply               PostKind = "reply"
-	PostEscalation          PostKind = "escalation"
-	PostMonitorPing         PostKind = "monitor_ping"
+	PostMergePaused   PostKind = "merge_paused"
+	PostAssignment    PostKind = "assignment"
+	PostProgress      PostKind = "progress"
+	PostSubmit        PostKind = "submit"
+	PostVerdict       PostKind = "verdict"
+	PostTaskCompleted PostKind = "task_completed"
+	PostTaskReopened  PostKind = "task_reopened"
+	PostClarification PostKind = "clarification"
+	PostReply         PostKind = "reply"
+	PostEscalation    PostKind = "escalation"
+	PostMonitorPing   PostKind = "monitor_ping"
 )
 
 func (k PostKind) Valid() bool {
 	switch k {
-	case PostBrief, PostAssignment, PostProgress, PostSubmitVerify, PostIntegrationSnapshot,
-		PostVerifyPass, PostVerifyFail, PostReviewPass, PostReviewFail, PostTaskCompleted,
-		PostTaskReopened, PostClarification, PostReply, PostEscalation, PostMonitorPing:
+	case PostMergePaused, PostAssignment, PostProgress, PostSubmit, PostVerdict,
+		PostTaskCompleted, PostTaskReopened, PostClarification, PostReply,
+		PostEscalation, PostMonitorPing:
 		return true
 	}
 	return false
@@ -127,81 +123,39 @@ func (a AssignmentType) Valid() bool {
 	return a == AssignmentImplementation || a == AssignmentReview
 }
 
-// ApprovalMode controls how permission requests matching policy verdict "ask"
-// are resolved. Hard "deny" verdicts are never bypassed in any mode.
-type ApprovalMode string
+// VerdictResult is the unified outcome of a verification, review, or candidate decision.
+type VerdictResult string
 
 const (
-	// ApprovalManual leaves pending requests for the user to decide.
-	ApprovalManual ApprovalMode = "manual"
-	// ApprovalLeadDelegated allows the foreground lead LLM to resolve delegable
-	// pending permission requests via swarm_approve.
-	ApprovalLeadDelegated ApprovalMode = "lead_delegated"
-	// ApprovalAlwaysAllow auto-approves delegable "ask" requests with
-	// decided_by="always_allow". Hard "deny" rules are never bypassed.
-	ApprovalAlwaysAllow ApprovalMode = "always_allow"
-
-	// DefaultApprovalMode applies to new tasks without an explicit policy.
-	DefaultApprovalMode = ApprovalAlwaysAllow
+	VerdictPass    VerdictResult = "pass"
+	VerdictFail    VerdictResult = "fail"
+	VerdictDiscard VerdictResult = "discard"
 )
 
-// ApprovalModes lists all valid ApprovalMode values.
-var ApprovalModes = []ApprovalMode{ApprovalManual, ApprovalLeadDelegated, ApprovalAlwaysAllow}
-
-func (m ApprovalMode) Valid() bool {
-	return m == ApprovalManual || m == ApprovalLeadDelegated || m == ApprovalAlwaysAllow
+func (r VerdictResult) Valid() bool {
+	return r == VerdictPass || r == VerdictFail || r == VerdictDiscard
 }
 
-// LeadMayApprove reports whether the lead LLM is allowed to resolve delegable
-// permission requests under this mode.
-func (m ApprovalMode) LeadMayApprove() bool {
-	return m == ApprovalLeadDelegated || m == ApprovalAlwaysAllow
-}
-
-// Verdict is the three-state result of the deterministic policy engine.
-type Verdict string
+// DeliveryStatus tracks the materialized state of a delivery.
+type DeliveryStatus string
 
 const (
-	VerdictAllow Verdict = "allow"
-	VerdictDeny  Verdict = "deny"
-	VerdictAsk   Verdict = "ask"
+	DeliveryPending    DeliveryStatus = "pending"
+	DeliveryPass       DeliveryStatus = "pass"
+	DeliveryFail       DeliveryStatus = "fail"
+	DeliveryDiscard    DeliveryStatus = "discard"
+	DeliverySuperseded DeliveryStatus = "superseded"
 )
 
-func (v Verdict) Valid() bool { return v == VerdictAllow || v == VerdictDeny || v == VerdictAsk }
-
-// Decision is the persisted resolution state of a permission request.
-type Decision string
+// VersionKind identifies what revision anchor a delivery or verification binds to.
+type VersionKind string
 
 const (
-	DecisionPending Decision = "pending"
-	DecisionAllow   Decision = "allow"
-	DecisionDeny    Decision = "deny"
+	VersionCommit      VersionKind = "commit"
+	VersionTree        VersionKind = "tree"
+	VersionReport      VersionKind = "report"
+	VersionUnversioned VersionKind = "unversioned"
 )
-
-func (d Decision) Valid() bool {
-	return d == DecisionPending || d == DecisionAllow || d == DecisionDeny
-}
-
-// Resolved reports whether the permission request has reached a final decision.
-func (d Decision) Resolved() bool { return d == DecisionAllow || d == DecisionDeny }
-
-// DecidedBy identifies the audit source of a permission decision.
-type DecidedBy string
-
-const (
-	DecidedByPolicyAuto    DecidedBy = "policy_auto"
-	DecidedByUser          DecidedBy = "user"
-	DecidedByLeadDelegated DecidedBy = "lead_delegated"
-	DecidedByAlwaysAllow   DecidedBy = "always_allow"
-)
-
-func (d DecidedBy) Valid() bool {
-	switch d {
-	case DecidedByPolicyAuto, DecidedByUser, DecidedByLeadDelegated, DecidedByAlwaysAllow:
-		return true
-	}
-	return false
-}
 
 // WorktreeMode selects whether workers share the workspace or get isolated git
 // worktrees.
@@ -250,7 +204,6 @@ const (
 type WaitEventType string
 
 const (
-	EventPermissionRequested    WaitEventType = "permission_requested"
 	EventClarificationRequested WaitEventType = "clarification_requested"
 	EventReworkEscalated        WaitEventType = "rework_escalated"
 	EventMergeConflict          WaitEventType = "merge_conflict"
@@ -262,40 +215,29 @@ const (
 
 func (t WaitEventType) Valid() bool {
 	switch t {
-	case EventPermissionRequested, EventClarificationRequested, EventReworkEscalated,
-		EventMergeConflict, EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat:
+	case EventClarificationRequested, EventReworkEscalated, EventMergeConflict,
+		EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat:
 		return true
 	}
 	return false
 }
 
-// NeedsLead reports whether this wait event requires attention from the lead or
-// user, rather than being a periodic timeout heartbeat.
+// NeedsLead reports whether this wait event requires attention from the lead,
+// rather than being a periodic timeout heartbeat.
 func (t WaitEventType) NeedsLead() bool { return t.Valid() && t != EventHeartbeat }
 
 // StreamEventType classifies real-time daemon SSE events pushed to clients.
 type StreamEventType string
 
 const (
-	StreamTaskUpdated       StreamEventType = "task_updated"
-	StreamTaskListUpdated   StreamEventType = "task_list_updated"
-	StreamWorkerUpdated     StreamEventType = "worker_updated"
-	StreamWorkerActivity    StreamEventType = "worker_activity"
-	StreamBoardPosted       StreamEventType = "board_posted"
-	StreamPermissionUpdated StreamEventType = "permission_updated"
-	StreamWaitEvent         StreamEventType = "wait_event"
-	StreamKeepalive         StreamEventType = "keepalive"
+	StreamTaskUpdated     StreamEventType = "task_updated"
+	StreamTaskListUpdated StreamEventType = "task_list_updated"
+	StreamWorkerUpdated   StreamEventType = "worker_updated"
+	StreamWorkerActivity  StreamEventType = "worker_activity"
+	StreamBoardPosted     StreamEventType = "board_posted"
+	StreamWaitEvent       StreamEventType = "wait_event"
+	StreamKeepalive       StreamEventType = "keepalive"
 )
-
-// VerifyResult is the outcome of a verification or review.
-type VerifyResult string
-
-const (
-	VerifyPass VerifyResult = "pass"
-	VerifyFail VerifyResult = "fail"
-)
-
-func (r VerifyResult) Valid() bool { return r == VerifyPass || r == VerifyFail }
 
 // Well-known official CLI agent identifiers used in profiles.yaml.
 const (
@@ -315,8 +257,7 @@ const (
 )
 
 // IsReservedMemberName reports whether name collides (case-insensitively) with
-// a built-in board participant or role-group mention alias. Singular role
-// names ("fixer", "verifier", "general") remain valid worker names.
+// a built-in board participant or role-group mention alias.
 func IsReservedMemberName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case MemberLead, MemberAll, MemberUser, MemberMonitor,

@@ -1,267 +1,257 @@
 package daemon
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/worktree"
 )
 
-func TestTaskMergeAuthorizationCanBeChangedWithoutAMerge(t *testing.T) {
-	ctx := t.Context()
-	h := newHarness(t, nil)
-	task := h.createTask(protocol.CreateTaskRequest{Title: "Review", Goal: "Check merge authorization"})
-
-	update := func(body string, worker bool) *httptest.ResponseRecorder {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, protocol.PathTasks+"/"+task.ID+"/merge-authorization", strings.NewReader(body))
-		if worker {
-			req.Header.Set(client.HeaderWorkerID, "worker")
-		}
-		resp := httptest.NewRecorder()
-		h.srv.Handler().ServeHTTP(resp, req)
-		return resp
+func TestFreshDatabaseLeavesOriginalUntouched(t *testing.T) {
+	dir := testSocketDir(t)
+	old := filepath.Join(dir, "state.db")
+	const original = "legacy state must remain untouched"
+	testutil.NoError(t, os.WriteFile(old, []byte(original), 0600))
+	h := newHarness(t, func(c *Config) { c.StateDir = dir })
+	task := h.createTask(protocol.CreateTaskRequest{Title: "v2 snapshot"})
+	h.restart(nil)
+	health, err := h.lead.Health(t.Context())
+	testutil.NoError(t, err)
+	if health.DBPath != filepath.Join(dir, store.DefaultDBName) || health.APIVersion != 2 {
+		t.Fatalf("unexpected database or API version: %+v", health)
 	}
-	if resp := update(`{"allow_lead_merge":true}`, true); resp.Code != http.StatusForbidden {
-		t.Fatalf("worker authorization status %d, want 403", resp.Code)
-	}
-	if resp := update(`{}`, false); resp.Code != http.StatusBadRequest {
-		t.Fatalf("missing authorization status %d, want 400", resp.Code)
-	}
-	for _, tc := range []struct {
-		body string
-		want bool
-	}{{`{"allow_lead_merge":true}`, true}, {`{"allow_lead_merge":false}`, false}} {
-		resp := update(tc.body, false)
-		var got protocol.Task
-		if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil || resp.Code != http.StatusOK || got.AllowLeadMerge != tc.want {
-			t.Fatalf("update to %v returned %d %s (%v)", tc.want, resp.Code, resp.Body.String(), err)
-		}
-		if snap, err := h.lead.GetTask(ctx, task.ID); err != nil || snap.Task.AllowLeadMerge != tc.want || snap.Task.Status != protocol.TaskActive {
-			t.Fatalf("snapshot not updated independently of merging: %+v (%v)", snap, err)
-		}
+	_, err = h.lead.GetTask(t.Context(), task.ID)
+	testutil.NoError(t, err)
+	b, err := os.ReadFile(old)
+	testutil.NoError(t, err)
+	if string(b) != original {
+		t.Fatal("legacy file changed")
 	}
 }
 
-func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
-	for _, mode := range []string{"live_report", "legacy_record_after_restart"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := t.Context()
-			h := newHarness(t, nil)
-			h.initGit()
-
-			task := h.createTask(protocol.CreateTaskRequest{Title: "Review current verdict", WorktreeMode: protocol.WorktreeOn})
-			base := runGitInDir(t, h.repo, "rev-parse", "HEAD")
-			verifier, verify, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, Worktree: protocol.WorktreeOff})
-			fixer, author, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, Worktree: protocol.WorktreeOn})
-
-			const filename, contents = "verified.txt", "verified work\n"
-			h.writeFile(filepath.Join(fixer.Worker.WorktreePath, filename), contents)
-			sub, err := author.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{Summary: "add verified file"})
-			if err != nil || sub.RefSHA == "" {
-				t.Fatalf("submit: %+v (%v)", sub, err)
-			}
-			report := func(result protocol.VerifyResult) *protocol.ReportVerifyResponse {
-				t.Helper()
-				resp, err := verify.ReportVerify(ctx, task.ID, protocol.ReportVerifyRequest{
-					TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA, Result: result, Summary: string(result),
-				})
-				testutil.NoError(t, err)
-				return resp
-			}
-			if pass := report(protocol.VerifyPass); pass.TaskStatus != protocol.TaskWaitingMerge {
-				t.Fatalf("first pass should wait for merge authorization: %+v", pass)
-			}
-
-			if mode == "legacy_record_after_restart" {
-				_, err := h.srv.store.AppendBoardPost(ctx, protocol.BoardPost{
-					TaskID: task.ID, Kind: protocol.PostVerifyFail, RefSHA: sub.RefSHA, AuthorID: verifier.Worker.Name,
-					Recipients: []string{fixer.Worker.Name}, Body: "later check failed",
-					Metadata: map[string]any{"target_worker_id": fixer.Worker.ID, "target_worker_name": fixer.Worker.Name},
-				})
-				testutil.NoError(t, err)
-				h.restart(nil)
-			} else if fail := report(protocol.VerifyFail); fail.Post.Kind != protocol.PostVerifyFail {
-				t.Fatalf("expected recorded failure: %+v", fail)
-			}
-
-			_, err = h.lead.SetLeadMergeAuthorization(ctx, task.ID, true)
-			testutil.NoError(t, err)
-			if merge, err := h.lead.Merge(ctx, task.ID, protocol.MergeRequest{
-				WorkerID: fixer.Worker.ID, ExpectedSHA: sub.RefSHA, Actor: protocol.MemberLead,
-			}); !protocol.IsCode(err, protocol.ErrConflict) {
-				t.Fatalf("lead merge after later failure should be rejected: %+v (%v)", merge, err)
-			}
-			if got := runGitInDir(t, h.repo, "rev-parse", "HEAD"); got != base {
-				t.Fatalf("rejected merge changed HEAD from %s to %s", base, got)
-			}
-			if _, err := os.Stat(filepath.Join(h.repo, filename)); !os.IsNotExist(err) {
-				t.Fatalf("rejected commit affected main workspace: %v", err)
-			}
-			if updated, err := h.srv.store.GetWorker(ctx, fixer.Worker.ID); err != nil || updated.VerifiedSHA != "" {
-				t.Fatalf("rejected SHA still marks worker verified: %+v (%v)", updated, err)
-			}
-			if inbox, err := h.lead.Inbox(ctx, task.ID, protocol.MemberLead); err != nil || len(inbox.WaitingMerge) != 0 {
-				t.Fatalf("outdated merge pause remains: %+v (%v)", inbox, err)
-			}
-			if snap, err := h.lead.GetTask(ctx, task.ID); err != nil || snap.Task.Status != protocol.TaskActive {
-				t.Fatalf("task should be active for rework: %+v (%v)", snap, err)
-			}
-			if mode == "legacy_record_after_restart" {
-				if wait, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1}); err != nil || wait.Event.Type != protocol.EventHeartbeat {
-					t.Fatalf("restart resurfaced rejected verification: %+v (%v)", wait, err)
-				}
-				return
-			}
-			if pass := report(protocol.VerifyPass); pass.TaskStatus != protocol.TaskActive {
-				t.Fatalf("new pass for same SHA should merge: %+v", pass)
-			}
-			if got, err := os.ReadFile(filepath.Join(h.repo, filename)); err != nil || string(got) != contents {
-				t.Fatalf("new pass did not merge verified work: %q (%v)", got, err)
-			}
-		})
-	}
-}
-
-func TestDaemonLeadCompletionChecksSubmissionAnchor(t *testing.T) {
-	for _, mode := range []protocol.WorktreeMode{protocol.WorktreeOff, protocol.WorktreeOn} {
-		t.Run(string(mode), func(t *testing.T) {
-			ctx := t.Context()
-			h := newHarness(t, nil)
-			h.initGit()
-			h.writeFile("value.go", "package demo\nconst Version = 0\n")
-			runGitInDir(t, h.repo, "add", "value.go")
-			runGitInDir(t, h.repo, "commit", "-m", "track test source")
-
-			task := h.createTask(protocol.CreateTaskRequest{Title: "Lead acceptance", WorktreeMode: mode})
-			fixer, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{
-				Name: "fixer", Role: protocol.RoleFixer, Brief: "Update source", VerifyPaths: []string{"value.go"},
-			})
-			h.waitAllIdle(task.ID)
-
-			source := filepath.Join(fixer.Worker.WorktreePath, "value.go")
-			submit := func() *protocol.SubmitVerifyResponse {
-				t.Helper()
-				sub, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "review"})
-				if err != nil || sub.RefSHA == "" {
-					t.Fatalf("submit: %+v (%v)", sub, err)
-				}
-				return sub
-			}
-			h.writeFile(source, "package demo\nconst Version = 1\n")
-			first := submit()
-			h.writeFile(source, "package demo\nconst Version = 2\n")
-			accept := protocol.CompleteTaskRequest{AcceptSubmits: []int64{first.Post.Seq}, Reason: "reviewed"}
-			if _, err := h.lead.CompleteTask(ctx, task.ID, accept); !protocol.IsCode(err, protocol.ErrSHADrift) {
-				t.Fatalf("completion must reject changed tracked file: %v", err)
-			}
-			if snap, err := h.lead.GetTask(ctx, task.ID); err != nil || snap.Task.Status != protocol.TaskActive || snap.LatestBoardSeq != first.Post.Seq || snap.Workers[0].Status != protocol.WorkerIdle {
-				t.Fatalf("drift must keep task open: %+v (%v)", snap, err)
-			}
-			second := submit()
-			if mode == protocol.WorktreeOff {
-				h.writeFile("README.md", "# unrelated change\n")
-			}
-			accept.AcceptSubmits = []int64{second.Post.Seq}
-			if completed, err := h.lead.CompleteTask(ctx, task.ID, accept); err != nil || completed.Status != protocol.TaskCompleted {
-				t.Fatalf("fresh submission should complete: %+v (%v)", completed, err)
-			}
-		})
-	}
-}
-
-func TestSharedVerificationScopeAndTamperDetection(t *testing.T) {
+func TestMergeRequiresExplicitTargetAndLiveVerifiedVersion(t *testing.T) {
 	ctx := t.Context()
 	h := newHarness(t, nil)
 	h.initGit()
-	h.writeFile("src/logic.go", "first version")
-	h.writeFile("deps/[lib]:1", "input")
-	h.writeFile(".gitignore", "deps/\n")
-
-	task := h.createTask(protocol.CreateTaskRequest{Title: "shared verification", WorktreeMode: protocol.WorktreeOff})
-	if _, err := h.lead.SpawnWorker(ctx, task.ID, protocol.SpawnWorkerRequest{Name: "outside", ProfileID: "self", VerifyPaths: []string{"../other"}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected invalid relative input: %v", err)
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Integrate", WorktreeMode: protocol.WorktreeOn})
+	w, author, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "writer", Brief: "Fix issue"})
+	wt := w.Worker.WorktreePath
+	h.waitAllIdle(task.ID)
+	write := func(value string) { h.writeFile(filepath.Join(wt, "fix.txt"), value) }
+	commit := func(message string) string {
+		runGitInDir(t, wt, "add", "fix.txt")
+		runGitInDir(t, wt, "commit", "-m", message)
+		return runGitInDir(t, wt, "rev-parse", "HEAD")
 	}
-
-	// 1) Unscoped shared workspace anchor (+patch:) detects both tracked and untracked tampering.
-	unscoped, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "unscoped", Role: protocol.RoleFixer, Worktree: protocol.WorktreeOff})
-	verifier, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "review", Role: protocol.RoleVerifier, Worktree: protocol.WorktreeOff})
-	verify := func(targetID string, r *protocol.SubmitVerifyResponse, want protocol.ErrorCode) {
-		t.Helper()
-		_, err := h.lead.ReportVerify(ctx, task.ID, protocol.ReportVerifyRequest{
-			VerifierID: verifier.Worker.ID, TargetID: targetID, RefSHA: r.RefSHA, SubmitPostSeq: r.Post.Seq, Result: protocol.VerifyPass,
-		})
-		if want != "" && !protocol.IsCode(err, want) || want == "" && err != nil {
-			t.Fatalf("verify target=%s expected %q, got %v", targetID, want, err)
+	write("first")
+	req := protocol.SubmitRequest{AssignmentSeq: w.AssignmentPost.Seq, Summary: "ready"}
+	if _, err := author.Submit(ctx, task.ID, req); err == nil {
+		t.Fatal("dirty independent work was submitted")
+	}
+	if got := runGitInDir(t, wt, "rev-parse", "HEAD"); got != w.Worker.BaseSHA {
+		t.Fatal("submission committed without authorization")
+	}
+	if got := runGitInDir(t, wt, "diff", "--cached", "--name-only"); got != "" {
+		t.Fatal("submission staged the work")
+	}
+	v1 := commit("first")
+	first, err := author.Submit(ctx, task.ID, req)
+	testutil.NoError(t, err)
+	merge := protocol.MergeRequest{WorkerID: w.Worker.ID, TargetBranch: "main", ExpectedSHA: v1, UserAuthorized: true}
+	if _, err = h.lead.Merge(ctx, task.ID, merge); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("unverified merge: %v", err)
+	}
+	accept := func(seq int64, sha string) error {
+		_, err := h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: seq, Result: protocol.VerdictPass, RefSHA: sha, Summary: "checked changes"})
+		return err
+	}
+	testutil.NoError(t, accept(first.Post.Seq, v1))
+	write("second")
+	v2 := commit("second")
+	second, err := author.Submit(ctx, task.ID, req)
+	testutil.NoError(t, err)
+	if v1 == v2 || first.Post.Seq == second.Post.Seq {
+		t.Fatal("test must create two distinct revisions")
+	}
+	if _, err = h.lead.Merge(ctx, task.ID, merge); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("stale approval used: %v", err)
+	}
+	testutil.NoError(t, accept(second.Post.Seq, v2))
+	merge.ExpectedSHA = v2
+	for _, modify := range []func(*protocol.MergeRequest){
+		func(r *protocol.MergeRequest) { r.UserAuthorized = false },
+		func(r *protocol.MergeRequest) { r.ExpectedSHA = "" },
+		func(r *protocol.MergeRequest) { r.TargetBranch = "" },
+		func(r *protocol.MergeRequest) { r.TargetBranch = "another" },
+		func(r *protocol.MergeRequest) { r.WorkerID = "" },
+	} {
+		invalid := merge
+		modify(&invalid)
+		if _, err = h.lead.Merge(ctx, task.ID, invalid); err == nil {
+			t.Fatalf("incomplete or wrong authorization accepted: %+v", invalid)
 		}
 	}
-
-	h.writeFile("README.md", "# demo\nv1\n")
-	sub1, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: unscoped.Worker.ID, Summary: "v1"})
-	if err != nil || !strings.Contains(sub1.RefSHA, "+patch:") {
-		t.Fatalf("expected +patch: anchor, got %+v (%v)", sub1, err)
+	if head := runGitInDir(t, h.repo, "rev-parse", "HEAD"); head != w.Worker.BaseSHA {
+		t.Fatal("automatic or misdirected merge")
 	}
-	h.writeFile("README.md", "# demo\nv2-tampered\n")
-	verify(unscoped.Worker.ID, sub1, protocol.ErrSHADrift)
-	sub2, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: unscoped.Worker.ID, Summary: "v2"})
-	if err != nil || sub2.RefSHA == sub1.RefSHA {
-		t.Fatalf("expected updated anchor: %+v (%v)", sub2, err)
-	}
-	h.writeFile("extra_untracked.txt", "sneaky\n")
-	verify(unscoped.Worker.ID, sub2, protocol.ErrSHADrift)
-	sub3, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: unscoped.Worker.ID, Summary: "v3"})
+	write("dirty")
+	pause, err := h.lead.Merge(ctx, task.ID, merge)
 	testutil.NoError(t, err)
-	verify(unscoped.Worker.ID, sub3, "")
-
-	// 2) Scoped VerifyPaths ignores unrelated changes, catches tracked/ignored/new files in scope, and survives RetryWorker.
-	scoped, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{
-		Name: "fixer", Role: protocol.RoleFixer, Worktree: protocol.WorktreeOff, VerifyPaths: []string{"src", "deps/[lib]:1", "future"},
-	})
-	submitScoped := func() *protocol.SubmitVerifyResponse {
-		t.Helper()
-		r, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{
-			WorkerID: scoped.Worker.ID, Summary: "check", SamplePaths: []string{"qa/screen.png"},
-		})
-		if err != nil || !strings.HasPrefix(r.RefSHA, "scope:") {
-			t.Fatalf("unexpected scoped anchor: %+v (%v)", r, err)
-		}
-		return r
+	if pause.Merged || pause.WaitingReason != worktree.ReasonSHADrift {
+		t.Fatalf("dirty candidate: %+v", pause)
 	}
-	r := submitScoped()
-	h.writeFile("qa/screen.png", "independent")
-	h.writeFile("src-other/logic.go", "another member")
-	h.writeFile("deps/l:1", "literal pathspec decoy")
-	runGitInDir(t, h.repo, "add", "src-other")
-	runGitInDir(t, h.repo, "commit", "-m", "unrelated scoped fixture")
-	verify(scoped.Worker.ID, r, "")
-
-	h.writeFile("src/logic.go", "second version")
-	verify(scoped.Worker.ID, r, protocol.ErrSHADrift)
-	r = submitScoped()
-	h.writeFile("deps/[lib]:1", "changed ignored dependency")
-	verify(scoped.Worker.ID, r, protocol.ErrSHADrift)
-	r = submitScoped()
-	h.writeFile("future/nested/file", "newly present")
-	verify(scoped.Worker.ID, r, protocol.ErrSHADrift)
-
-	_, err = h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
-		Kind: protocol.PostBrief, Recipients: []string{"fixer"}, Body: "follow-up", Metadata: map[string]any{"verify_paths": []string{"other"}},
-	})
+	write("second")
+	h.writeFile("local.txt", "user changes")
+	pause, err = h.lead.Merge(ctx, task.ID, merge)
 	testutil.NoError(t, err)
-	_, err = h.lead.RetryWorker(ctx, task.ID, scoped.Worker.ID, protocol.RetryWorkerRequest{})
-	testutil.NoError(t, err)
-	if paths, err := h.srv.store.WorkerVerifyPaths(ctx, task.ID, scoped.Worker.ID); err != nil || !slices.Equal(paths, []string{"deps/[lib]:1", "future", "src"}) {
-		t.Fatalf("retry lost assignment scope: %q (%v)", paths, err)
+	if pause.Merged || pause.WaitingReason != worktree.ReasonDirtyWorktree {
+		t.Fatalf("dirty foreground: %+v", pause)
 	}
-	r = submitScoped()
-	h.writeFile("future/nested/file", "changed after retry")
-	verify(scoped.Worker.ID, r, protocol.ErrSHADrift)
+	h.restart(nil)
+	snap, err := h.lead.GetTask(ctx, task.ID)
+	testutil.NoError(t, err)
+	if snap.Task.Status != protocol.TaskWaitingMerge || len(snap.WaitingMerge) != 1 || snap.WaitingMerge[0].Reason != worktree.ReasonDirtyWorktree {
+		t.Fatalf("durable pause: %+v", snap)
+	}
+	if _, err := h.lead.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("completion swallowed a pending merge: %v", err)
+	}
+	ev, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if ev.Event.Type != protocol.EventMergeConflict || ev.Event.Merge == nil || ev.Event.Merge.Reason != worktree.ReasonDirtyWorktree {
+		t.Fatalf("stale pause or missing event %+v", ev)
+	}
+	testutil.NoError(t, os.Remove(filepath.Join(h.repo, "local.txt")))
+	done, err := h.lead.Merge(ctx, task.ID, merge)
+	testutil.NoError(t, err)
+	if !done.Merged || done.MergedSHA != v2 || runGitInDir(t, h.repo, "rev-parse", "HEAD") != v2 {
+		t.Fatalf("expected fast-forward to verified version: %+v", done)
+	}
+	h.restart(nil)
+	snap, err = h.lead.GetTask(ctx, task.ID)
+	testutil.NoError(t, err)
+	if snap.Task.Status != protocol.TaskActive || len(snap.WaitingMerge) != 0 || snap.UnreadLeadCount != 0 {
+		t.Fatal("resolved pause replayed after restart")
+	}
+}
+
+func TestResumeAndNewAssignmentCannotShareAutoWriterSlot(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Retry auto", WorktreeMode: protocol.WorktreeAuto})
+	a, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "a"})
+	h.waitAllIdle(task.ID)
+	_, err := h.lead.StopWorker(ctx, task.ID, a.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	b, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "b"})
+	h.waitAllIdle(task.ID)
+	if a.Worker.WorkspaceScope() != protocol.WorktreeShared || b.Worker.WorkspaceScope() != protocol.WorktreeShared {
+		t.Fatalf("test requires both initially shared")
+	}
+	restarted, err := h.lead.RetryWorker(ctx, task.ID, a.Worker.ID, protocol.RetryWorkerRequest{})
+	if !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("second auto writer resumed: %+v (%v)", restarted, err)
+	}
+	reader, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(task.ID)
+	assign := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{reader.Worker.ID}, Body: "implement"}
+	if _, err = h.lead.PostMessage(ctx, task.ID, assign); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("read-only member bypassed shared writer reservation: %v", err)
+	}
+	_, err = h.lead.StopWorker(ctx, task.ID, b.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	_, err = h.lead.PostMessage(ctx, task.ID, assign)
+	testutil.NoError(t, err, "shared slot should now be free")
+}
+
+func TestDiscardDraftPreservesUncommittedCandidate(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Race", WorktreeMode: protocol.WorktreeOn, Isolated: true})
+	a, am, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "a"})
+	b, bm, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "b"})
+	h.waitAllIdle(task.ID)
+	testutil.NoError(t, os.WriteFile(filepath.Join(a.Worker.WorktreePath, "candidate.txt"), []byte("draft"), 0600))
+	if _, err := am.Submit(ctx, task.ID, protocol.SubmitRequest{AssignmentSeq: a.AssignmentPost.Seq, Summary: "draft"}); err == nil {
+		t.Fatal("dirty isolated candidate was unexpectedly submittable")
+	}
+	note, err := am.PostMessage(ctx, task.ID, protocol.PostMessageRequest{Recipients: []string{protocol.MemberLead}, Body: "Draft ready for comparison: candidate.txt"})
+	testutil.NoError(t, err)
+	ev, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if ev.Event.Seq != note.Post.Seq || ev.Event.Type != protocol.EventBoardMessage {
+		t.Fatalf("draft was not reported as progress: %+v", ev)
+	}
+	target := client.DiffOptions{WorkerID: a.Worker.ID}
+	diff, err := h.lead.Diff(ctx, task.ID, target)
+	testutil.NoError(t, err)
+	if len(diff.Diffs) != 1 || !strings.Contains(diff.Diffs[0].Patch, "+draft") {
+		t.Fatalf("lead cannot inspect untracked candidate: %+v", diff)
+	}
+	if _, err := bm.Diff(ctx, task.ID, target); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("peer could inspect a competing draft: %v", err)
+	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(b.Worker.WorktreePath, "candidate.txt"), []byte("winner"), 0600))
+	runGitInDir(t, b.Worker.WorktreePath, "add", "candidate.txt")
+	runGitInDir(t, b.Worker.WorktreePath, "commit", "-m", "winner")
+	d, err := bm.Submit(ctx, task.ID, protocol.SubmitRequest{AssignmentSeq: b.AssignmentPost.Seq, Summary: "winner"})
+	testutil.NoError(t, err)
+	_, err = h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: d.Post.Seq, Result: protocol.VerdictPass, Summary: "approved"})
+	testutil.NoError(t, err)
+	_, err = h.lead.StopWorker(ctx, task.ID, a.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	options := protocol.VerdictRequest{AssignmentSeq: b.AssignmentPost.Seq, Result: protocol.VerdictDiscard, Summary: "discard draft"}
+	if _, err = h.lead.Verdict(ctx, task.ID, options); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("discarded submitted work by assignment: %v", err)
+	}
+	options.AssignmentSeq = a.AssignmentPost.Seq
+	if _, err = bm.Verdict(ctx, task.ID, options); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("peer discarded draft: %v", err)
+	}
+	_, err = h.lead.Verdict(ctx, task.ID, options)
+	testutil.NoError(t, err)
+	_, err = h.lead.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(a.Worker.WorktreePath, "candidate.txt"))
+	testutil.NoError(t, err)
+	if string(content) != "draft" || runGitInDir(t, a.Worker.WorktreePath, "rev-parse", "HEAD") != a.Worker.BaseSHA {
+		t.Fatal("draft changed or committed by discard")
+	}
+}
+
+func TestMixedDiscardRevokesCodeMerge(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Mixed group discard", WorktreeMode: protocol.WorktreeOn})
+	a, am, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "a", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(task.ID)
+	report, err := am.Submit(ctx, task.ID, protocol.SubmitRequest{AssignmentSeq: a.AssignmentPost.Seq, Summary: "preliminary review"})
+	testutil.NoError(t, err)
+	_, err = h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: report.Post.Seq, Result: protocol.VerdictPass, Summary: "accepted report"})
+	testutil.NoError(t, err)
+	p, err := h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{a.Worker.ID}, Body: "implement"})
+	testutil.NoError(t, err)
+	h.waitIdle(task.ID, a.Worker.Name, p.Post.Seq)
+	testutil.NoError(t, os.WriteFile(filepath.Join(a.Worker.WorktreePath, "candidate.txt"), []byte("discarded"), 0600))
+	runGitInDir(t, a.Worker.WorktreePath, "add", "candidate.txt")
+	runGitInDir(t, a.Worker.WorktreePath, "commit", "-m", "candidate")
+	d, err := am.Submit(ctx, task.ID, protocol.SubmitRequest{AssignmentSeq: p.Post.Seq, Summary: "implementation"})
+	testutil.NoError(t, err)
+	_, err = h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: d.Post.Seq, Result: protocol.VerdictPass, Summary: "approved"})
+	testutil.NoError(t, err)
+	_, err = h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeqs: []int64{report.Post.Seq, d.Post.Seq}, Result: protocol.VerdictDiscard, Summary: "discard"})
+	testutil.NoError(t, err)
+	res, err := h.lead.Merge(ctx, task.ID, protocol.MergeRequest{UserAuthorized: true, ExpectedSHA: d.RefSHA, TargetBranch: "main", WorkerID: a.Worker.ID})
+	if !protocol.IsCode(err, protocol.ErrSHADrift) || runGitInDir(t, h.repo, "rev-parse", "HEAD") != a.Worker.BaseSHA {
+		t.Fatalf("discarded implementation could merge: %+v %v", res, err)
+	}
 }

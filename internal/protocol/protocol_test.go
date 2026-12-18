@@ -38,40 +38,27 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 		t.Fatal("expected active/waiting task statuses not to be terminal or closed")
 	}
 
-	checkEnum(t, []WorkerStatus{WorkerStarting, WorkerRunning, WorkerIdle, WorkerWaitingPermission, WorkerWaitingClarification, WorkerFailed, WorkerQuotaExhausted, WorkerStopped}, "bogus")
+	checkEnum(t, []WorkerStatus{WorkerStarting, WorkerRunning, WorkerIdle, WorkerWaitingClarification, WorkerFailed, WorkerQuotaExhausted, WorkerStopped}, "bogus")
 	if !WorkerRunning.Active() || !WorkerStarting.Active() || WorkerIdle.Active() {
 		t.Fatal("unexpected Active() behavior on WorkerStatus")
 	}
-	if !WorkerWaitingPermission.Blocked() || !WorkerWaitingClarification.Blocked() || WorkerRunning.Blocked() {
+	if !WorkerWaitingClarification.Blocked() || WorkerRunning.Blocked() {
 		t.Fatal("unexpected Blocked() behavior on WorkerStatus")
 	}
 
 	checkEnum(t, []WorkerRole{RoleFixer, RoleVerifier, RoleGeneral}, "manager")
-	checkEnum(t, []PostKind{PostBrief, PostAssignment, PostProgress, PostSubmitVerify, PostIntegrationSnapshot, PostVerifyPass, PostVerifyFail, PostReviewPass, PostReviewFail, PostTaskCompleted, PostTaskReopened, PostClarification, PostReply, PostEscalation, PostMonitorPing}, "chat")
+	checkEnum(t, []PostKind{PostMergePaused, PostAssignment, PostProgress, PostSubmit, PostVerdict, PostTaskCompleted, PostTaskReopened, PostClarification, PostReply, PostEscalation, PostMonitorPing}, "chat")
 	checkEnum(t, []AssignmentType{AssignmentImplementation, AssignmentReview}, "other")
-
-	checkEnum(t, ApprovalModes, "yolo")
-	if ApprovalManual.LeadMayApprove() || !ApprovalLeadDelegated.LeadMayApprove() || !ApprovalAlwaysAllow.LeadMayApprove() {
-		t.Fatal("unexpected LeadMayApprove() behavior on ApprovalMode")
-	}
-
-	checkEnum(t, []Verdict{VerdictAllow, VerdictDeny, VerdictAsk}, "maybe")
-	checkEnum(t, []Decision{DecisionPending, DecisionAllow, DecisionDeny}, "maybe")
-	if DecisionPending.Resolved() || !DecisionAllow.Resolved() || !DecisionDeny.Resolved() {
-		t.Fatal("unexpected Resolved() behavior on Decision")
-	}
-	checkEnum(t, []DecidedBy{DecidedByPolicyAuto, DecidedByUser, DecidedByLeadDelegated, DecidedByAlwaysAllow}, "admin")
+	checkEnum(t, []VerdictResult{VerdictPass, VerdictFail, VerdictDiscard}, "skip")
 	checkEnum(t, []WorktreeMode{WorktreeAuto, WorktreeOn, WorktreeOff}, "always")
 
-	checkEnum(t, []WaitEventType{EventPermissionRequested, EventClarificationRequested, EventReworkEscalated, EventMergeConflict, EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat}, "bogus")
+	checkEnum(t, []WaitEventType{EventClarificationRequested, EventReworkEscalated, EventMergeConflict, EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat}, "bogus")
 	if EventHeartbeat.NeedsLead() {
 		t.Fatal("heartbeat must not require lead action")
 	}
-	if !EventPermissionRequested.NeedsLead() || !EventMergeConflict.NeedsLead() || !EventReadyForLead.NeedsLead() || !EventMonitorPing.NeedsLead() || !EventBoardMessage.NeedsLead() {
+	if !EventClarificationRequested.NeedsLead() || !EventMergeConflict.NeedsLead() || !EventReadyForLead.NeedsLead() || !EventMonitorPing.NeedsLead() || !EventBoardMessage.NeedsLead() {
 		t.Fatal("actionable WaitEventTypes must report NeedsLead=true")
 	}
-
-	checkEnum(t, []VerifyResult{VerifyPass, VerifyFail}, "skip")
 
 	for _, reserved := range []string{"lead", "LEAD", " all ", "user", "Monitor", "verifiers", "VERIFIERS", "fixers", "generals"} {
 		if !IsReservedMemberName(reserved) {

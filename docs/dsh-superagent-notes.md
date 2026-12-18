@@ -1,6 +1,8 @@
 # DeepSeek `dsh-superagent-prototype` 研读与 Swarx 借鉴笔记
 
-本文记录对 DeepSeek 团队开源研究原型 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（研读快照：`8c32a9dc`，2026-10-31）的架构与设计理念复盘，并结合 Swarx 当前实现梳理**可落地启发**与**明确不照搬的边界**。配套参考：[Swarx 设计方案](../DESIGN.md) · [Swarx 与 Antigravity Swarm 对比](swarm-comparison.md) · [Agent Lint](../AGENT-LINT.md)
+本文记录对 DeepSeek 团队开源研究原型 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（研读快照：`8c32a9dc`，2026-10-31）的架构与设计理念复盘，并结合当时的 Swarx 实现梳理**可落地启发**与**明确不照搬的边界**。配套参考：[Swarx 设计方案](../DESIGN.md) · [Swarx 与 Antigravity Swarm 对比](swarm-comparison.md) · [Agent Lint](../AGENT-LINT.md)
+
+> 本文保留 v2 以前的研读记录和代码规模。当前的任务生命周期、授权与消息板规则见[设计说明](../DESIGN.md)。
 
 ---
 

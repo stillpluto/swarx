@@ -553,7 +553,7 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 			call, ok = s.lookupPermissionCall(string(params.ToolCall.ToolCallId))
 		}
 		if !ok || params.SessionId != s.sessionID {
-			s.recordWarning(string(s.sessionID), "Codex ACP approval cancelled because the request lacks a matching MCP tool identity.")
+			go s.recordWarning(string(s.sessionID), "Codex ACP approval cancelled because the request lacks a matching MCP tool identity.")
 			return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionCancelled}), nil
 		}
 		norm = call
@@ -589,7 +589,16 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 		// Non-cancellation error fails closed (reject once).
 		return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionRejectOnce}), nil
 	}
-	return selectPermissionResponse(params.Options, res), nil
+	response := selectPermissionResponse(params.Options, res)
+	reason := res.Reason
+	if response.Outcome.Cancelled != nil && reason == "" && res.Outcome == PermissionAllowOnce {
+		reason = "Permission cancelled because the driver did not offer a one-time allow option."
+	}
+	if reason != "" {
+		// Reporting may touch persistent activity state; the wire response must not wait on it.
+		go s.recordWarning(string(s.sessionID), reason)
+	}
+	return response, nil
 }
 
 func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotification) error {

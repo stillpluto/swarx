@@ -3,21 +3,17 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
-type migration struct {
-	version int
-	name    string
-	sql     string
-}
+const currentSchemaVersion = 1
+const currentSchemaName = "swarx_v2_initial"
 
-var migrations = []migration{
-	{
-		version: 1,
-		name:    "initial_schema",
-		sql: `
+const schemaV2SQL = `
 CREATE TABLE IF NOT EXISTS workspaces (
 	id         TEXT PRIMARY KEY,
 	root_path  TEXT NOT NULL UNIQUE,
@@ -33,20 +29,18 @@ CREATE TABLE IF NOT EXISTS tasks (
 	allowed_profiles_json TEXT NOT NULL DEFAULT '[]',
 	lead_agent            TEXT NOT NULL,
 	lead_profile          TEXT NOT NULL,
-	lead_approval_mode    TEXT NOT NULL DEFAULT 'manual',
-	allow_lead_merge      INTEGER NOT NULL DEFAULT 0,
 	status                TEXT NOT NULL DEFAULT 'active',
 	round                 INTEGER NOT NULL DEFAULT 1,
+	isolated              INTEGER NOT NULL DEFAULT 0,
 	active_worktree_mode  TEXT NOT NULL DEFAULT 'auto',
 	rework_limit          INTEGER NOT NULL DEFAULT 3,
 	lead_wait_seq         INTEGER NOT NULL DEFAULT 0,
-	lead_owner            TEXT NOT NULL DEFAULT '',
 	created_at            TEXT NOT NULL,
 	updated_at            TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_tasks_workspace_status
-	ON tasks(workspace_id, status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_workspace_created
+	ON tasks(workspace_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS workers (
 	id                      TEXT PRIMARY KEY,
@@ -77,12 +71,10 @@ CREATE TABLE IF NOT EXISTS workers (
 	rework_count            INTEGER NOT NULL DEFAULT 0,
 	last_error              TEXT NOT NULL DEFAULT '',
 	last_activity_at        TEXT NOT NULL DEFAULT '',
+	context_hint_delivered  INTEGER NOT NULL DEFAULT 0,
 	updated_at              TEXT NOT NULL,
 	UNIQUE(task_id, round, name)
 );
-
-CREATE INDEX IF NOT EXISTS idx_workers_task_status
-	ON workers(task_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_workers_task_round
 	ON workers(task_id, round, name);
@@ -90,6 +82,7 @@ CREATE INDEX IF NOT EXISTS idx_workers_task_round
 CREATE TABLE IF NOT EXISTS board_posts (
 	id              TEXT PRIMARY KEY,
 	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	round           INTEGER NOT NULL DEFAULT 1,
 	seq             INTEGER NOT NULL,
 	author_id       TEXT NOT NULL,
 	kind            TEXT NOT NULL,
@@ -97,12 +90,72 @@ CREATE TABLE IF NOT EXISTS board_posts (
 	ref_sha         TEXT NOT NULL DEFAULT '',
 	body            TEXT NOT NULL,
 	metadata_json   TEXT NOT NULL DEFAULT '{}',
+	audience_json   TEXT NOT NULL DEFAULT 'null',
 	created_at      TEXT NOT NULL,
 	UNIQUE(task_id, seq)
 );
 
-CREATE INDEX IF NOT EXISTS idx_board_posts_task_seq
-	ON board_posts(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_board_round ON board_posts(task_id, round, seq);
+CREATE INDEX IF NOT EXISTS idx_reply ON board_posts(task_id, round, json_extract(metadata_json,'$.reply_to_seq')) WHERE kind='reply';
+
+CREATE INDEX IF NOT EXISTS idx_board_posts_task_kind_seq
+	ON board_posts(task_id, kind, seq);
+
+CREATE TABLE IF NOT EXISTS assignments (
+	task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	seq               INTEGER NOT NULL,
+	round             INTEGER NOT NULL,
+	worker_id         TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+	worker_name       TEXT NOT NULL,
+	type              TEXT NOT NULL,
+	verifier_id       TEXT NOT NULL DEFAULT '',
+	version_kind      TEXT NOT NULL DEFAULT '',
+	version_ref       TEXT NOT NULL DEFAULT '',
+	body              TEXT NOT NULL,
+	covered_submits_json TEXT NOT NULL DEFAULT '[]',
+	latest_submit_seq INTEGER NOT NULL DEFAULT 0,
+	status            TEXT NOT NULL DEFAULT 'pending',
+	created_at        TEXT NOT NULL,
+	updated_at        TEXT NOT NULL,
+	PRIMARY KEY(task_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_assignments_task_round_worker
+	ON assignments(task_id, round, worker_id, status);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	seq             INTEGER NOT NULL,
+	round           INTEGER NOT NULL,
+	assignment_seq  INTEGER NOT NULL CHECK(assignment_seq > 0),
+	assignment_type TEXT NOT NULL DEFAULT '',
+	author_id       TEXT NOT NULL,
+	author_name     TEXT NOT NULL DEFAULT '',
+	verifier_id     TEXT NOT NULL DEFAULT '',
+	verifier_name   TEXT NOT NULL DEFAULT '',
+	worktree_scope  TEXT NOT NULL DEFAULT '',
+	worktree_path   TEXT NOT NULL DEFAULT '',
+	branch_name     TEXT NOT NULL DEFAULT '',
+	version_kind    TEXT NOT NULL DEFAULT '',
+	version_ref     TEXT NOT NULL DEFAULT '',
+	summary         TEXT NOT NULL,
+	status          TEXT NOT NULL DEFAULT 'pending',
+	verdict_seq     INTEGER NOT NULL DEFAULT 0,
+	verdict_by      TEXT NOT NULL DEFAULT '',
+	verdict_note    TEXT NOT NULL DEFAULT '',
+	verified_ref    TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	updated_at      TEXT NOT NULL,
+	PRIMARY KEY(task_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_task_round_status
+	ON deliveries(task_id, round, status, seq);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_assignment ON deliveries(task_id, assignment_seq);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_task_round_author
+	ON deliveries(task_id, round, author_id, seq);
 
 CREATE TABLE IF NOT EXISTS member_cursors (
 	task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -112,25 +165,6 @@ CREATE TABLE IF NOT EXISTS member_cursors (
 	updated_at         TEXT NOT NULL,
 	PRIMARY KEY(task_id, member_id)
 );
-
-CREATE TABLE IF NOT EXISTS permission_requests (
-	id              TEXT PRIMARY KEY,
-	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-	worker_id       TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
-	tool_name       TEXT NOT NULL,
-	command_or_path TEXT NOT NULL,
-	raw_params_json TEXT NOT NULL DEFAULT '{}',
-	matched_rule    TEXT NOT NULL DEFAULT '',
-	decision        TEXT NOT NULL DEFAULT 'pending',
-	decided_by      TEXT NOT NULL DEFAULT '',
-	non_delegable   INTEGER NOT NULL DEFAULT 0,
-	reason          TEXT NOT NULL DEFAULT '',
-	created_at      TEXT NOT NULL,
-	resolved_at     TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_permission_requests_task_decision
-	ON permission_requests(task_id, decision, created_at);
 
 CREATE TABLE IF NOT EXISTS waiting_merges (
 	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -152,42 +186,8 @@ CREATE TABLE IF NOT EXISTS model_catalogs (
 	catalog_json TEXT NOT NULL,
 	PRIMARY KEY(cwd, agent)
 );
-`,
-	},
-	{
-		version: 2,
-		name:    "round_threads",
-		sql: `
-ALTER TABLE board_posts ADD COLUMN message_json TEXT NOT NULL DEFAULT '{}';
-ALTER TABLE board_posts ADD COLUMN audience_json TEXT NOT NULL DEFAULT 'null';
 
-CREATE TABLE thread_rounds (
-	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-	round INTEGER NOT NULL,
-	isolated INTEGER NOT NULL,
-	threads_json TEXT NOT NULL,
-	PRIMARY KEY(task_id, round)
-);
-
-CREATE TABLE thread_activity (
-	id INTEGER PRIMARY KEY,
-	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-	round INTEGER NOT NULL,
-	thread TEXT NOT NULL,
-	seq INTEGER NOT NULL,
-	source_seq INTEGER NOT NULL,
-	member TEXT NOT NULL,
-	action TEXT NOT NULL,
-	at TEXT NOT NULL
-);
-CREATE INDEX idx_thread_activity_task ON thread_activity(task_id, id);
-`,
-	},
-	{
-		version: 3,
-		name:    "context_observations",
-		sql: `
-CREATE TABLE context_observations (
+CREATE TABLE IF NOT EXISTS context_observations (
 	id                     TEXT PRIMARY KEY,
 	task_id                TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
 	round                  INTEGER NOT NULL,
@@ -198,79 +198,56 @@ CREATE TABLE context_observations (
 	revision               TEXT NOT NULL,
 	version_status         TEXT NOT NULL,
 	body                   TEXT NOT NULL,
+    body_bytes             INTEGER NOT NULL,
 	truncated              INTEGER NOT NULL,
+	source                 TEXT NOT NULL DEFAULT '',
+	exit_code              INTEGER,
+	completeness           TEXT NOT NULL DEFAULT '',
+	source_range           TEXT NOT NULL DEFAULT '',
+	host                   TEXT NOT NULL DEFAULT '',
+	missing                TEXT NOT NULL DEFAULT '',
+	recovered_from         TEXT NOT NULL DEFAULT '',
 	UNIQUE(task_id, round, source_conversation_id, tool_call_id)
 );
-CREATE INDEX idx_context_observations_round
+
+CREATE INDEX IF NOT EXISTS idx_context_observations_round
 	ON context_observations(task_id, round, observed_at DESC, id DESC);
-`,
-	},
-	{
-		version: 4,
-		name:    "context_observation_provenance",
-		sql: `
-ALTER TABLE context_observations ADD COLUMN source TEXT NOT NULL DEFAULT '';
-ALTER TABLE context_observations ADD COLUMN exit_code INTEGER;
-ALTER TABLE context_observations ADD COLUMN completeness TEXT NOT NULL DEFAULT '';
-ALTER TABLE context_observations ADD COLUMN source_range TEXT NOT NULL DEFAULT '';
-ALTER TABLE context_observations ADD COLUMN host TEXT NOT NULL DEFAULT '';
-`,
-	},
-	{
-		version: 5,
-		name:    "worker_context_hint_delivery",
-		sql:     `ALTER TABLE workers ADD COLUMN context_hint_delivered INTEGER NOT NULL DEFAULT 0;`,
-	},
-	{
-		version: 6,
-		name:    "context_output_coverage",
-		sql: `
-ALTER TABLE context_observations ADD COLUMN missing TEXT NOT NULL DEFAULT '';
-ALTER TABLE context_observations ADD COLUMN recovered_from TEXT NOT NULL DEFAULT '';
-`,
-	},
-}
+` + contextIndexSchema
 
 func (s *Store) migrate(ctx context.Context) error {
-	const createTable = `
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		const createTable = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
 	version    INTEGER PRIMARY KEY,
 	name       TEXT NOT NULL,
 	applied_at TEXT NOT NULL
 );`
-	if _, err := s.db.ExecContext(ctx, createTable); err != nil {
-		return fmt.Errorf("create schema_migrations: %w", err)
-	}
+		if _, err := conn.ExecContext(ctx, createTable); err != nil {
+			return fmt.Errorf("create schema_migrations: %w", err)
+		}
 
-	for _, m := range migrations {
-		var exists int
-		err := s.db.QueryRowContext(ctx, "SELECT 1 FROM schema_migrations WHERE version = ?", m.version).Scan(&exists)
+		var version int
+		var name string
+		err := conn.QueryRowContext(ctx, "SELECT version,name FROM schema_migrations ORDER BY version DESC LIMIT 1").Scan(&version, &name)
 		if err == nil {
-			continue
-		}
-		if err != sql.ErrNoRows {
-			return fmt.Errorf("check migration %d: %w", m.version, err)
-		}
-
-		if err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-			// Re-check inside write tx in case another process migrated concurrently.
-			var again int
-			if err := conn.QueryRowContext(ctx, "SELECT 1 FROM schema_migrations WHERE version = ?", m.version).Scan(&again); err == nil {
-				return nil
-			}
-			if _, err := conn.ExecContext(ctx, m.sql); err != nil {
-				return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
-			}
-			if _, err := conn.ExecContext(ctx,
-				"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-				m.version, m.name, formatTime(time.Now().UTC()),
-			); err != nil {
-				return fmt.Errorf("record migration %d: %w", m.version, err)
+			if version != currentSchemaVersion || name != currentSchemaName {
+				return protocol.Errorf(protocol.ErrConflict, "incompatible state database (schema version %d); use a separate %s for this version of swarx", version, DefaultDBName)
 			}
 			return nil
-		}); err != nil {
-			return err
 		}
-	}
-	return nil
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check schema version: %w", err)
+		}
+
+		if _, err := conn.ExecContext(ctx, schemaV2SQL); err != nil {
+			return fmt.Errorf("apply v2 schema: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx,
+			"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+			currentSchemaVersion, currentSchemaName, formatTime(time.Now().UTC()),
+		); err != nil {
+			return fmt.Errorf("record schema migration: %w", err)
+		}
+		return nil
+	})
 }

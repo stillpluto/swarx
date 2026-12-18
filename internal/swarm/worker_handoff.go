@@ -1,209 +1,160 @@
 package swarm
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/store"
 )
 
-type handoffAssignment struct {
-	assignment protocol.BoardPost
-	submission protocol.BoardPost
-	checkpoint protocol.BoardPost
-	verdict    protocol.BoardPost
+const workerCommunicationRule = "Route user decisions through worker_ask_lead. Do not spawn private subagents, merge, push, rewrite history, or delete worktrees."
+
+func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker) {
+	fmt.Fprintf(b, "You are background worker @%s (%s) in Swarx task %q, round %d.\nGoal: %s\nWorkspace: %s\n", w.Name, w.Role, t.Title, t.Round, t.Goal, w.WorktreePath)
+	for _, rule := range t.Conventions {
+		fmt.Fprintf(b, "- %s\n", rule)
+	}
+	b.WriteString(workerCommunicationRule + "\n")
+	if t.Isolated {
+		b.WriteString("Independent round. Keep findings private. Address ordinary messages only to lead.\n")
+	}
+	b.WriteString("Use worker_post for progress. Use to for explicit recipients. Mentions in text do not wake anyone. Read evidence with worker_read_board by seq or cursor, and inspect changes with worker_diff. Do not poll. End your turn when waiting.\n")
+	if w.Role == protocol.RoleVerifier {
+		b.WriteString("Wait for an assigned delivery. Independently check its exact version in the submitted worktree_path. Use worker_verdict with delivery_seq, result pass or fail, and a summary of evidence. For a combined check send review_assignment_seq equal to the review post number and delivery_seqs from covered_submits. The server captured the shared tree before dispatch. If inputs changed, ask lead to reassign. A verdict completes your paired check.\n")
+	} else {
+		b.WriteString("For review or investigation, stay read-only. Deliver reports and implementations with worker_submit using assignment_seq and a summary of evidence. On fail, repair and submit again under the same assignment. Each submission gets a new delivery number.\n")
+		if w.BranchName != "" {
+			fmt.Fprintf(b, "Your branch is %s. Before submitting code it must contain a clean new commit. Commit only if explicitly authorized. For comparison without commit permission, keep the draft uncommitted. Use worker_post with to=[\"lead\"] to report the assignment number, changed files and checks. End the turn without submitting an old HEAD.\n", w.BranchName)
+		} else {
+			b.WriteString("Keep shared changes uncommitted and preserve others' edits. Do not stage files.\n")
+		}
+	}
 }
 
-func writeHandoffBoard(b *strings.Builder, posts []protocol.BoardPost, worker protocol.Worker) {
-	const assignmentLimit = 8
-	const historyWindow = 50
-	const historyLimit = 12
+func buildInitialWorkerPrompt(task protocol.Task, w protocol.Worker, assignment protocol.BoardPost, roster []protocol.Worker) string {
+	var b strings.Builder
+	writeWorkerContext(&b, task, w)
+	if !task.Isolated {
+		b.WriteString("Team: @lead")
+		for _, m := range roster {
+			fmt.Fprintf(&b, ", @%s (%s)", m.Name, m.Role)
+		}
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "Assignment #%d (%s):\n%s\n", assignment.Seq, assignment.MetaString("assignment_type"), assignment.Body)
+	return b.String()
+}
 
-	// Coordination traffic must not evict the requirements or outcome of a formal assignment.
-	var assignments []*handoffAssignment
-	byAssignment := make(map[int64]*handoffAssignment)
-	bySubmission := make(map[int64]*handoffAssignment)
-	formalEvidence := make(map[int64]bool)
-	var brief protocol.BoardPost
-	for _, p := range posts {
-		a := byAssignment[p.MetaInt64("assignment_seq")]
-		switch p.Kind {
-		case protocol.PostBrief:
-			if p.ID == store.WorkerAssignmentID(worker.ID) {
-				brief = p
-			}
-		case protocol.PostAssignment:
-			if p.MetaString("target_worker_id") == worker.ID {
-				a = &handoffAssignment{assignment: p}
-				if isBoundReviewCheckpoint(p) {
-					a.checkpoint = p
-				}
-				assignments = append(assignments, a)
-				byAssignment[p.Seq] = a
-			}
-		case protocol.PostSubmitVerify:
-			if a != nil && p.MetaString("author_worker_id") == worker.ID {
-				a.submission, a.verdict = p, protocol.BoardPost{}
-				bySubmission[p.Seq] = a
-				formalEvidence[p.Seq] = true
-			}
-		case protocol.PostVerifyPass, protocol.PostVerifyFail:
-			submitSeq := p.MetaInt64("submit_post_seq")
-			a = bySubmission[submitSeq]
-			if a != nil && p.MetaString("target_worker_id") == worker.ID {
-				formalEvidence[p.Seq] = true
-				if a.submission.Seq == submitSeq && p.RefSHA == a.submission.RefSHA {
-					a.verdict = p
-				}
-			}
-		case protocol.PostReviewPass, protocol.PostReviewFail:
-			if a != nil && p.MetaString("author_worker_id") == worker.ID {
-				a.verdict = p
-			}
-		case protocol.PostMonitorPing:
-			if a != nil && isBoundReviewCheckpoint(p) {
-				a.checkpoint = p
-				formalEvidence[p.Seq] = true
-			}
-		}
+func (c *Coordinator) buildHandoffPrompt(ctx context.Context, t protocol.Task, w protocol.Worker, reason, extra string) (string, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Context handoff (%s).\n", reason)
+	writeWorkerContext(&b, t, w)
+	cur, err := c.store.GetMemberCursor(ctx, t.ID, w.ID)
+	if err != nil {
+		return "", err
 	}
-
-	integration := latestIntegrationReview(posts)
-	for _, a := range assignments {
-		if a.submission.Seq > 0 && integration.resolves(unverifiedSubmit{Post: a.submission, VerdictSeq: a.verdict.Seq}) {
-			a.verdict = integration.Verdict
-		}
-	}
-	if brief.Seq > 0 {
-		b.WriteString("\nInitial brief:\n")
-		writeHandoffPost(b, brief, 1200)
-	}
-	if len(assignments) > 0 {
-		b.WriteString("\nFormal assignments in the current round:\n")
-		count := 0
-		for _, complete := range []bool{false, true} {
-			for _, a := range slices.Backward(assignments) {
-				if count == assignmentLimit {
-					break
-				}
-				if a.complete() == complete {
-					a.writePrompt(b)
-					count++
-				}
-			}
-		}
-		if count < len(assignments) {
-			fmt.Fprintf(b, "%d further assignments are on the board. Start with worker_read_board(since_seq=%d, limit=50) and advance since_seq to the last post returned.\n", len(assignments)-count, posts[0].Seq-1)
-		}
+	// Pending messages are delivered separately by the runner. Rebuild only
+	// this member's processed work, through the same visibility query as MCP.
+	posts, err := c.store.VisibleBoard(ctx, t.ID, store.BoardQuery{Viewer: w.ID})
+	if err != nil {
+		return "", err
 	}
 	var history []protocol.BoardPost
-	for _, p := range slices.Backward(posts[max(0, len(posts)-historyWindow):]) {
-		if p.Seq == brief.Seq || formalEvidence[p.Seq] || !handoffPostRelevant(p, worker) {
+	for _, p := range posts {
+		addressed := store.IsAddressedTo(p.Recipients, w.Name)
+		ownVerdict := p.Kind == protocol.PostVerdict && slices.Contains(p.MetaStrings("target_worker_ids"), w.ID)
+		if addressed && p.Seq > cur.LastProcessedSeq {
 			continue
-		}
-		history = append(history, p)
-		if len(history) == historyLimit {
-			break
+		} // will arrive as a queued notification
+		if p.AuthorID == w.Name || addressed || ownVerdict {
+			if p.Kind != protocol.PostProgress && p.Kind != protocol.PostMonitorPing {
+				history = append(history, p)
+			}
 		}
 	}
 	if len(history) > 0 {
-		b.WriteString("\nKey board history:\n")
-		for _, p := range slices.Backward(history) {
-			writeHandoffPost(b, p, 650)
+		b.WriteString("Prior assignments and outcomes:\n" + formatPostsForPrompt(history))
+	}
+	if extra != "" {
+		fmt.Fprintf(&b, "\nAdditional instructions:\n%s\n", extra)
+	}
+	return b.String(), nil
+}
+
+func formatPostsForPrompt(posts []protocol.BoardPost) string {
+	var b strings.Builder
+	for _, p := range posts {
+		fmt.Fprintf(&b, "#%d [%s] @%s: %s\n", p.Seq, p.Kind, p.AuthorID, truncatePromptBlock(p.Body, 4096))
+		if p.RefSHA != "" {
+			fmt.Fprintf(&b, "ref_sha: %s\n", p.RefSHA)
+		}
+		if len(p.Metadata) > 0 {
+			data, _ := json.Marshal(p.Metadata)
+			b.WriteString(truncatePromptBlock(string(data), 4096) + "\n")
 		}
 	}
-	if len(posts) > 0 {
-		b.WriteString("Read full posts by number with worker_read_board(seqs=[...]).\n")
-	}
+	return b.String()
 }
 
-func (a handoffAssignment) complete() bool {
-	if isReviewAssignment(a.assignment) {
-		return a.verdict.Kind == protocol.PostReviewPass && isReviewVerdictForCheckpoint(a.verdict, a.assignment, a.checkpoint)
+func truncateUTF8(s string, maxBytes int, suffix string, trimRight bool) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	return a.verdict.Kind == protocol.PostVerifyPass
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= len(suffix) {
+		return utf8Prefix(s, maxBytes)
+	}
+	prefix := utf8Prefix(s, maxBytes-len(suffix))
+	if trimRight {
+		prefix = strings.TrimRight(prefix, " \t\r\n")
+	}
+	return prefix + suffix
 }
 
-func (a handoffAssignment) writePrompt(b *strings.Builder) {
-	seq := a.assignment.Seq
-	fmt.Fprintf(b, "\nAssignment #%d (assignment_seq=%d, type=%s):\n", seq, seq, a.assignment.MetaString("assignment_type"))
-	writeHandoffPost(b, a.assignment, 1200)
-	if a.submission.Seq > 0 {
-		writeHandoffPost(b, a.submission, 900)
+func truncatePromptBlock(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 {
+		return s
 	}
-	if a.verdict.Seq > 0 {
-		writeHandoffPost(b, a.verdict, 900)
-	}
-	if a.checkpoint.Seq > seq {
-		writeHandoffPost(b, a.checkpoint, 900)
-	}
-	if isReviewAssignment(a.assignment) {
-		switch {
-		case a.complete():
-			b.WriteString("Review passed for the recorded version. If the workspace has changed, ask lead for a new recheck before reporting.\n")
-		case a.checkpoint.Seq == 0:
-			b.WriteString("Ask lead for a version-bound recheck before reporting.\n")
-		default:
-			fmt.Fprintf(b, "Review the bound version from #%d and report with worker_post(assignment_seq=%d, review_seq=%d, result=pass|fail, body=...).\n", a.checkpoint.Seq, seq, a.checkpoint.Seq)
-		}
-		return
-	}
-	switch {
-	case a.complete():
-		b.WriteString("Verified implementation.\n")
-	case a.verdict.Kind == protocol.PostVerifyFail:
-		fmt.Fprintf(b, "For rework on this assignment, address the verification failure and resubmit with worker_submit_verify(assignment_seq=%d, summary=...).\n", seq)
-	case a.submission.Seq != 0:
-		b.WriteString("Await verification of this submission.\n")
-	default:
-		fmt.Fprintf(b, "Deliver with worker_submit_verify(assignment_seq=%d, summary=...).\n", seq)
-	}
+	return truncateUTF8(s, maxBytes, "... (truncated)", true)
 }
 
-func handoffPostRelevant(p protocol.BoardPost, worker protocol.Worker) bool {
-	if p.Thread != "" {
-		return p.AuthorID == worker.Name || hasDirectRecipient(p.Recipients, worker.Name)
-	}
-	switch p.Kind {
-	case protocol.PostBrief, protocol.PostClarification, protocol.PostReply, protocol.PostVerifyFail, protocol.PostSubmitVerify, protocol.PostEscalation, protocol.PostIntegrationSnapshot, protocol.PostMonitorPing:
-		return p.AuthorID == worker.Name || p.MetaString("target_worker_id") == worker.ID ||
-			hasDirectRecipient(p.Recipients, worker.Name) || hasDirectRecipient(p.Recipients, protocol.MemberAll)
-	default:
-		return false
-	}
+func truncateOneLine(s string, max int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	return truncateUTF8(s, max, "...", false)
 }
 
-func writeHandoffPost(b *strings.Builder, p protocol.BoardPost, bodyLimit int) {
-	fmt.Fprintf(b, "- #%d [%s] from %s", p.Seq, p.Kind, truncatePromptBlock(p.AuthorID, 100))
-	writeThreadContext(b, p)
-	if len(p.Recipients) > 0 {
-		fmt.Fprintf(b, " to %s", truncatePromptBlock(strings.Join(p.Recipients, ", "), 180))
+func truncateActivityChunkText(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
 	}
-	if p.RefSHA != "" {
-		fmt.Fprintf(b, " (ref_sha=%s)", truncatePromptBlock(p.RefSHA, 128))
+	if maxBytes <= 3 {
+		return s[len(s)-maxBytes:]
 	}
-	if path := p.MetaString("worktree_path"); path != "" {
-		fmt.Fprintf(b, " (worktree_path=%s)", truncatePromptBlock(path, 280))
+	start := len(s) - (maxBytes - 3)
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
 	}
-	if seq := p.MetaInt64("assignment_seq"); seq > 0 {
-		fmt.Fprintf(b, " (assignment_seq=%d)", seq)
-	}
-	if seq := p.MetaInt64("review_seq"); seq > 0 {
-		fmt.Fprintf(b, " (review_seq=%d)", seq)
-	}
-	fmt.Fprintf(b, ": %s\n", truncatePromptBlock(p.Body, bodyLimit))
+	return "..." + s[start:]
 }
 
-func writeThreadContext(b *strings.Builder, p protocol.BoardPost) {
-	if p.Thread != "" {
-		fmt.Fprintf(b, " (thread=%q, content=%s)", p.Thread, p.Content)
-		if p.SourceSeq > 0 {
-			fmt.Fprintf(b, " (source=#%d)", p.SourceSeq)
-		}
-		if len(p.Cites) > 0 {
-			fmt.Fprintf(b, " (cites=%v)", p.Cites)
-		}
+func utf8Prefix(s string, limit int) string {
+	for limit > 0 && limit < len(s) && !utf8.RuneStart(s[limit]) {
+		limit--
 	}
+	return s[:limit]
+}
+
+func nonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
 }

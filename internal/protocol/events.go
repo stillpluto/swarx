@@ -15,7 +15,6 @@ type WaitEvent struct {
 	Summary    string                `json:"summary,omitempty"`
 	WorkerID   string                `json:"worker_id,omitempty"`
 	WorkerName string                `json:"worker_name,omitempty"`
-	Permission *PermissionRequest    `json:"permission,omitempty"`
 	Post       *BoardPost            `json:"post,omitempty"`
 	Rework     *ReworkEscalationInfo `json:"rework,omitempty"`
 	Merge      *MergeConflictInfo    `json:"merge,omitempty"`
@@ -36,21 +35,19 @@ type ReworkEscalationInfo struct {
 }
 
 // MergeConflictInfo carries context when a verified worktree branch cannot be
-// merged automatically (unauthorized, conflict, dirty main worktree, or SHA
-// drift).
+// fast-forward merged (dirty main worktree, non-fast-forward / conflict, or SHA drift).
 type MergeConflictInfo struct {
 	WorkerID        string   `json:"worker_id"`
 	WorkerName      string   `json:"worker_name"`
 	BranchName      string   `json:"branch_name"`
 	BaseSHA         string   `json:"base_sha,omitempty"`
 	HeadSHA         string   `json:"head_sha,omitempty"`
-	Reason          string   `json:"reason"` // e.g. "unauthorized", "merge_conflict", "dirty_worktree", "sha_drift"
+	Reason          string   `json:"reason"` // e.g. "non_fast_forward", "merge_conflict", "dirty_worktree", "sha_drift"
 	ConflictedFiles []string `json:"conflicted_files,omitempty"`
 	Message         string   `json:"message,omitempty"`
 }
 
-// ReadyForLeadInfo summarizes verified work ready for the lead's final review
-// and swarm_complete call.
+// ReadyForLeadInfo summarizes verified work ready for the lead's final review.
 type ReadyForLeadInfo struct {
 	WorkerID   string   `json:"worker_id,omitempty"`
 	WorkerName string   `json:"worker_name,omitempty"`
@@ -61,7 +58,7 @@ type ReadyForLeadInfo struct {
 	Changed    []string `json:"changed_files,omitempty"`
 }
 
-// StreamEvent is an SSE envelope streamed from swarxd to CLI/GUI clients.
+// StreamEvent is an SSE envelope streamed from swarxd to CLI/web clients.
 type StreamEvent struct {
 	ID        string          `json:"id,omitempty"`
 	Type      StreamEventType `json:"type"`

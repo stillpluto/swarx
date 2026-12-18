@@ -1,74 +1,77 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
-	"github.com/stillpluto/swarx/internal/worktree"
 )
 
-func TestTeamResumeChecksVerifiedWorkspace(t *testing.T) {
-	dir := t.TempDir()
-	write := func(body string) {
-		testutil.NoError(t, os.WriteFile(filepath.Join(dir, "count.sh"), []byte(body), 0600))
-	}
-	write("awk 'NF { n++ } END { print n }'")
-	ref, err := worktree.SharedInputAnchor(t.Context(), dir, []string{"."})
-	testutil.NoError(t, err)
-	posts := []protocol.BoardPost{
-		{Seq: 4, Kind: protocol.PostSubmitVerify, AuthorID: "builder", RefSHA: ref, Metadata: map[string]any{"assignment_seq": 3, "worktree_path": dir, "verify_paths": []string{"."}}},
-		{Seq: 5, Kind: protocol.PostVerifyPass, AuthorID: "check", RefSHA: ref, Metadata: map[string]any{"assignment_seq": 3, "submit_post_seq": 4, "target_worker_name": "builder"}},
-	}
-	snap := protocol.TaskSnapshot{Task: protocol.Task{ID: "test", Status: protocol.TaskActive, Round: 1}, LatestBoardSeq: 5, Workers: []protocol.Worker{
-		{Name: "builder", Role: protocol.RoleFixer, Status: protocol.WorkerIdle}, {Name: "check", Role: protocol.RoleVerifier, Status: protocol.WorkerIdle},
-	}}
+func TestTeamFollowsOnlyServerSnapshot(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		if r.Method != http.MethodGet || r.URL.Query().Has("member_id") {
-			t.Errorf("unexpected mutation or read cursor: %s %s", r.Method, r.URL)
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/v2/tasks/t" {
+			t.Errorf("unexpected read or mutation: %s %s", r.Method, r.URL)
 		}
-		switch r.URL.Path {
-		case "/v1/tasks/test":
-			testutil.WriteJSON(w, 200, snap)
-		case "/v1/tasks/test/board":
-			testutil.WriteJSON(w, 200, protocol.ListBoardResponse{Posts: posts, LatestSeq: 5})
-		default:
-			t.Errorf("unexpected request %s", r.URL)
-		}
+		testutil.WriteJSON(w, 200, protocol.TaskSnapshot{Task: protocol.Task{ID: "t", Round: 2}, NextAction: "Inspect pending report #9", Deliveries: []protocol.Delivery{{Seq: 9, Summary: "evidence"}}})
 	})
-	check := func(expected string) {
-		t.Helper()
-		got := runAppJSON[teamReport](t, md.sock, "--json", "team", "--task", "test")
-		if got.State != expected {
-			t.Fatalf("got %s, want %s (%s)", got.State, expected, got.Issue)
-		}
+	snap := runAppJSON[protocol.TaskSnapshot](t, md.sock, "--json", "team", "--task", "t")
+	if snap.Task.Round != 2 || snap.NextAction != "Inspect pending report #9" || len(snap.Deliveries) != 1 || snap.Deliveries[0].Seq != 9 {
+		t.Fatalf("incorrect snapshot: %+v", snap)
 	}
-	check("reports_ready")
-	// The daemon stops previously idle workers on restart.
-	for i := range snap.Workers {
-		snap.Workers[i].Status = protocol.WorkerStopped
+	text := runAppOK(t, md.sock, "team", "--detach", "--task", "t")
+	if !strings.Contains(text, snap.NextAction) || !strings.Contains(text, "evidence") || md.Count() != 2 {
+		t.Fatalf("display: %s", text)
 	}
-	check("reports_ready")
-	write("wc -l")
-	check("needs_attention")
-	write("awk 'NF { n++ } END { print n }'")
-	check("reports_ready")
 }
 
-func TestTeamIdleOnlyAfterDelivery(t *testing.T) {
-	r := teamReport{Task: protocol.Task{Status: protocol.TaskActive}, Workers: []protocol.Worker{{Name: "builder", ID: "a", Status: protocol.WorkerIdle}, {Name: "check", ID: "b", Status: protocol.WorkerIdle}},
-		Posts:   []protocol.BoardPost{{Seq: 5, Kind: protocol.PostVerifyFail, Recipients: []string{"builder"}}},
-		Pending: []protocol.BoardPost{{Seq: 3, Kind: protocol.PostAssignment}},
-	}
-	states := []protocol.WorkerRuntimeState{{WorkerID: "a", Cursor: protocol.MemberCursor{LastProcessedSeq: 3}}}
-	if got := r.state(states); got != "working" {
-		t.Fatalf("failure is queued for rework, got %s", got)
-	}
-	states[0].Cursor.LastProcessedSeq = 5
-	if got := r.state(states); got != "needs_attention" {
-		t.Fatalf("idle without resubmission, got %s", got)
+func TestTeamIsolationAndVerifierOrder(t *testing.T) {
+	t.Setenv("SWARX_TASK_ID", "")
+	t.Setenv("SWARX_WORKER_ID", "")
+	t.Setenv("SWARX_WORKER_TOKEN", "")
+	for _, fix := range []bool{false, true} {
+		var spawned []protocol.SpawnWorkerRequest
+		md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+			switch r.URL.Path {
+			case protocol.PathProfiles:
+				var req protocol.ListProfilesRequest
+				if json.Unmarshal(body, &req) != nil || req.IncludeModels || req.LeadAgent != "pi" {
+					t.Error("unexpected discovery")
+				}
+				testutil.WriteJSON(w, 200, protocol.ListProfilesResponse{Profiles: []protocol.ProfileView{{ID: "self", Source: "synthesized", Agent: "pi", Available: true}}, Candidates: []protocol.DetectedCLI{{Agent: "pi", Authorized: true}}})
+			case protocol.PathTasks:
+				var req protocol.CreateTaskRequest
+				if json.Unmarshal(body, &req) != nil || req.Isolated == fix || req.WorktreeMode != protocol.WorktreeOff {
+					t.Errorf("unexpected creation: %+v", req)
+				}
+				testutil.WriteJSON(w, 201, protocol.CreateTaskResponse{Task: protocol.Task{ID: "t", Isolated: req.Isolated}})
+			case "/v2/tasks/t/workers":
+				var req protocol.SpawnWorkerRequest
+				if json.Unmarshal(body, &req) != nil {
+					t.Error("invalid request")
+				}
+				spawned = append(spawned, req)
+				testutil.WriteJSON(w, 201, protocol.SpawnWorkerResponse{Worker: protocol.Worker{ID: req.Name}, AssignmentPost: &protocol.BoardPost{Seq: int64(len(spawned)), Kind: protocol.PostAssignment}})
+			default:
+				t.Errorf("unexpected route %s", r.URL)
+			}
+		})
+		args := []string{"--json", "team", "--agent", "pi", "--workspace", t.TempDir()}
+		if fix {
+			args = append(args, "--fix")
+		}
+		runAppOK(t, md.sock, append(args, "check")...)
+		if len(spawned) != 2 {
+			t.Fatalf("workers: %+v", spawned)
+		}
+		if fix {
+			if spawned[0].Role != protocol.RoleVerifier || spawned[1].Role != protocol.RoleFixer || spawned[1].Verifier != spawned[0].Name {
+				t.Fatalf("incorrect pairing: %+v", spawned)
+			}
+		} else if spawned[0].InitialAssignment != protocol.AssignmentReview || spawned[1].InitialAssignment != protocol.AssignmentReview {
+			t.Fatalf("missing reviews: %+v", spawned)
+		}
 	}
 }

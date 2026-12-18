@@ -22,6 +22,10 @@ import (
 	"github.com/stillpluto/swarx/internal/protocol"
 )
 
+// DefaultDBName is the v2 SQLite state database file name. Keeping a distinct
+// file name preserves any legacy v1 state.db untouched on disk.
+const DefaultDBName = "state-v2.db"
+
 // Store wraps the SQLite database connection pool and enforces schema
 // migrations and transactional invariants.
 type Store struct {
@@ -74,8 +78,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 
 	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("ping sqlite %q: %w", path, err)
+		return nil, errors.Join(fmt.Errorf("ping sqlite %q: %w", path, err), db.Close())
 	}
 
 	// Explicitly enforce required PRAGMAs on initial connection as well.
@@ -88,15 +91,13 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	for _, p := range pragmas {
 		if _, err := db.ExecContext(ctx, p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply %s: %w", p, err)
+			return nil, errors.Join(fmt.Errorf("apply %s: %w", p, err), db.Close())
 		}
 	}
 
 	s := &Store{db: db, path: path}
 	if err := s.migrate(ctx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate sqlite %q: %w", path, err)
+		return nil, errors.Join(fmt.Errorf("initialize sqlite %q: %w", path, err), db.Close())
 	}
 	return s, nil
 }
@@ -134,8 +135,7 @@ func (s *Store) SaveModelCatalog(ctx context.Context, cwd string, entry protocol
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, "INSERT INTO model_catalogs(cwd, agent, catalog_json) VALUES (?, ?, ?) ON CONFLICT(cwd, agent) DO UPDATE SET catalog_json = excluded.catalog_json", cwd, entry.Agent, string(data))
-	return err
+	return s.execWrite(ctx, "INSERT INTO model_catalogs(cwd, agent, catalog_json) VALUES (?, ?, ?) ON CONFLICT(cwd, agent) DO UPDATE SET catalog_json = excluded.catalog_json", cwd, entry.Agent, string(data))
 }
 
 type scanner interface {
@@ -174,7 +174,10 @@ func execExisting(ctx context.Context, conn *sql.Conn, entity, id, query string,
 	if err != nil {
 		return err
 	}
-	n, _ := result.RowsAffected()
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
 		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
 	}
@@ -220,24 +223,30 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) 
 	return nil
 }
 
-func (s *Store) runImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+func (s *Store) runImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) (err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
 	return withConnWriteTx(ctx, conn, fn)
 }
 
-func withConnWriteTx(ctx context.Context, conn *sql.Conn, fn func(conn *sql.Conn) error) error {
+func withConnWriteTx(ctx context.Context, conn *sql.Conn, fn func(conn *sql.Conn) error) (err error) {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			if _, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK"); rollbackErr != nil {
+				err = errors.Join(err, fmt.Errorf("rollback: %w", rollbackErr))
+			}
 		}
 	}()
 
@@ -332,8 +341,4 @@ func mapNotFound(err error, entity, id string) error {
 		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
 	}
 	return err
-}
-
-func nullIfEmpty(value string) sql.NullString {
-	return sql.NullString{String: value, Valid: value != ""}
 }

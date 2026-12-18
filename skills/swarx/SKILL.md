@@ -6,34 +6,33 @@ disable-model-invocation: true
 
 # Swarx
 
-Act as the foreground lead. Own the outcome, integration, and final response. Honor the user's choice of workers, models, and scope. Handle tightly coupled work directly. Delegate independent work or a separate verification pass when it helps meet the acceptance criteria.
+Act as the foreground lead. Own the outcome, integration, and final response. Honor the user's choice of workers, models, scope and permissions. Handle tightly coupled work directly. Delegate independent work or a separate verification pass when it helps meet the acceptance criteria.
 
 ## Choose the workflow
 
-Prefer the registered `swarm_*` MCP tools. Use `swarx --json` in the foreground terminal when MCP is unavailable or the terminal sets `SWARX_TASK_ID` or `SWARX_SOCKET`. Keep the same workspace, lead identity, and daemon throughout.
+Prefer registered `swarm_*` MCP tools. Use `swarx --json` in the foreground terminal when MCP is unavailable or the terminal sets `SWARX_TASK_ID` or `SWARX_SOCKET`.
 
-For explicitly requested [evidence sharing](references/task-context.md), use the same foreground CLI session for creation, enablement and dispatch. Use `--scope tools` only for broad sharing. If the request covers only supported agy tests, omit the scope. Check collection before relying on it. Give workers the problem and acceptance criteria without copying tool output into the brief.
+- **Existing task.** Inspect `swarm_status` and continue the current round. For follow-up on a completed task, explicitly start a new round through `swarm_create` with `reuse_task_id` and `reopen=true`.
+- **Two members.** Use `swarm_team` for independent read-only reviews. Set `fix=true` only for authorized edits by one writer in the shared workspace, paired with a verifier. Retain the returned task ID even after partial launch failure.
+- **Parallel implementation.** Use `swarm_create`, followed by `swarm_spawn` for each member, with `worktree_mode=auto`. Give separate ownership and acceptance criteria.
+- **Independent candidates.** Create an isolated task with `worktree_mode=on`, then dispatch from the common baseline. Accept the selected candidate and use `discard` for the others while preserving their branches. For independent reviews, use `isolated=true` and `initial_assignment=review`, then reopen explicitly for discussion of forwarded findings.
 
-- **Existing task.** Check `swarm_status` with the task ID. Continue the active round or use `swarm_reopen` for follow-up work on a completed task. Resolve [ownership or recovery issues](references/operations.md#task-continuity) before dispatch.
-- **New pair in a shared workspace.** Use `swarm_team` for two independent, read-only reviews. Set `fix=true` only for authorized edits by one worker paired with a verifier. Both workers share files. Track the returned `task.id` even if launch only partly succeeds.
-- **Custom team.** Use `swarm_create_task` with a title, goal, and observable acceptance criteria. If reviewers must reach [independent judgments](references/operations.md#independent-reviews), isolate communication before the first `swarm_spawn`.
+Use the same workspace and lead agent for profile discovery and creation. All five drivers support synthesized `self` and model discovery. Follow [profile restrictions](references/operations.md#profiles-and-models) before querying models. Pass the active model ID as `foreground_model` when the user requires that exact model.
 
-For new tasks, use the same `workspace_path` and `lead_agent` for discovery and creation. Apply [profile restrictions](references/operations.md#profiles-and-models) before querying models. For a generated `self` profile, pass the active turn's exact model ID as `foreground_model`. Never silently substitute a provider or model.
-
-On creation or explicit reopen, request `view=panel` when the host offers a visible preview and the user's settings permit it. [Open the returned view](references/operations.md#task-views) only when `view.target` is `panel`.
+For explicitly requested [evidence sharing](references/task-context.md), enable it from the foreground session that produces the evidence, check collection, then dispatch. Workers query the evidence on demand.
 
 ## Direct the work
 
-Give each worker a unique name, a role, and a `brief` defining ownership, constraints, deliverable, and checks. Serialize overlapping edits or use separate worktrees. Keep delegation with the lead.
+Each spawn persists the initial assignment. Give the worker a unique name, role, brief, scope and acceptance checks. For additional formal work, use `swarm_post` with `kind=assignment`, `assignment_type` and one explicit recipient in `to`. Ordinary progress uses `kind=progress`. Workers submit with `worker_submit` using the assignment number, or record a paired verification result with `worker_verdict` on the delivery number.
 
-- Use `swarm_assign` for a new implementation or review by an available worker. Use `swarm_post` with `recipients` for coordination or revisions. A brief and a formal assignment have [different submission rules](references/operations.md#assignments-and-submissions).
-- Answer `worker_ask_lead` requests from existing instructions. Only the lead asks the user about unresolved decisions. Reply to each original post with `swarm_reply` and its `reply_to_seq`.
-- Follow the task's [approval policy](references/operations.md#permissions-and-merges). Use `swarm_approve` only for delegable requests in `lead_delegated` mode. Leave user-only decisions to the user. Merge authorization is separate.
+Answer `worker_ask_lead` requests from existing instructions. Only the lead asks the user for unresolved decisions. Reply using `swarm_post` with `kind=reply` and `reply_to_seq`.
+
+Keep [authorization](references/operations.md#authorization-and-merges) in the original conversation. Honor the repository's rules and the user's exact authorization. Sending an isolated branch for verification requires an existing clean commit. Without commit authorization, preserve the drafts and compare their diffs. Ask for permission only when a required next step depends on a commit.
 
 ## Verify and close
 
-Continue independent work while workers run. When blocked, use `swarm_wait` without `since_seq` to resume from the lead cursor. On a heartbeat or stalled worker, inspect [status, inbox, and board](references/operations.md#monitoring-and-recovery).
+Continue independent work while workers run. Use `swarm_wait` when blocked, omitting `since_seq` to resume from the stored cursor. Inspect assignments, pending clarifications, deliveries, conflicts and next actions with read-only `swarm_status`; inspect original posts with `swarm_board`.
 
-Read the original posts with `swarm_board`. Check the author, evidence, and exact revision against the goal. Resolve conflicting findings and verify any changes since review. For a combined result, arrange [shared workspace verification](references/operations.md#integration-verification).
+Check who verified each numbered delivery, the evidence and recorded version. For failures, require a new submission and a fresh verdict. For unpaired deliveries, verify independently and use `swarm_manage` with `action=accept`. Use `action=discard` when the user selects another candidate. Where needed, assign [combined shared-workspace verification](references/operations.md#integration-verification).
 
-Check [who must verify each submission](references/operations.md#completion). Collect required verdicts and verify work routed to you. Once the goal is met, record any lead acceptances with `swarm_complete`. Confirm completion before reporting what was delivered, what was verified, and what remains open.
+Merge only on explicit user instruction for a specific target, using `action=merge`, `target_branch`, `expected_sha` and `user_authorized=true`. Preserve worktrees when approval is absent or versions diverge. Once all required deliveries and verdicts are resolved, use `swarm_manage` with `action=complete`. Report what was delivered, what was verified and any retained work.

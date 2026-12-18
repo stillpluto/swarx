@@ -235,9 +235,8 @@ func (a *invocation) cmdSetupCodex(ctx context.Context, args []string) int {
 		exePath = resolved
 	}
 
-	// Check running daemon compatibility before registering MCP (C06).
-	if health, herr := a.client().Health(ctx); herr == nil && health != nil && !health.WorkerMCPOverridesGlobal {
-		return a.fail(protocol.NewError(protocol.ErrConflict, "running swarxd is outdated; restart swarxd after active tasks finish before running swarx setup codex"))
+	if _, err := a.client().Health(ctx); err != nil && !protocol.IsCode(err, protocol.ErrDaemonUnavailable) {
+		return a.fail(err)
 	}
 
 	// Always query/register global Codex MCP from a temp dir outside any project (L4/C06).

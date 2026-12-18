@@ -121,21 +121,6 @@ func expandHome(p, homeDir string) string {
 	return p
 }
 
-// isWithinPath reports whether target is equal to or inside root (both already
-// canonicalized via ResolvePath).
-func isWithinPath(target, root string) bool {
-	if target == "" || root == "" {
-		return false
-	}
-	rel, err := filepath.Rel(root, target)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
-}
-
-// isStrictlyInside reports whether target is strictly below root.
-func isStrictlyInside(target, root string) bool {
-	return isWithinPath(target, root) && filepath.Clean(target) != filepath.Clean(root)
-}
-
 var homeCredentialSubpaths = []string{
 	".ssh",
 	".aws",
@@ -163,8 +148,7 @@ var systemCredentialPaths = []string{
 }
 
 // ContainsCredentialPath screens unstructured tool output without treating
-// untrusted strings as filesystem inputs. Use the same protected paths as
-// the permission engine, including paths printed for a different home.
+// untrusted strings as filesystem inputs, including paths printed for another home.
 func ContainsCredentialPath(text string) bool {
 	return credentialPathPattern.MatchString(strings.ReplaceAll(text, `\`, "/"))
 }
@@ -179,35 +163,3 @@ var credentialPathPattern = func() *regexp.Regexp {
 	}
 	return regexp.MustCompile(`(?i)(?:^|[/\s"':=])(?:` + strings.Join(paths, "|") + `)(?:[^a-z0-9_-]|$)`)
 }()
-
-// isCredentialPath checks whether a resolved path falls inside a sensitive
-// credential directory or file (~/.ssh, ~/.aws, ~/.gnupg, etc.).
-func isCredentialPath(resolvedTarget, homeDir string) (bool, string) {
-	if resolvedTarget == "" {
-		return false, ""
-	}
-	if homeDir == "" {
-		homeDir, _ = os.UserHomeDir()
-	}
-	if homeDir != "" {
-		resolvedHome := filepath.Clean(homeDir)
-		if rh, err := ResolvePath(homeDir, "/", homeDir); err == nil {
-			resolvedHome = rh
-		}
-		for _, sub := range homeCredentialSubpaths {
-			credRoot := filepath.Join(resolvedHome, sub)
-			if r, err := ResolvePath(credRoot, resolvedHome, resolvedHome); err == nil {
-				credRoot = r
-			}
-			if isWithinPath(resolvedTarget, credRoot) {
-				return true, "~/" + filepath.ToSlash(sub)
-			}
-		}
-	}
-	for _, sysPath := range systemCredentialPaths {
-		if isWithinPath(resolvedTarget, sysPath) {
-			return true, sysPath
-		}
-	}
-	return false, ""
-}

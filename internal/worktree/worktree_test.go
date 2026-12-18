@@ -38,9 +38,20 @@ func mustPrepare(t *testing.T, mgr *Manager, opts PrepareOptions) Handle {
 
 func mustCommit(t *testing.T, mgr *Manager, h Handle, msg string) Anchor {
 	t.Helper()
-	a, err := mgr.CommitAnchor(context.Background(), h, msg)
-	testutil.NoError(t, err, "CommitAnchor")
+	if !h.Shared && msg != "" {
+		mustGit(t, h.Path, "add", "-A")
+		mustGit(t, h.Path, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", msg)
+	}
+	a, err := mgr.Anchor(context.Background(), h)
+	testutil.NoError(t, err, "Anchor")
 	return a
+}
+
+func testBranchExists(t *testing.T, ctx context.Context, repo, branch string) bool {
+	t.Helper()
+	exists, err := findBranch(ctx, repo, branch)
+	testutil.NoError(t, err, "check branch")
+	return exists
 }
 
 func initTempRepo(t *testing.T) (string, *Manager) {
@@ -70,6 +81,9 @@ func TestShouldIsolateModes(t *testing.T) {
 	if !ShouldIsolate(protocol.WorktreeAuto, 1) {
 		t.Fatal("WorktreeAuto with >=1 existing writer must isolate")
 	}
+	if ShouldIsolate("", 0) || !ShouldIsolate("", 1) {
+		t.Fatal("omitted mode must select auto behavior")
+	}
 }
 
 func TestSharedWorkspacePrepareAndCleanupNoop(t *testing.T) {
@@ -90,7 +104,7 @@ func TestSharedWorkspacePrepareAndCleanupNoop(t *testing.T) {
 	}
 }
 
-func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
+func TestIsolatedBranchAnchorVerifyDiffAndExplicitMerge(t *testing.T) {
 	ctx := context.Background()
 	repoDir, mgr := initTempRepo(t)
 
@@ -108,7 +122,7 @@ func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
 	writeFile(t, h.Path, "exporter.go", fixedContent)
 
 	anchor := mustCommit(t, mgr, h, "fix(csv): escape special characters")
-	if !anchor.Committed || !anchor.HasChanges || anchor.HeadSHA == "" || anchor.HeadSHA == anchor.BaseSHA {
+	if !anchor.HasChanges || anchor.HeadSHA == "" || anchor.HeadSHA == anchor.BaseSHA {
 		t.Fatalf("unexpected anchor: %+v", anchor)
 	}
 	if !slices.Equal(anchor.ChangedFiles, []string{"exporter.go"}) {
@@ -122,42 +136,38 @@ func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
 		t.Fatalf("main workspace changed prematurely: %q", string(mainBefore))
 	}
 
-	// Calling CommitAnchor again when clean is idempotent and preserves SHA.
-	if anchor2 := mustCommit(t, mgr, h, "ignored"); anchor2.Committed || anchor2.HeadSHA != anchor.HeadSHA {
+	// Calling Anchor again when clean is idempotent and preserves SHA.
+	if anchor2 := mustCommit(t, mgr, h, ""); anchor2.HeadSHA != anchor.HeadSHA {
 		t.Fatalf("expected idempotent anchor, got: %+v", anchor2)
 	}
 
 	h.HeadSHA = anchor.HeadSHA
 	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, anchor.HeadSHA), "VerifyAnchor")
 
-	// Unauthorized lead merge must fail safely and keep worktree & branch.
-	unauthRes, unauthErr := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: anchor.HeadSHA, Actor: protocol.MemberLead})
-	if !protocol.IsCode(unauthErr, protocol.ErrMergeNotAuthorized) || unauthRes.Merged || unauthRes.Conflict == nil || unauthRes.Conflict.Reason != ReasonUnauthorized {
-		t.Fatalf("unexpected unauthorized merge: res=%+v err=%v", unauthRes, unauthErr)
-	}
-	if _, err := os.Stat(h.Path); err != nil {
-		t.Fatalf("worktree was removed on unauthorized merge: %v", err)
-	}
-
 	// Cleanup before merge must be refused unless ExplicitDiscard is set.
 	if err := mgr.Cleanup(ctx, h, CleanupOptions{ConfirmedMerged: true}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("expected ErrConflict refusing cleanup of unmerged commit, got %v", err)
 	}
 
-	// Authorized lead merge succeeds and cleans up when CleanupAfter=true.
-	mergeRes, err := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: anchor.HeadSHA, AllowLeadMerge: true, Actor: protocol.MemberLead, CleanupAfter: true})
-	testutil.NoError(t, err, "authorized Merge")
-	if !mergeRes.Merged || !mergeRes.CleanedUp {
-		t.Fatalf("expected merged and cleaned up, got: %+v", mergeRes)
+	// Fast-forward merge preserves the branch and worktree.
+	mergeRes, err := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "main", ExpectedSHA: anchor.HeadSHA})
+	testutil.NoError(t, err, "Merge")
+	if !mergeRes.Merged || !mergeRes.FastForward {
+		t.Fatalf("expected fast-forward merged, got: %+v", mergeRes)
 	}
 	if mainAfter, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go")); string(mainAfter) != fixedContent {
 		t.Fatalf("main workspace missing merged content: %q", string(mainAfter))
 	}
-	if _, err := os.Stat(h.Path); !os.IsNotExist(err) {
-		t.Fatalf("expected worktree directory removed after cleanup, err=%v", err)
+	if _, err := os.Stat(h.Path); err != nil {
+		t.Fatalf("expected worktree preserved after merge, err=%v", err)
 	}
-	if branchExists(ctx, repoDir, h.BranchName) {
-		t.Fatalf("expected branch %q deleted after cleanup", h.BranchName)
+	if !testBranchExists(t, ctx, repoDir, h.BranchName) {
+		t.Fatalf("expected branch %q preserved after merge", h.BranchName)
+	}
+	// Cleanup is a separate authorized operation.
+	testutil.NoError(t, mgr.Cleanup(ctx, h, CleanupOptions{ConfirmedMerged: true}), "explicit cleanup")
+	if _, err := os.Stat(h.Path); !os.IsNotExist(err) || testBranchExists(t, ctx, repoDir, h.BranchName) {
+		t.Fatalf("explicit cleanup should remove the confirmed merged branch and worktree, stat=%v", err)
 	}
 }
 
@@ -171,14 +181,14 @@ func TestMergeSHADriftBlocked(t *testing.T) {
 
 	// Case A: uncommitted dirty modification inside worker worktree after verification.
 	writeFile(t, h.Path, "exporter.go", "package csvexport\n// sneaky edit\n")
-	resDirty, errDirty := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: verified.HeadSHA, AllowLeadMerge: true})
+	resDirty, errDirty := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "main", ExpectedSHA: verified.HeadSHA})
 	if !protocol.IsCode(errDirty, protocol.ErrSHADrift) || resDirty.Conflict == nil || resDirty.Conflict.Reason != ReasonSHADrift {
 		t.Fatalf("expected sha_drift on dirty worker worktree, got res=%+v err=%v", resDirty, errDirty)
 	}
 
 	// Case B: a second commit advances the branch beyond the verified SHA.
 	mustCommit(t, mgr, h, "unverified follow-up commit")
-	resTip, errTip := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: verified.HeadSHA, AllowLeadMerge: true})
+	resTip, errTip := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "main", ExpectedSHA: verified.HeadSHA})
 	if !protocol.IsCode(errTip, protocol.ErrSHADrift) || resTip.Conflict == nil || resTip.Conflict.Reason != ReasonSHADrift {
 		t.Fatalf("expected sha_drift on moved branch tip, got res=%+v err=%v", resTip, errTip)
 	}
@@ -201,7 +211,7 @@ func TestMergeDirtyMainWorktreePreservesUserEdits(t *testing.T) {
 	writeFile(t, repoDir, "exporter.go", userEdit)
 	writeFile(t, repoDir, "notes.txt", userScratch)
 
-	res, err := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: anchor.HeadSHA, AllowLeadMerge: true, Actor: protocol.MemberUser})
+	res, err := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "main", ExpectedSHA: anchor.HeadSHA})
 	if !protocol.IsCode(err, protocol.ErrDirtyWorktree) || res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonDirtyWorktree {
 		t.Fatalf("unexpected dirty merge result: res=%+v err=%v", res, err)
 	}
@@ -215,7 +225,7 @@ func TestMergeDirtyMainWorktreePreservesUserEdits(t *testing.T) {
 	if gotNotes, _ := os.ReadFile(filepath.Join(repoDir, "notes.txt")); string(gotNotes) != userScratch {
 		t.Fatalf("user untracked file was altered: %q", string(gotNotes))
 	}
-	if !branchExists(ctx, repoDir, h.BranchName) {
+	if !testBranchExists(t, ctx, repoDir, h.BranchName) {
 		t.Fatal("worker branch was unexpectedly removed")
 	}
 	if _, err := os.Stat(h.Path); err != nil {
@@ -238,12 +248,9 @@ func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
 	mainHeadBefore, err := mgr.MainHeadSHA(ctx)
 	testutil.NoError(t, err, "MainHeadSHA")
 
-	res, err := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: anchor.HeadSHA, AllowLeadMerge: true})
-	if !protocol.IsCode(err, protocol.ErrMergeConflict) || res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonMergeConflict {
-		t.Fatalf("unexpected conflict result: res=%+v err=%v", res, err)
-	}
-	if !slices.Equal(res.ConflictedFiles, []string{"exporter.go"}) {
-		t.Fatalf("expected exporter.go in ConflictedFiles, got %v", res.ConflictedFiles)
+	res, err := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "main", ExpectedSHA: anchor.HeadSHA})
+	if !protocol.IsCode(err, protocol.ErrMergeConflict) || res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonNonFastForward {
+		t.Fatalf("unexpected non-fast-forward result: res=%+v err=%v", res, err)
 	}
 
 	if dirty, dirtyFiles, err := isDirty(ctx, repoDir); err != nil || dirty {
@@ -260,7 +267,7 @@ func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
 		t.Fatalf("expected ErrForbidden when neither ConfirmedMerged nor ExplicitDiscard is set, got %v", err)
 	}
 	testutil.NoError(t, mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}), "Cleanup ExplicitDiscard")
-	if branchExists(ctx, repoDir, h.BranchName) {
+	if testBranchExists(t, ctx, repoDir, h.BranchName) {
 		t.Fatal("branch still exists after ExplicitDiscard")
 	}
 	if _, err := os.Stat(h.Path); !os.IsNotExist(err) {
@@ -268,7 +275,7 @@ func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
 	}
 }
 
-func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
+func TestParallelWorkersSecondBranchPreservedWhenNonFastForward(t *testing.T) {
 	ctx := context.Background()
 	repoDir, mgr := initTempRepo(t)
 
@@ -283,18 +290,24 @@ func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
 	a1 := mustCommit(t, mgr, h1, "add csv.go")
 	a2 := mustCommit(t, mgr, h2, "add json.go")
 
-	for _, pair := range []struct {
-		h Handle
-		a Anchor
-	}{{h1, a1}, {h2, a2}} {
-		if res, err := mgr.Merge(ctx, MergeOptions{Handle: pair.h, ExpectedSHA: pair.a.HeadSHA, AllowLeadMerge: true, CleanupAfter: true}); err != nil || !res.Merged {
-			t.Fatalf("merge %s failed: res=%+v err=%v", pair.h.WorkerName, res, err)
-		}
+	// First branch fast-forwards cleanly.
+	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h1, TargetBranch: "main", ExpectedSHA: a1.HeadSHA}); err != nil || !res.Merged || !res.FastForward {
+		t.Fatalf("merge csv failed: res=%+v err=%v", res, err)
 	}
-	for _, name := range []string{"csv.go", "json.go"} {
-		if _, err := os.Stat(filepath.Join(repoDir, name)); err != nil {
-			t.Fatalf("missing %s after merge: %v", name, err)
-		}
+	if _, err := os.Stat(filepath.Join(repoDir, "csv.go")); err != nil {
+		t.Fatalf("missing csv.go after first ff merge: %v", err)
+	}
+
+	// Second branch diverged from the new HEAD and must pause without rewriting history or deleting the branch.
+	res2, err2 := mgr.Merge(ctx, MergeOptions{Handle: h2, TargetBranch: "main", ExpectedSHA: a2.HeadSHA})
+	if !protocol.IsCode(err2, protocol.ErrMergeConflict) || res2.Merged || res2.Conflict == nil || res2.Conflict.Reason != ReasonNonFastForward {
+		t.Fatalf("expected non_fast_forward for second parallel branch, got res=%+v err=%v", res2, err2)
+	}
+	if !testBranchExists(t, ctx, repoDir, h2.BranchName) {
+		t.Fatal("second parallel branch was unexpectedly deleted")
+	}
+	if _, err := os.Stat(h2.Path); err != nil {
+		t.Fatalf("second parallel worktree was unexpectedly removed: %v", err)
 	}
 }
 
@@ -306,7 +319,7 @@ func TestCleanupRejectsStaleMergedHeadSHAWhenBranchHasNewerUnmergedCommit(t *tes
 	writeFile(t, h.Path, "exporter.go", "package csvexport\n// commit 1\n")
 	a1 := mustCommit(t, mgr, h, "commit 1")
 	h.HeadSHA = a1.HeadSHA
-	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: a1.HeadSHA, AllowLeadMerge: true}); err != nil || !res.Merged {
+	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "main", ExpectedSHA: a1.HeadSHA}); err != nil || !res.Merged {
 		t.Fatalf("merge c1 failed: res=%+v err=%v", res, err)
 	}
 
@@ -321,7 +334,7 @@ func TestCleanupRejectsStaleMergedHeadSHAWhenBranchHasNewerUnmergedCommit(t *tes
 	if err := mgr.Cleanup(ctx, h, CleanupOptions{ConfirmedMerged: true}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("expected ErrConflict refusing cleanup when branch tip has newer unmerged commit, got %v", err)
 	}
-	if !branchExists(ctx, repoDir, h.BranchName) {
+	if !testBranchExists(t, ctx, repoDir, h.BranchName) {
 		t.Fatal("branch with unmerged commit was deleted!")
 	}
 	if _, err := os.Stat(h.Path); err != nil {
@@ -329,20 +342,29 @@ func TestCleanupRejectsStaleMergedHeadSHAWhenBranchHasNewerUnmergedCommit(t *tes
 	}
 }
 
-func TestMergeWithEmptyExpectedSHAStillChecksDirtyWorkerWorktree(t *testing.T) {
+func TestMergeRequiresExplicitTargetAndVerifiedSHA(t *testing.T) {
 	ctx := context.Background()
 	repoDir, mgr := initTempRepo(t)
 
 	h := mustPrepare(t, mgr, PrepareOptions{TaskID: "task-empty-sha", WorkerID: "w-1", WorkerName: "fixer", Mode: protocol.WorktreeOn})
 	writeFile(t, h.Path, "exporter.go", "package csvexport\n// committed\n")
-	mustCommit(t, mgr, h, "commit 1")
+	verified := mustCommit(t, mgr, h, "commit 1")
+	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h, TargetBranch: "other", ExpectedSHA: verified.HeadSHA}); !protocol.IsCode(err, protocol.ErrConflict) || res.Merged {
+		t.Fatalf("merge accepted a different target branch: %+v %v", res, err)
+	}
 
 	writeFile(t, h.Path, "exporter.go", "package csvexport\n// uncommitted dirty\n")
 	h.HeadSHA = ""
 
-	res, err := mgr.Merge(ctx, MergeOptions{Handle: h, AllowLeadMerge: true})
-	if !protocol.IsCode(err, protocol.ErrSHADrift) || res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonSHADrift {
-		t.Fatalf("expected ErrSHADrift even with empty ExpectedSHA when worker worktree is dirty, got res=%+v err=%v", res, err)
+	for _, opts := range []MergeOptions{
+		{Handle: h},
+		{Handle: h, TargetBranch: "main"},
+		{Handle: h, ExpectedSHA: h.BaseSHA},
+	} {
+		res, err := mgr.Merge(ctx, opts)
+		if !protocol.IsCode(err, protocol.ErrInvalidArgument) || res.Merged {
+			t.Fatalf("expected ErrInvalidArgument when merge identity is incomplete, got res=%+v err=%v", res, err)
+		}
 	}
 	if mainContent, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go")); string(mainContent) != "package csvexport\n// v1\n" {
 		t.Fatalf("main repo changed unexpectedly: %q", string(mainContent))
@@ -369,42 +391,71 @@ func assertSHADrift(t *testing.T, err error, expectedAnchor string) {
 func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 	ctx := context.Background()
 	repoDir, mgr := initTempRepo(t)
+	stateDir := t.TempDir()
+
+	writeFile(t, repoDir, ".gitignore", "*.ignored\n")
+	mustGit(t, repoDir, "add", ".gitignore")
+	mustGit(t, repoDir, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "add gitignore")
 
 	h := mustPrepare(t, mgr, PrepareOptions{TaskID: "task-shared-anchor", WorkerID: "w-1", WorkerName: "fixer", Mode: protocol.WorktreeAuto})
 	if !h.Shared {
 		t.Fatal("expected shared workspace handle")
 	}
 
-	// 1. Clean shared workspace returns plain HEAD SHA.
+	// 1. Clean shared workspace returns HEAD^{tree} object ID.
+	headTree := strings.TrimSpace(mustGit(t, repoDir, "rev-parse", "HEAD^{tree}"))
 	cleanAnchor := mustCommit(t, mgr, h, "")
-	if cleanAnchor.Committed || cleanAnchor.HasChanges || cleanAnchor.HeadSHA != h.BaseSHA {
-		t.Fatalf("expected clean anchor at BaseSHA %q, got %+v", h.BaseSHA, cleanAnchor)
+	if cleanAnchor.HasChanges || cleanAnchor.VersionKind != protocol.VersionTree || cleanAnchor.HeadSHA != headTree {
+		t.Fatalf("expected clean tree anchor %q, got %+v", headTree, cleanAnchor)
 	}
 	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, cleanAnchor.HeadSHA), "VerifyAnchor clean")
 
-	// 2. Uncommitted tracked edit produces <HEAD>+patch:<16hex> and ignores verification output.
-	writeFile(t, repoDir, "exporter.go", "package csvexport\n// v2\n")
+	// 2. Partial staging + untracked file + ignored file: tree reflects working directory,
+	// ignores *.ignored, and preserves the user's real Git index byte-for-byte.
+	writeFile(t, repoDir, "exporter.go", "package csvexport\n// staged v2\n")
+	mustGit(t, repoDir, "add", "exporter.go")
+	writeFile(t, repoDir, "exporter.go", "package csvexport\n// unstaged v3\n")
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	indexBefore, err := os.ReadFile(indexPath)
+	testutil.NoError(t, err, "read real index before")
+
 	dirtyAnchor := mustCommit(t, mgr, h, "")
-	patchPattern := regexp.MustCompile("^" + regexp.QuoteMeta(h.BaseSHA) + `\+patch:[0-9a-f]{16}$`)
-	if dirtyAnchor.Committed || !dirtyAnchor.HasChanges || !patchPattern.MatchString(dirtyAnchor.HeadSHA) {
-		t.Fatalf("unexpected dirty anchor: %+v", dirtyAnchor)
+	treePattern := regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+	if !dirtyAnchor.HasChanges || dirtyAnchor.VersionKind != protocol.VersionTree || !treePattern.MatchString(dirtyAnchor.HeadSHA) || dirtyAnchor.HeadSHA == headTree {
+		t.Fatalf("unexpected dirty tree anchor: %+v", dirtyAnchor)
+	}
+	indexAfter, err := os.ReadFile(indexPath)
+	testutil.NoError(t, err, "read real index after")
+	if string(indexBefore) != string(indexAfter) {
+		t.Fatal("SharedTreeID modified the user's real Git index")
 	}
 	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), "VerifyAnchor dirty")
+	if got := mustGit(t, repoDir, "show", dirtyAnchor.HeadSHA+":exporter.go"); got != "package csvexport\n// unstaged v3\n" {
+		t.Fatalf("tree captured staged content instead of actual file bytes: %q", got)
+	}
 
-	output, err := NewVerificationOutput(repoDir)
+	// Ignored files and out-of-repo verification output must not invalidate the shared tree.
+	writeFile(t, repoDir, "cache.ignored", "build cache v1\n")
+	output, err := VerificationOutput(stateDir, repoDir, "")
 	testutil.NoError(t, err)
+	defer CleanupVerificationOutput(stateDir, repoDir, output)
 	for _, name := range []string{"browser-check.mjs", "screen.png"} {
 		testutil.NoError(t, os.WriteFile(filepath.Join(output, name), []byte("evidence"), 0o600))
 	}
-	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), "verification output invalidated anchor")
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), "ignored file or verification output invalidated tree")
+	writeFile(t, repoDir, "cache.ignored", "build cache v2\n")
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), "modifying ignored file invalidated tree")
 
-	// 3. Modifying tracked file after anchor returns ErrSHADrift; re-anchor passes.
-	writeFile(t, repoDir, "exporter.go", "package csvexport\n// v3 sneaky\n")
+	// 3. Modifying unstaged content after anchor returns ErrSHADrift; re-anchor passes.
+	writeFile(t, repoDir, "exporter.go", "package csvexport\n// v4 sneaky\n")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), dirtyAnchor.HeadSHA)
 	reanchored := mustCommit(t, mgr, h, "")
 	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA), "VerifyAnchor re-anchored")
+	if got := mustGit(t, repoDir, "show", reanchored.HeadSHA+":exporter.go"); got != "package csvexport\n// v4 sneaky\n" {
+		t.Fatalf("re-anchored tree does not contain actual working file: %q", got)
+	}
 
-	// 4 & 5. Adding and modifying an untracked file (with spaces) triggers ErrSHADrift.
+	// 4. Adding and modifying an untracked file triggers ErrSHADrift.
 	writeFile(t, repoDir, "extra notes.txt", "draft 1\n")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA), reanchored.HeadSHA)
 	withUntracked := mustCommit(t, mgr, h, "")
@@ -415,14 +466,14 @@ func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 	withModifiedUntracked := mustCommit(t, mgr, h, "")
 	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA), "VerifyAnchor modified untracked")
 
-	// 6. Untracked dangling symlink and retargeting trigger ErrSHADrift.
+	// 5. Untracked dangling symlink and retargeting trigger ErrSHADrift.
 	symlinkPath := filepath.Join(repoDir, "dangling-link")
 	testutil.NoError(t, os.Symlink("missing-target-1", symlinkPath), "create dangling symlink")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA), withModifiedUntracked.HeadSHA)
 
 	withSymlink := mustCommit(t, mgr, h, "")
-	if !patchPattern.MatchString(withSymlink.HeadSHA) {
-		t.Fatalf("symlink anchor HeadSHA = %q, want <HEAD>+patch:<16hex>", withSymlink.HeadSHA)
+	if !treePattern.MatchString(withSymlink.HeadSHA) {
+		t.Fatalf("symlink tree anchor = %q, want git tree OID", withSymlink.HeadSHA)
 	}
 	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA), "VerifyAnchor dangling symlink")
 
@@ -430,10 +481,18 @@ func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 	testutil.NoError(t, os.Symlink("missing-target-2", symlinkPath), "recreate symlink")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA), withSymlink.HeadSHA)
 
-	// 7. Advancing HEAD after a clean anchor also triggers ErrSHADrift.
-	mustGit(t, repoDir, "add", "-A")
-	mustGit(t, repoDir, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "advance head")
-	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, cleanAnchor.HeadSHA), cleanAnchor.HeadSHA)
+	// 6. Linked worktree also computes SharedTreeID using its own git-path index.
+	linkedDir := filepath.Join(t.TempDir(), "linked-wt")
+	mustGit(t, repoDir, "worktree", "add", "-b", "linked-branch", linkedDir, "HEAD")
+	linkedMgr, err := NewManager(linkedDir, WithWorktreeRoot(filepath.Join(t.TempDir(), "wt-linked")))
+	testutil.NoError(t, err, "NewManager linked worktree")
+	lh := mustPrepare(t, linkedMgr, PrepareOptions{TaskID: "task-linked", WorkerID: "w-1", WorkerName: "fixer", Mode: protocol.WorktreeOff})
+	writeFile(t, linkedDir, "linked.txt", "from linked worktree\n")
+	la := mustCommit(t, linkedMgr, lh, "")
+	if la.VersionKind != protocol.VersionTree || !treePattern.MatchString(la.HeadSHA) {
+		t.Fatalf("unexpected linked worktree tree anchor: %+v", la)
+	}
+	testutil.NoError(t, linkedMgr.VerifyAnchor(ctx, lh, la.HeadSHA), "VerifyAnchor linked worktree")
 }
 
 func TestSharedWorkspaceAnchorHashCollisionResistance(t *testing.T) {
@@ -595,5 +654,121 @@ func TestPrepareRoundNameDoesNotCollideWithRound2Prefix(t *testing.T) {
 	}
 	if h1.Path == h2.Path || strings.HasPrefix(h2.Path, h1.Path+string(filepath.Separator)) {
 		t.Fatalf("round 2 path %q nested inside or collided with round 1 path %q", h2.Path, h1.Path)
+	}
+}
+
+func TestAnchorDoesNotStageOrCommitDirtyIsolatedWorktree(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := initTempRepo(t)
+	h := mustPrepare(t, mgr, PrepareOptions{TaskID: "task-readonly-anchor", WorkerName: "writer", Mode: protocol.WorktreeOn})
+	if _, err := mgr.Anchor(ctx, h); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("clean baseline must not be delivered, got %v", err)
+	}
+	writeFile(t, h.Path, "exporter.go", "package csvexport\n// staged\n")
+	mustGit(t, h.Path, "add", "exporter.go")
+	writeFile(t, h.Path, "exporter.go", "package csvexport\n// unstaged\n")
+	writeFile(t, h.Path, "new.go", "package csvexport\n// untracked\n")
+	indexPath := strings.TrimSpace(mustGit(t, h.Path, "rev-parse", "--git-path", "index"))
+	if !filepath.IsAbs(indexPath) {
+		indexPath = filepath.Join(h.Path, indexPath)
+	}
+	indexBefore, err := os.ReadFile(indexPath)
+	testutil.NoError(t, err)
+	if _, err := mgr.Anchor(ctx, h); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("expected dirty delivery to fail, got %v", err)
+	}
+	diff, err := mgr.Diff(ctx, h)
+	testutil.NoError(t, err)
+	if !slices.Contains(diff.ChangedFiles, "new.go") || !strings.Contains(diff.Patch, "// unstaged") || !strings.Contains(diff.Patch, "// untracked") {
+		t.Fatalf("dirty candidate diff excludes local changes: %+v", diff)
+	}
+	indexAfter, err := os.ReadFile(indexPath)
+	testutil.NoError(t, err)
+	if string(indexAfter) != string(indexBefore) || strings.TrimSpace(mustGit(t, h.Path, "rev-parse", "HEAD")) != h.BaseSHA {
+		t.Fatal("failed anchor or diff mutated the real Git index or committed pending edits")
+	}
+	if a := mustCommit(t, mgr, h, "explicit worker commit"); a.HeadSHA == h.BaseSHA || a.VersionKind != protocol.VersionCommit {
+		t.Fatalf("expected manually committed delivery, got %+v", a)
+	}
+}
+
+func TestPrepareUsesPinnedBaseline(t *testing.T) {
+	ctx := context.Background()
+	repo, mgr := initTempRepo(t)
+	first := mustPrepare(t, mgr, PrepareOptions{TaskID: "race", WorkerName: "a", Mode: protocol.WorktreeOn})
+	writeFile(t, repo, "new-main.txt", "later")
+	mustGit(t, repo, "add", "-A")
+	mustGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "new main")
+	second := mustPrepare(t, mgr, PrepareOptions{TaskID: "race", WorkerName: "b", Mode: protocol.WorktreeOn, BaseSHA: first.BaseSHA})
+	if second.BaseSHA != first.BaseSHA || second.HeadSHA != first.BaseSHA {
+		t.Fatalf("candidate did not use pinned baseline: %+v", second)
+	}
+	if _, err := os.Stat(filepath.Join(second.Path, "new-main.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("later main file leaked into second candidate: %v", err)
+	}
+	if _, err := mgr.Prepare(ctx, PrepareOptions{TaskID: "race", WorkerName: "invalid", Mode: protocol.WorktreeOn, BaseSHA: "HEAD"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("mutable base ref was accepted: %v", err)
+	}
+}
+
+func TestSharedTreeRejectsUnmergedIndex(t *testing.T) {
+	ctx := context.Background()
+	repo, mgr := initTempRepo(t)
+	h := mustPrepare(t, mgr, PrepareOptions{TaskID: "conflicting-index", WorkerName: "writer", Mode: protocol.WorktreeOn})
+	writeFile(t, h.Path, "exporter.go", "package csvexport\n// one\n")
+	worker := mustCommit(t, mgr, h, "worker")
+	writeFile(t, repo, "exporter.go", "package csvexport\n// two\n")
+	mustGit(t, repo, "add", "exporter.go")
+	mustGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "main")
+	if _, err := runGit(ctx, repo, "merge", worker.HeadSHA); err == nil {
+		t.Fatal("fixture must create an unmerged Git index")
+	}
+	before, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	testutil.NoError(t, err)
+	if _, err := SharedTreeID(ctx, repo); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("unmerged working tree must reject anchor, got %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	testutil.NoError(t, err)
+	if string(before) != string(after) {
+		t.Fatal("failed anchor mutated the unresolved index")
+	}
+}
+
+func TestNewManagerDistinguishesNonGitFromMissingPath(t *testing.T) {
+	root := t.TempDir()
+	if _, err := NewManager(root); !errors.Is(err, ErrNotGitRepository) {
+		t.Fatalf("expected non-Git sentinel, got %v", err)
+	}
+	if _, err := NewManager(filepath.Join(root, "missing")); err == nil || errors.Is(err, ErrNotGitRepository) {
+		t.Fatalf("missing workspace was treated as an ordinary non-Git directory, got %v", err)
+	}
+}
+
+func TestIsolatedNamesNeverShareNormalizedPaths(t *testing.T) {
+	_, mgr := initTempRepo(t)
+	first := mustPrepare(t, mgr, PrepareOptions{TaskID: "race", WorkerName: "候选甲", Mode: protocol.WorktreeOn})
+	writeFile(t, first.Path, "draft.txt", "first draft")
+	second := mustPrepare(t, mgr, PrepareOptions{TaskID: "race", WorkerName: "候选乙", Mode: protocol.WorktreeOn, BaseSHA: first.BaseSHA})
+	if first.Path == second.Path || first.BranchName == second.BranchName {
+		t.Fatalf("distinct candidates share %q on %q", first.Path, first.BranchName)
+	}
+	if _, err := os.Stat(filepath.Join(second.Path, "draft.txt")); !os.IsNotExist(err) {
+		t.Fatalf("another candidate's private draft is visible: %v", err)
+	}
+}
+
+func TestVerificationOutputAvoidsStateInsideCheckout(t *testing.T) {
+	repo := t.TempDir()
+	state := filepath.Join(repo, "state")
+	testutil.NoError(t, os.Mkdir(state, 0o700))
+	dir, err := VerificationOutput(state, repo, "")
+	testutil.NoError(t, err)
+	defer CleanupVerificationOutput(state, repo, dir)
+	if rel, err := filepath.Rel(repo, dir); err != nil || filepath.IsLocal(rel) {
+		t.Fatalf("scratch placed inside repo: %s (%v)", dir, err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "verify")); !os.IsNotExist(err) {
+		t.Fatalf("created verification files inside the checkout: %v", err)
 	}
 }

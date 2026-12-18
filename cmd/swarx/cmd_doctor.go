@@ -9,7 +9,6 @@ import (
 
 	"github.com/stillpluto/swarx/internal/buildinfo"
 	"github.com/stillpluto/swarx/internal/client"
-	"github.com/stillpluto/swarx/internal/daemon"
 	"github.com/stillpluto/swarx/internal/profile"
 	"github.com/stillpluto/swarx/internal/protocol"
 )
@@ -19,22 +18,22 @@ var doctorBuildID = buildinfo.Current
 // DoctorReport summarizes read-only local environment, CLI candidate, and
 // daemon health checks produced by `swarx doctor`.
 type DoctorReport struct {
-	Version        string                             `json:"version"`
-	BuildID        string                             `json:"build_id,omitempty"`
-	SocketPath     string                             `json:"socket_path"`
-	ProfileError   string                             `json:"profile_error,omitempty"`
-	DaemonRunning  bool                               `json:"daemon_running"`
-	DaemonStale    bool                               `json:"daemon_stale,omitempty"`
-	DaemonHealth   *protocol.HealthResponse           `json:"daemon_health,omitempty"`
-	DaemonError    string                             `json:"daemon_error,omitempty"`
-	GitPath        string                             `json:"git_path,omitempty"`
-	GitAvailable   bool                               `json:"git_available"`
-	ConfigDir      string                             `json:"config_dir"`
-	StateDir       string                             `json:"state_dir"`
-	ProfilesConfig bool                               `json:"profiles_config_exists"`
-	PolicyConfig   bool                               `json:"policy_config_exists"`
-	DetectedCLIs   []protocol.DetectedCLI             `json:"detected_clis"`
-	Validation     *protocol.ValidateProfilesResponse `json:"validation,omitempty"`
+	Version        string                   `json:"version"`
+	BuildID        string                   `json:"build_id,omitempty"`
+	SocketPath     string                   `json:"socket_path"`
+	ProfileError   string                   `json:"profile_error,omitempty"`
+	DaemonRunning  bool                     `json:"daemon_running"`
+	DaemonStale    bool                     `json:"daemon_stale,omitempty"`
+	DaemonHealth   *protocol.HealthResponse `json:"daemon_health,omitempty"`
+	DaemonError    string                   `json:"daemon_error,omitempty"`
+	GitPath        string                   `json:"git_path,omitempty"`
+	GitAvailable   bool                     `json:"git_available"`
+	ConfigDir      string                   `json:"config_dir"`
+	StateDir       string                   `json:"state_dir"`
+	ProfilesConfig bool                     `json:"profiles_config_exists"`
+
+	DetectedCLIs []protocol.DetectedCLI             `json:"detected_clis"`
+	Validation   *protocol.ValidateProfilesResponse `json:"validation,omitempty"`
 }
 
 func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
@@ -54,7 +53,7 @@ func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 	})
 
 	cfgDir := defaultConfigDir()
-	stateDir := daemon.DefaultStateDir()
+	stateDir := client.DefaultStateDir()
 
 	report := DoctorReport{
 		Version:        Version,
@@ -63,7 +62,6 @@ func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 		ConfigDir:      cfgDir,
 		StateDir:       stateDir,
 		ProfilesConfig: fileExists(filepath.Join(cfgDir, "profiles.yaml")),
-		PolicyConfig:   fileExists(filepath.Join(cfgDir, "policy.yaml")),
 	}
 
 	if gitPath, err := a.LookPath("git"); err == nil {
@@ -127,8 +125,8 @@ func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 		} else {
 			fmt.Fprintln(w, "  Git:      MISSING")
 		}
-		fmt.Fprintf(w, "  Config:   %s (profiles.yaml=%v, policy.yaml=%v)\n",
-			report.ConfigDir, report.ProfilesConfig, report.PolicyConfig)
+		fmt.Fprintf(w, "  Config:   %s (profiles.yaml=%v)\n",
+			report.ConfigDir, report.ProfilesConfig)
 		if report.ProfileError != "" {
 			fmt.Fprintf(w, "  Profile authorization: %s\n", report.ProfileError)
 		}

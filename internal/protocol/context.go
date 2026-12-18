@@ -11,7 +11,7 @@ import (
 // SearchContextRequest deliberately has no task, round or member selector.
 // Offsets count Unicode code points, not bytes.
 type SearchContextRequest struct {
-	Query  string `json:"query,omitempty" mcp:"Literal text to find in this round's context, including tool names and sources."`
+	Query  string `json:"query,omitempty" mcp:"Search this round's evidence by text, tool name or source."`
 	ID     string `json:"id,omitempty" mcp:"Observation ID to read instead of searching."`
 	Offset *int   `json:"offset,omitempty" mcp:"Character offset for an id read, starting at zero."`
 	Recent *int   `json:"recent,omitempty" mcp:"Number of recent observations to preview, from 1 to 5. Omit query and id."`
@@ -78,12 +78,12 @@ type ContextResult struct {
 }
 
 const (
-	PathContextIngest = "/v1/context/ingest"
+	PathContextIngest = "/v2/context/ingest"
 	EnvContextEnabled = "SWARX_CONTEXT_ENABLED"
 )
 
-// The foreground CLI supplies no task owner. The daemon checks the current
-// lead and, for imports, the active tools binding before reading anything.
+// Only evidence collection needs a foreground conversation ID. Imports require
+// a matching active tools binding at the project root.
 type ContextControlRequest struct {
 	Action     string   `json:"action"`
 	Root       string   `json:"root,omitempty"`

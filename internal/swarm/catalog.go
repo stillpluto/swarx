@@ -183,14 +183,14 @@ func getAuthorizedProfile(set *profile.ResolvedSet, id string) (profile.Profile,
 	if err != nil {
 		return profile.Profile{}, err
 	}
-	if prof.Source == "synthesized" && !set.AgentAuthorized(prof.Agent) {
-		return profile.Profile{}, protocol.Errorf(protocol.ErrProfileNotAllowed, "driver %q requires explicit profile authorization in profiles.yaml", prof.Agent)
+	if !set.AgentAuthorized(prof.Agent) {
+		return profile.Profile{}, protocol.Errorf(protocol.ErrProfileNotAllowed, "driver %q not allowed by effective profiles", prof.Agent)
 	}
 	return prof, nil
 }
 
 func (c *Coordinator) resolveSelection(ctx context.Context, cwd string, set *profile.ResolvedSet, req protocol.SpawnWorkerRequest) (profile.Profile, error) {
-	agent, model, thinking := strings.TrimSpace(req.Agent), strings.TrimSpace(req.Model), strings.TrimSpace(req.Thinking)
+	agent, model, thinking := profile.NormalizeAgent(req.Agent), strings.TrimSpace(req.Model), strings.TrimSpace(req.Thinking)
 	if agent == "" && model == "" && thinking == "" {
 		return getAuthorizedProfile(set, req.ProfileID)
 	}
@@ -243,27 +243,4 @@ func (c *Coordinator) storedSelection(ctx context.Context, cwd string, set *prof
 		return getAuthorizedProfile(set, w.ProfileID)
 	}
 	return c.resolveSelection(ctx, cwd, set, protocol.SpawnWorkerRequest{Agent: w.Driver, Model: w.Model, Thinking: w.Thinking})
-}
-
-// Start speculative discovery only once a workspace and its task restrictions are known.
-func (c *Coordinator) warmCatalogs(taskID string) {
-	if _, ok := c.runtime.(catalogProber); !ok {
-		return
-	}
-	c.mu.Lock()
-	if !c.closed {
-		c.wg.Go(func() {
-			set, cwd, err := c.resolveProfiles(c.baseCtx, "", taskID, "", nil)
-			if err != nil {
-				return
-			}
-			// Concurrent first starts can collide in OpenCode's own database.
-			// Let a worker populate the cache, or probe on an explicit models request.
-			set.Candidates = slices.DeleteFunc(set.Candidates, func(cli protocol.DetectedCLI) bool {
-				return cli.Agent == protocol.AgentOpenCode
-			})
-			_, _ = c.listCatalogs(c.baseCtx, cwd, set, false)
-		})
-	}
-	c.mu.Unlock()
 }

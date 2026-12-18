@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/mcp"
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
@@ -48,11 +48,10 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	// not open real provider sessions in the developer's account.
 	env := append(os.Environ(),
 		"PATH="+tmpRoot,
+		client.EnvWorkerToken+"=",
 		"SWARX_SOCKET="+sockPath,
 		"SWARX_STATE_DIR="+stateDir,
 		"SWARX_CONFIG_DIR="+cfgDir,
-		"SWARX_LEAD_SOURCE=e2e-foreground",
-		"SWARX_VIEW=panel",
 	)
 	command := func(ctx context.Context, taskID string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binPath, args...)
@@ -113,9 +112,9 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	var listTasks protocol.ListTasksResponse
 	testutil.NoError(t, json.Unmarshal(statusBytes, &listTasks), "decode status tasks")
 
-	// Verify SQLite state.db was created inside the isolated SWARX_STATE_DIR.
-	if _, err := os.Stat(filepath.Join(stateDir, "state.db")); err != nil {
-		t.Fatalf("expected isolated state.db inside %s: %v", stateDir, err)
+	// Verify the v2 database was created inside the isolated SWARX_STATE_DIR.
+	if _, err := os.Stat(filepath.Join(stateDir, store.DefaultDBName)); err != nil {
+		t.Fatalf("expected isolated v2 database inside %s: %v", stateDir, err)
 	}
 
 	// 2. Verify `doctor --json` sees the running lazy-started daemon and its DBPath.
@@ -125,8 +124,8 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	if !doc.DaemonRunning || doc.DaemonHealth == nil || doc.DaemonHealth.PID <= 0 {
 		t.Fatalf("expected running daemon in doctor report, got %+v", doc)
 	}
-	if doc.DaemonHealth.DBPath != filepath.Join(stateDir, "state.db") {
-		t.Fatalf("expected daemon DBPath %q, got %q", filepath.Join(stateDir, "state.db"), doc.DaemonHealth.DBPath)
+	if doc.DaemonHealth.DBPath != filepath.Join(stateDir, store.DefaultDBName) {
+		t.Fatalf("expected daemon DBPath %q, got %q", filepath.Join(stateDir, store.DefaultDBName), doc.DaemonHealth.DBPath)
 	}
 
 	assertCodexProfiles := func(raw json.RawMessage) {
@@ -137,7 +136,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 			t.Fatalf("expected only self/codex, got %+v", list.Profiles)
 		}
 	}
-	links := map[string]string{}
+
 	assertCodexTask := func(raw json.RawMessage, reusedID string) string {
 		t.Helper()
 		var created protocol.CreateTaskResponse
@@ -148,20 +147,8 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		if reusedID != "" && created.Task.ID != reusedID {
 			t.Fatalf("expected task %q to be reused, got %q", reusedID, created.Task.ID)
 		}
-		if created.View == nil || created.View.Target != "panel" || created.View.URL == "" {
-			t.Fatal("task creation did not return a side panel URL")
-		}
-		if previous := links[created.Task.ID]; previous != "" && previous != created.View.URL {
-			t.Fatal("reusing a task changed its view URL")
-		}
-		links[created.Task.ID] = created.View.URL
-		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(created.View.URL + "api/task")
-		testutil.NoError(t, err, "load the view after the creating process exits")
-		defer resp.Body.Close()
-		var view struct{ Task protocol.Task }
-		testutil.NoError(t, json.NewDecoder(resp.Body).Decode(&view), "decode presented task")
-		if view.Task.ID != created.Task.ID || view.Task.Title != created.Task.Title {
-			t.Fatal("the task view did not follow the creating client and task")
+		if bytes.Contains(raw, []byte(`"view"`)) {
+			t.Fatal("task creation must not open a view")
 		}
 		return created.Task.ID
 	}
@@ -171,7 +158,15 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	runCLI("", protocol.ErrInvalidArgument, "create", "--json", "--title", "Missing lead", "--goal", "Check validation")
 	cliTaskID := assertCodexTask(runCLI("", "", "create", "--json", "--title", "Unmanaged CLI", "--goal", "Check explicit lead", "--lead-agent", protocol.AgentCodex), "")
 	assertCodexProfiles(runCLI(cliTaskID, "", "profiles", "list", "--json"))
-	assertCodexTask(runCLI(cliTaskID, "", "create", "--json", "--title", "Managed CLI", "--goal", "Check inherited lead"), cliTaskID)
+	assertCodexTask(runCLI(cliTaskID, "", "create", "--json", "--reuse-task-id", cliTaskID, "--title", "Managed CLI", "--goal", "Check inherited lead"), cliTaskID)
+
+	// An inherited worker credential alone must not grant a lead endpoint
+	// or advertise foreground tools. No worker ID is needed to reject it.
+	beforeWorker := env
+	env = append(env, client.EnvWorkerToken+"=test-instance")
+	runCLI(cliTaskID, protocol.ErrForbidden, "merge", "--json", "--task", cliTaskID, "--worker", "writer", "--target-branch", "main", "--expected-sha", "fixture", "--user-authorized")
+	runCLI(cliTaskID, protocol.ErrForbidden, "--json", "mcp", "--mode=lead")
+	env = beforeWorker
 
 	// 4. Exercise the same identity paths through the stdio MCP server.
 	runMCP := func(taskID string, serverArgs []string, listArgs, createArgs string) (json.RawMessage, json.RawMessage) {
@@ -232,12 +227,12 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		requestRPC(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"e2e-test","version":"1.0"}}}`)
 		sendRPC(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 		requestRPC(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
-		return callTool("3", "swarm_list_profiles", listArgs), callTool("4", "swarm_create_task", createArgs)
+		return callTool("3", "swarm_list_profiles", listArgs), callTool("4", "swarm_create", createArgs)
 	}
 	profiles, created := runMCP("", nil, `{"lead_agent":"codex"}`, `{"lead_agent":"codex","title":"Unmanaged MCP","goal":"Check explicit lead"}`)
 	assertCodexProfiles(profiles)
 	mcpTaskID := assertCodexTask(created, "")
-	profiles, created = runMCP(mcpTaskID, []string{"--lead-agent", protocol.AgentAntigravity}, `{}`, `{"title":"Managed MCP","goal":"Check inherited lead"}`)
+	profiles, created = runMCP(mcpTaskID, []string{"--lead-agent", protocol.AgentAntigravity}, `{}`, `{"reuse_task_id":"`+mcpTaskID+`","title":"Managed MCP","goal":"Check inherited lead"}`)
 	assertCodexProfiles(profiles)
 	assertCodexTask(created, mcpTaskID)
 

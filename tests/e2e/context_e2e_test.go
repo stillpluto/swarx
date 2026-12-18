@@ -45,9 +45,12 @@ func newContextCLI(t *testing.T) *contextCLI {
 	for _, dir := range []string{rig.repoDir, rig.binDir, home} {
 		testutil.NoError(t, os.Mkdir(dir, 0o700))
 	}
+	git, err := exec.LookPath("git")
+	testutil.NoError(t, err)
+	testutil.NoError(t, os.Symlink(git, filepath.Join(rig.binDir, "git")))
 	rig.env = []string{
 		"HOME=" + home, "PATH=" + rig.binDir,
-		"GIT_CONFIG_NOSYSTEM=1", "SWARX_VIEW=off",
+		"GIT_CONFIG_NOSYSTEM=1",
 		"SWARX_STATE_DIR=" + filepath.Join(root, "state"),
 		"SWARX_CONFIG_DIR=" + filepath.Join(root, "config"),
 	}
@@ -137,14 +140,14 @@ func contextLeadEnvAt(conversationID string, step int) []string {
 
 func (r *contextCLI) createTask(t *testing.T, conversationID string, profileIDs ...string) string {
 	t.Helper()
-	args := []string{"--json", "create", "--lead-agent", "agy", "--title", "Share synthetic evidence", "--goal", "Investigate prior results", "--worktree", "off", "--view", "off"}
+	args := []string{"--json", "create", "--lead-agent", "agy", "--title", "Share synthetic evidence", "--goal", "Investigate prior results", "--worktree", "off"}
 	for _, profileID := range profileIDs {
 		args = append(args, "--allow-profile", profileID)
 	}
 	out := r.run(t, contextLeadEnv(conversationID), nil, args...)
 	task := decodeContextCLI[protocol.CreateTaskResponse](t, out).Task
-	if task.ID == "" || task.LeadOwner != "agy:"+conversationID {
-		t.Fatalf("expected agy task owner for the synthetic conversation, got %q", task.LeadOwner)
+	if task.ID == "" || task.LeadAgent != protocol.AgentAntigravity {
+		t.Fatalf("expected a task from the agy foreground session, got %+v", task)
 	}
 	return task.ID
 }
@@ -187,7 +190,7 @@ func readContextFixture[T any](t *testing.T, r *contextCLI, taskID, path string)
 		data, err = os.ReadFile(path)
 		if os.IsNotExist(err) {
 			for _, w := range r.status(t, taskID).Workers {
-				if w.Status == protocol.WorkerFailed || w.Status == protocol.WorkerWaitingPermission {
+				if w.Status == protocol.WorkerFailed {
 					t.Fatalf("%s fixture did not write %s: %s %s", w.Driver, filepath.Base(path), w.Status, w.LastError)
 				}
 			}
@@ -226,9 +229,6 @@ func (r *contextCLI) addPiFixture(t *testing.T) string {
 	testutil.NoError(t, err)
 	testutil.NoError(t, os.Symlink(node, filepath.Join(r.binDir, "node")))
 	testutil.NoError(t, os.WriteFile(filepath.Join(r.binDir, "pi"), []byte("#!/bin/sh\nexec node \"$SWARX_PI_FIXTURE\" \"$@\"\n"), 0o700))
-	if git, err := exec.LookPath("git"); err == nil {
-		testutil.NoError(t, os.Symlink(git, filepath.Join(r.binDir, "git")))
-	}
 	r.env = append(r.env, "SWARX_PI_FIXTURE="+fixture, "SWARX_PI_E2E_DIR="+controls)
 	return controls
 }
@@ -257,7 +257,7 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 
 	lead := contextLeadEnv(conversation)
 	spawned := decodeContextCLI[protocol.SpawnWorkerResponse](t, rig.run(t, lead, nil, "--json", "spawn", "--task", taskID,
-		"--name", "pi-worker", "--profile", profile, "--worktree", "off", "--verify-path", "README.md",
+		"--name", "pi-worker", "--profile", profile, "--worktree", "off", "--initial-assignment", "review",
 		"--brief", "Check the previous test and report whether its ordering is correct."))
 	if spawned.Worker.Driver != protocol.AgentPi || spawned.Worker.ProfileID != profile {
 		t.Fatalf("unexpected Worker driver/profile: %s/%s", spawned.Worker.Driver, spawned.Worker.ProfileID)
@@ -297,28 +297,25 @@ func TestE2EContextPiHookToWorker(t *testing.T) {
 	assertContextBoardUnchanged(t, beforeSearch, rig.status(t, taskID))
 
 	testutil.NoError(t, os.WriteFile(filepath.Join(controls, "deliver"), nil, 0o600))
-	submission := readContextFixture[protocol.SubmitVerifyResponse](t, rig, taskID, filepath.Join(controls, "submission.json"))
-	if submission.Post.Kind != protocol.PostSubmitVerify || !slices.Contains(submission.Post.Recipients, protocol.MemberLead) {
-		t.Fatalf("expected worker_submit_verify routed to lead, got %s %v", submission.Post.Kind, submission.Post.Recipients)
+	submission := readContextFixture[protocol.SubmitResponse](t, rig, taskID, filepath.Join(controls, "submission.json"))
+	if submission.Post.Kind != protocol.PostSubmit || !slices.Contains(submission.Post.Recipients, protocol.MemberLead) {
+		t.Fatalf("expected worker_submit routed to lead, got %s %v", submission.Post.Kind, submission.Post.Recipients)
 	}
 	sequence := strconv.FormatInt(submission.Post.Seq, 10)
 	rig.run(t, lead, nil, "board", "--task", taskID, "--seqs", sequence)
-	completeArgs := []string{"--json", "complete", "--task", taskID, "--accept-submit", sequence,
-		"--reason", "Reviewed the fixture delivery", "--summary", "Checked the test ordering"}
-	testutil.NoError(t, os.WriteFile(readme, []byte(original+"Change after submission\n"), 0o600))
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	out, err := rig.command(ctx, lead, nil, completeArgs...).Output()
-	if err == nil {
-		t.Fatal("Lead accepted a submission after its verification input drifted")
+	// This workspace is intentionally non-Git: a review report has no
+	// automatic file-version guarantee. Its explicit lead verdict controls
+	// completion independently of the evidence collection.
+	if submission.RefSHA != "" || submission.Delivery.VersionKind != protocol.VersionReport {
+		t.Fatalf("expected an unversioned investigation report, got %+v", submission.Delivery)
 	}
-	var failed protocol.CLIResponse
-	testutil.NoError(t, json.Unmarshal(out, &failed), "decode Lead acceptance conflict")
-	if failed.Error == nil || failed.Error.Code != protocol.ErrSHADrift {
-		t.Fatalf("expected revision drift at acceptance, got %v", failed.Error)
-	}
-	testutil.NoError(t, os.WriteFile(readme, []byte(original), 0o600))
-	completed := decodeContextCLI[protocol.Task](t, rig.run(t, lead, nil, completeArgs...))
+	front := client.New(client.Options{SocketPath: rig.socket, DisableAutoStart: true})
+	defer front.Close()
+	_, err := front.Verdict(t.Context(), taskID, protocol.VerdictRequest{
+		DeliverySeq: submission.Delivery.Seq, Result: protocol.VerdictPass, Summary: "Reviewed the fixture delivery",
+	})
+	testutil.NoError(t, err)
+	completed := decodeContextCLI[protocol.Task](t, rig.run(t, lead, nil, "--json", "complete", "--task", taskID, "--summary", "Checked the test ordering"))
 	if completed.Status != protocol.TaskCompleted {
 		t.Fatalf("expected completed task after Lead acceptance, got %s", completed.Status)
 	}
@@ -431,7 +428,7 @@ func TestE2EContextToolsToPiAndOpenCode(t *testing.T) {
 		name, profile, agent string
 	}{{"pi-reader", piProfile, protocol.AgentPi}, {"opencode-reader", openCodeProfile, protocol.AgentOpenCode}} {
 		resp := decodeContextCLI[protocol.SpawnWorkerResponse](t, rig.run(t, contextLeadEnvAt(conversation, 9), nil, "--json", "spawn",
-			"--task", taskID, "--name", worker.name, "--profile", worker.profile, "--worktree", "off", "--brief", "Review the prior diagnostic evidence"))
+			"--task", taskID, "--name", worker.name, "--profile", worker.profile, "--worktree", "off", "--initial-assignment", "review", "--brief", "Review the prior diagnostic evidence"))
 		if resp.Worker.Driver != worker.agent || resp.Worker.ProfileID != worker.profile {
 			t.Fatalf("unexpected Worker driver/profile: %s %s", resp.Worker.Driver, resp.Worker.ProfileID)
 		}
@@ -496,4 +493,14 @@ func TestE2EContextToolsToPiAndOpenCode(t *testing.T) {
 	}
 	testutil.NoError(t, os.WriteFile(filepath.Join(piDir, "finish"), nil, 0o600))
 	testutil.NoError(t, os.WriteFile(filepath.Join(openCodeDir, taskID+"-finish"), nil, 0o600))
+}
+func writeJSONFile(t *testing.T, path string, v any) {
+	t.Helper()
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatalf("WriteFile %s: %v", path, err)
+	}
 }

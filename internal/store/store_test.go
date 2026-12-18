@@ -2,14 +2,11 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
@@ -17,537 +14,287 @@ import (
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	dbPath := filepath.Join(t.TempDir(), "state.db")
+	dbPath := filepath.Join(t.TempDir(), DefaultDBName)
 	s, err := Open(context.Background(), dbPath)
-	testutil.NoError(t, err, "Open")
+	testutil.NoError(t, err, "Open store")
 	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 
 func assertSchemaVersionAndFKs(t *testing.T, s *Store) {
 	t.Helper()
-	ctx := t.Context()
-	var v int
-	testutil.NoError(t, s.DB().QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&v), "schema version")
-	if want := migrations[len(migrations)-1].version; v != want {
-		t.Fatalf("schema version = %d, want %d", v, want)
+	var version int
+	testutil.NoError(t, s.DB().QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&version), "query schema version")
+	if version != currentSchemaVersion {
+		t.Fatalf("expected schema version %d, got %d", currentSchemaVersion, version)
 	}
-	fkRows, err := s.DB().QueryContext(ctx, "PRAGMA foreign_key_check;")
-	testutil.NoError(t, err, "foreign_key_check")
-	defer fkRows.Close()
-	if fkRows.Next() {
-		t.Fatal("expected zero foreign_key_check violations")
+	var fk int
+	testutil.NoError(t, s.DB().QueryRow("PRAGMA foreign_keys").Scan(&fk), "query foreign_keys")
+	if fk != 1 {
+		t.Fatalf("expected foreign_keys=1, got %d", fk)
 	}
 }
 
 func createTestWorkspace(t *testing.T, ctx context.Context, s *Store) protocol.Workspace {
 	t.Helper()
-	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	ws, err := s.EnsureWorkspace(ctx, filepath.Join(t.TempDir(), "repo"))
 	testutil.NoError(t, err, "EnsureWorkspace")
 	return ws
 }
 
-func createTestTask(t *testing.T, ctx context.Context, s *Store, workspaceID, title, goal string) protocol.Task {
+func createTestTask(t *testing.T, ctx context.Context, s *Store, wsID, title, goal string) protocol.Task {
 	t.Helper()
 	task, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: workspaceID, Title: title, Goal: goal, LeadAgent: protocol.AgentAntigravity,
+		WorkspaceID: wsID,
+		Title:       title,
+		Goal:        goal,
+		LeadAgent:   protocol.AgentAntigravity,
 	})
 	testutil.NoError(t, err, "CreateTask")
 	return task
 }
 
-func createTestWorker(t *testing.T, ctx context.Context, s *Store, taskID, name string, role protocol.WorkerRole) protocol.Worker {
-	t.Helper()
-	worker, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: taskID, Name: name, Role: role, ProfileID: "self", Driver: protocol.AgentAntigravity,
-	})
-	testutil.NoError(t, err, "CreateWorker")
-	return worker
-}
-
-func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "nested", "state.db")
-
-	s, err := Open(ctx, dbPath)
-	testutil.NoError(t, err, "Open")
-	var mode string
-	testutil.NoError(t, s.DB().QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&mode), "journal_mode")
-	if strings.ToLower(mode) != "wal" {
-		t.Fatalf("expected WAL journal_mode, got %q", mode)
-	}
-	var fk int
-	testutil.NoError(t, s.DB().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&fk), "foreign_keys")
-	if fk != 1 {
-		t.Fatalf("expected foreign_keys=ON, got %d", fk)
-	}
+func TestOpenPragmasAndRejectsFutureSchema(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
 	assertSchemaVersionAndFKs(t, s)
 
-	for _, tbl := range []string{
-		"workspaces", "tasks", "workers", "board_posts", "member_cursors",
-		"permission_requests", "waiting_merges", "model_catalogs",
-	} {
-		var name string
-		if err := s.DB().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", tbl).Scan(&name); err != nil {
-			t.Fatalf("expected table %q to exist: %v", tbl, err)
-		}
-	}
-	for _, removed := range []string{"pty_sessions", "agent_tabs", "task_session_bindings"} {
-		var name string
-		if err := s.DB().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", removed).Scan(&name); err == nil {
-			t.Fatalf("expected table %q not to exist in clean schema", removed)
-		}
+	var mode string
+	testutil.NoError(t, s.DB().QueryRow("PRAGMA journal_mode").Scan(&mode), "journal_mode")
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("expected WAL journal mode, got %q", mode)
 	}
 
-	if _, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: "ws_missing", Title: "orphan", Goal: "should fail FK", LeadAgent: protocol.AgentAntigravity,
-	}); err == nil {
-		t.Fatal("expected foreign key violation for nonexistent workspace_id")
-	}
-	testutil.NoError(t, s.Close(), "close")
+	// Inserting a newer schema version must cause Open to refuse downgrade.
+	_, err := s.DB().ExecContext(ctx, "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, 'future', '2099-01-01T00:00:00Z')", currentSchemaVersion+1)
+	testutil.NoError(t, err, "insert future schema")
+	dbPath := s.Path()
+	testutil.NoError(t, s.Close())
 
-	// Re-open to verify idempotent migrations.
-	s2, err := Open(ctx, dbPath)
-	testutil.NoError(t, err, "re-open")
-	defer s2.Close()
-	assertSchemaVersionAndFKs(t, s2)
+	if _, err := Open(ctx, dbPath); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict when opening newer schema DB, got %v", err)
+	}
 }
 
-func TestRecoveryStateAndWaitingMergesCRUD(t *testing.T) {
-	ctx := t.Context()
+func TestRejectDifferentSchemaWithSameVersion(t *testing.T) {
+	s := openTestStore(t)
+	path := s.Path()
+	_, err := s.DB().ExecContext(t.Context(), "UPDATE schema_migrations SET name='legacy_initial'")
+	testutil.NoError(t, err)
+	testutil.NoError(t, s.Close())
+	if reopened, err := Open(t.Context(), path); !protocol.IsCode(err, protocol.ErrConflict) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("foreign schema accepted as current database: %v", err)
+	}
+}
+
+func TestTaskLifecycleDeliveriesVerdictsAndSupersededRejection(t *testing.T) {
+	ctx := context.Background()
 	s := openTestStore(t)
 	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Recovery state test", "Verify v3 columns and waiting_merges")
+	task := createTestTask(t, ctx, s, ws.ID, "CSV export", "Fix quoting")
 
-	// UpdateTaskLeadWaitSeq must be strictly monotonic.
-	testutil.NoError(t, s.UpdateTaskLeadWaitSeq(ctx, task.ID, 5))
-	testutil.NoError(t, s.UpdateTaskLeadWaitSeq(ctx, task.ID, 3))
-	if got, err := s.GetTask(ctx, task.ID); err != nil || got.LeadWaitSeq != 5 {
-		t.Fatalf("expected lead_wait_seq=5, got %+v (%v)", got, err)
-	}
-	testutil.NoError(t, s.UpdateTaskLeadWaitSeq(ctx, task.ID, 9))
-	if got, err := s.GetTask(ctx, task.ID); err != nil || got.LeadWaitSeq != 9 {
-		t.Fatalf("expected lead_wait_seq=9, got %+v (%v)", got, err)
-	}
-
-	w1, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: task.ID, Name: "fixer-1", Role: protocol.RoleFixer, ProfileID: "self",
-		Driver: protocol.AgentAntigravity, AssignedVerifier: "verifier-1", Status: protocol.WorkerIdle,
-	})
+	fixer, assignPost, err := s.CreateAssignedWorker(ctx, protocol.Worker{
+		TaskID: task.ID, Round: 1, Name: "fixer", Role: protocol.RoleFixer,
+		ProfileID: "self", Driver: protocol.AgentCodex, Status: protocol.WorkerRunning,
+	}, protocol.BoardPost{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, Body: "Fix CSV export"}, protocol.AssignmentImplementation)
+	testutil.NoError(t, err, "CreateAssignedWorker fixer")
+	assign, err := s.GetAssignment(ctx, task.ID, assignPost.Seq)
 	testutil.NoError(t, err)
-	w2 := createTestWorker(t, ctx, s, task.ID, "fixer-2", protocol.RoleFixer)
-
-	for i := 1; i <= 2; i++ {
-		if _, c, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
-			TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyFail, Body: fmt.Sprintf("fail %d", i), RefSHA: fmt.Sprintf("sha%d", i),
-		}, nil); err != nil || c != i {
-			t.Fatalf("fail %d: count=%d err=%v", i, c, err)
-		}
-	}
-	if _, _, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
-		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyPass, Body: "pass", RefSHA: "abc123def",
-	}, nil); err != nil {
-		t.Fatalf("pass: %v", err)
-	}
-	if got, err := s.GetWorker(ctx, w1.ID); err != nil || got.VerifiedSHA != "abc123def" || got.AssignedVerifier != "verifier-1" || got.ReworkCount != 0 {
-		t.Fatalf("unexpected worker after verification reports: %+v (%v)", got, err)
+	if assign.Seq != assignPost.Seq || assign.Status != protocol.DeliveryPending {
+		t.Fatalf("unexpected assignment: %+v", assign)
 	}
 
-	// Waiting merges CRUD: insert, upsert update, delete single, delete task.
-	testutil.NoError(t, s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
-		WorkerID: w1.ID, WorkerName: w1.Name, BranchName: "swarm/t/fixer-1", BaseSHA: "base1", HeadSHA: "head1", Reason: "unauthorized",
-	}))
-	testutil.NoError(t, s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
-		WorkerID: w1.ID, WorkerName: w1.Name, BranchName: "swarm/t/fixer-1", BaseSHA: "base1", HeadSHA: "head1",
-		Reason: "merge_conflict", ConflictedFiles: []string{"a.go", "b.go"}, Message: "conflict",
-	}))
-	testutil.NoError(t, s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
-		WorkerID: w2.ID, WorkerName: w2.Name, BranchName: "swarm/t/fixer-2", Reason: "dirty_worktree",
-	}))
+	// First submission.
+	d1Post, d1, err := s.AppendDelivery(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: fixer.Name, Kind: protocol.PostSubmit,
+		Recipients: []string{protocol.MemberLead}, RefSHA: "sha1", Body: "first try",
+	}, protocol.Delivery{
+		AssignmentSeq: assign.Seq, AssignmentType: protocol.AssignmentImplementation,
+		AuthorID: fixer.ID, AuthorName: fixer.Name, VersionKind: protocol.VersionCommit, VersionRef: "sha1", Summary: "first try",
+	}, 0)
+	testutil.NoError(t, err, "AppendDelivery #1")
 
-	list, err := s.ListWaitingMerges(ctx, task.ID)
-	if err != nil || len(list) != 2 {
-		t.Fatalf("expected 2 waiting_merges, got %+v (%v)", list, err)
+	// Fail verdict increments rework_count.
+	_, updated, rework, err := s.AppendVerdict(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerdict,
+		Recipients: []string{fixer.Name}, RefSHA: "sha1", Body: "quotes broken",
+	}, []protocol.Delivery{d1}, protocol.VerdictFail, "verifier", 0)
+	testutil.NoError(t, err, "AppendVerdict fail")
+	if rework != 1 || len(updated) != 1 || updated[0].Status != protocol.DeliveryFail {
+		t.Fatalf("unexpected fail verdict: rework=%d updated=%+v", rework, updated)
 	}
-	byWorker := map[string]protocol.MergeConflictInfo{list[0].WorkerID: list[0], list[1].WorkerID: list[1]}
-	if got := byWorker[w1.ID]; got.Reason != "merge_conflict" || len(got.ConflictedFiles) != 2 {
-		t.Fatalf("expected updated w1 merge conflict, got %+v", got)
+
+	// Second submission supersedes prior pending/replaces latest on assignment.
+	d2Post, d2, err := s.AppendDelivery(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: fixer.Name, Kind: protocol.PostSubmit,
+		Recipients: []string{protocol.MemberLead}, RefSHA: "sha2", Body: "second try",
+	}, protocol.Delivery{
+		AssignmentSeq: assign.Seq, AssignmentType: protocol.AssignmentImplementation,
+		AuthorID: fixer.ID, AuthorName: fixer.Name, VersionKind: protocol.VersionCommit, VersionRef: "sha2", Summary: "second try",
+	}, d1.Seq)
+	testutil.NoError(t, err, "AppendDelivery #2")
+
+	if _, _, _, err := s.AppendVerdict(ctx, protocol.BoardPost{TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerdict, Body: "late pass"}, updated, protocol.VerdictPass, "verifier", 0); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("late pass of failed delivery #%d after #%d: %v", d1Post.Seq, d2Post.Seq, err)
 	}
-	if got := byWorker[w2.ID]; got.Reason != "dirty_worktree" {
-		t.Fatalf("expected w2 dirty_worktree, got %+v", got)
+	latest, err := s.GetAssignment(ctx, task.ID, assign.Seq)
+	testutil.NoError(t, err)
+	if latest.LatestSubmit != d2Post.Seq || latest.Status != protocol.DeliveryPending {
+		t.Fatalf("late verdict changed assignment: %+v", latest)
 	}
-	testutil.NoError(t, s.DeleteWaitingMerge(ctx, task.ID, w1.ID))
-	if list, err = s.ListWaitingMerges(ctx, task.ID); err != nil || len(list) != 1 || list[0].WorkerID != w2.ID {
-		t.Fatalf("expected only w2 remaining, got %+v (%v)", list, err)
+
+	// A third submission supersedes #2 so judging #2 must fail.
+	_, d3, err := s.AppendDelivery(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: fixer.Name, Kind: protocol.PostSubmit,
+		Recipients: []string{protocol.MemberLead}, RefSHA: "sha3", Body: "third try",
+	}, protocol.Delivery{
+		AssignmentSeq: assign.Seq, AssignmentType: protocol.AssignmentImplementation,
+		AuthorID: fixer.ID, AuthorName: fixer.Name, VersionKind: protocol.VersionCommit, VersionRef: "sha3", Summary: "third try",
+	}, d2.Seq)
+	testutil.NoError(t, err, "AppendDelivery #3")
+
+	if _, _, _, err := s.AppendVerdict(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerdict, Body: "stale pass",
+	}, []protocol.Delivery{d2}, protocol.VerdictPass, "verifier", 0); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict judging superseded delivery #%d, got %v", d2Post.Seq, err)
 	}
-	testutil.NoError(t, s.DeleteTaskWaitingMerges(ctx, task.ID))
-	if list, err = s.ListWaitingMerges(ctx, task.ID); err != nil || len(list) != 0 {
-		t.Fatalf("expected 0 waiting_merges, got %+v (%v)", list, err)
+
+	// Pass on #3 resets rework_count and sets verified_sha.
+	_, updated, rework, err = s.AppendVerdict(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerdict,
+		Recipients: []string{protocol.MemberLead}, RefSHA: "sha3", Body: "looks good",
+	}, []protocol.Delivery{d3}, protocol.VerdictPass, "verifier", 0)
+	testutil.NoError(t, err, "AppendVerdict pass")
+	if rework != 0 || updated[0].Status != protocol.DeliveryPass {
+		t.Fatalf("unexpected pass verdict: rework=%d updated=%+v", rework, updated)
+	}
+	w, err := s.GetWorker(ctx, fixer.ID)
+	testutil.NoError(t, err, "GetWorker")
+	if w.VerifiedSHA != "sha3" || w.ReworkCount != 0 {
+		t.Fatalf("expected verified_sha=sha3 rework=0, got %+v", w)
+	}
+
+	// Discard verdict resolves a delivery without error.
+	_, review, err := s.AppendAssignment(ctx, protocol.BoardPost{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, Body: "compare B"}, protocol.Assignment{WorkerID: fixer.ID, Type: protocol.AssignmentReview})
+	testutil.NoError(t, err)
+	_, d4, err := s.AppendDelivery(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: fixer.Name, Kind: protocol.PostSubmit, Body: "candidate B",
+	}, protocol.Delivery{
+		AssignmentSeq: review.Seq, AssignmentType: review.Type, AuthorID: fixer.ID, AuthorName: fixer.Name, VersionKind: protocol.VersionReport, Summary: "candidate B",
+	}, 0)
+	testutil.NoError(t, err, "AppendDelivery #4")
+	_, discarded, _, err := s.AppendVerdict(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostVerdict, Body: "not selected",
+	}, []protocol.Delivery{d4}, protocol.VerdictDiscard, protocol.MemberLead, 0)
+	testutil.NoError(t, err, "AppendVerdict discard")
+	if discarded[0].Status != protocol.DeliveryDiscard {
+		t.Fatalf("expected discard status, got %+v", discarded[0])
 	}
 }
 
-func TestWorkspacesTasksAndWorkersCRUD(t *testing.T) {
-	ctx := t.Context()
+func TestIsolatedRoundVisibilityAndReopen(t *testing.T) {
+	ctx := context.Background()
 	s := openTestStore(t)
-
-	repoDir := t.TempDir()
-	ws1, err := s.EnsureWorkspace(ctx, repoDir)
-	testutil.NoError(t, err)
-	ws2, err := s.EnsureWorkspace(ctx, repoDir)
-	testutil.NoError(t, err)
-	if ws1.ID != ws2.ID {
-		t.Fatalf("expected EnsureWorkspace idempotent, got %s vs %s", ws1.ID, ws2.ID)
-	}
-
+	ws := createTestWorkspace(t, ctx, s)
 	task, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws1.ID, Title: "Fix CSV export", Goal: "Fix escaping",
-		Conventions: []string{"no API changes", "CGO_ENABLED=0"}, AllowedProfiles: []string{"self", "codex"},
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self",
-		LeadApprovalMode: protocol.ApprovalManual, ActiveWorktreeMode: protocol.WorktreeOn,
+		WorkspaceID: ws.ID, Title: "Blind review", Goal: "Compare", LeadAgent: protocol.AgentCodex, Isolated: true,
 	})
-	testutil.NoError(t, err)
-	if task.ReworkLimit != protocol.DefaultReworkLimit {
-		t.Fatalf("expected default rework_limit=3, got %d", task.ReworkLimit)
-	}
+	testutil.NoError(t, err, "CreateTask isolated")
 
-	testutil.NoError(t, s.UpdateTaskApprovalMode(ctx, task.ID, protocol.ApprovalAlwaysAllow))
-	testutil.NoError(t, s.UpdateTaskAllowLeadMerge(ctx, task.ID, true))
-	testutil.NoError(t, s.UpdateTaskStatus(ctx, task.ID, protocol.TaskWaitingMerge))
-	gotTask, err := s.GetTask(ctx, task.ID)
-	testutil.NoError(t, err)
-	if gotTask.LeadApprovalMode != protocol.ApprovalAlwaysAllow || !gotTask.AllowLeadMerge ||
-		gotTask.Status != protocol.TaskWaitingMerge || len(gotTask.Conventions) != 2 || len(gotTask.AllowedProfiles) != 2 {
-		t.Fatalf("unexpected task after updates: %+v", gotTask)
-	}
-
-	w, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: task.ID, Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self",
-		Driver: protocol.AgentAntigravity, WorktreePath: "/tmp/wt/fixer", BranchName: "swarm/task/fixer",
-		BaseSHA: "aaaa", HeadSHA: "aaaa", Status: protocol.WorkerRunning,
-	})
-	testutil.NoError(t, err)
-	if _, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: task.ID, Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Driver: protocol.AgentAntigravity,
-	}); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("expected ErrConflict for duplicate worker name, got %v", err)
-	}
-
-	w.HeadSHA = "bbbb"
-	testutil.NoError(t, s.SetWorkerWorkspace(ctx, w))
-	testutil.NoError(t, s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, "", false))
-	gotW, err := s.GetWorkerByName(ctx, task.ID, "fixer")
-	testutil.NoError(t, err)
-	if gotW.HeadSHA != "bbbb" || gotW.NativeSessionID != "sess-123" || gotW.ProfileID != "codex" {
-		t.Fatalf("unexpected worker state: %+v", gotW)
-	}
-}
-
-func TestWorkerContextHintDeliveryTracksNativeHistory(t *testing.T) {
-	ctx := t.Context()
-	s := openTestStore(t)
-	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Test hint delivery", "Track the actual conversation")
-	w := createTestWorker(t, ctx, s, task.ID, "reader", protocol.RoleGeneral)
-	const sessionID = "native-history"
-	setSession := func(driver string, restored bool) {
+	addReviewer := func(name string, round int) (protocol.Worker, protocol.BoardPost) {
 		t.Helper()
-		testutil.NoError(t, s.UpdateWorkerSession(ctx, w.ID, sessionID, w.ProfileID, driver, "", restored))
-	}
-	check := func(driver string, want bool) {
-		t.Helper()
-		got, err := s.WorkerContextHintDelivered(ctx, w.ID, w.Round, driver, sessionID)
+		worker, assignment, err := s.CreateAssignedWorker(ctx, protocol.Worker{
+			TaskID: task.ID, Round: round, Name: name, Role: protocol.RoleGeneral,
+			ProfileID: "self", Driver: protocol.AgentCodex, Status: protocol.WorkerIdle,
+		}, protocol.BoardPost{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, Body: "review the export"}, protocol.AssignmentReview)
 		testutil.NoError(t, err)
-		if got != want {
-			t.Fatalf("context hint delivery = %v, want %v", got, want)
-		}
+		return worker, assignment
 	}
-	setSession(w.Driver, false)
-	testutil.NoError(t, s.MarkWorkerContextHintDelivered(ctx, w.ID, w.Round+1, w.Driver, sessionID))
-	check(w.Driver, false)
-	testutil.NoError(t, s.MarkWorkerContextHintDelivered(ctx, w.ID, w.Round, w.Driver, sessionID))
-	setSession(w.Driver, true)
-	check(w.Driver, true)
-	setSession(w.Driver, false) // A fresh runtime can return the same raw ID.
-	check(w.Driver, false)
-	testutil.NoError(t, s.MarkWorkerContextHintDelivered(ctx, w.ID, w.Round, w.Driver, sessionID))
-	setSession(protocol.AgentCodex, true)
-	check(protocol.AgentCodex, false)
-}
+	wA, initial := addReviewer("a", 1)
+	wB, _ := addReviewer("b", 1)
 
-func TestBoardCursorsPreventDuplicateWakeup(t *testing.T) {
-	ctx := t.Context()
-	s := openTestStore(t)
-	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Cursor test", "Verify unread and unprocessed cursors")
-
-	posts := []protocol.BoardPost{
-		{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostBrief, Recipients: []string{"fixer"}, Body: "Fix the bug"},
-		{TaskID: task.ID, AuthorID: "fixer", Kind: protocol.PostSubmitVerify, Recipients: []string{"verifier"}, RefSHA: "deadbeef", Body: "Ready"},
-		{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{protocol.MemberAll}, Body: "Heads up"},
-	}
-	for i, p := range posts {
-		got, err := s.AppendBoardPost(ctx, p)
-		if err != nil || got.Seq != int64(i+1) {
-			t.Fatalf("post %d: got %+v (%v)", i+1, got, err)
-		}
+	// Peer-to-peer message in isolated round is rejected.
+	if _, err := s.AppendRoundPost(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "a", Kind: protocol.PostProgress, Recipients: []string{"b"}, Body: "secret",
+	}, task.Round); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for peer post in isolated round, got %v", err)
 	}
 
-	// Fixer sees #1 (addressed) and #3 (@all), not #2 (self-authored).
-	addressed, err := s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer")
-	if err != nil || len(addressed) != 2 || addressed[0].Seq != 1 || addressed[1].Seq != 3 {
-		t.Fatalf("expected seqs [1, 3], got %+v (%v)", addressed, err)
+	// A submits report to lead; B cannot see it even by explicit seq.
+	postA, _, err := s.AppendDelivery(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "a", Kind: protocol.PostSubmit, Recipients: []string{protocol.MemberLead}, Body: "report A",
+	}, protocol.Delivery{AssignmentSeq: initial.Seq, AssignmentType: protocol.AssignmentReview, AuthorID: wA.ID, AuthorName: wA.Name, VersionKind: protocol.VersionReport, Summary: "report A"}, 0)
+	testutil.NoError(t, err, "post A")
+
+	seenByB, err := s.VisibleBoard(ctx, task.ID, BoardQuery{Viewer: wB.ID, Seqs: []int64{postA.Seq}})
+	testutil.NoError(t, err, "VisibleBoard B")
+	if len(seenByB) != 0 {
+		t.Fatalf("isolated worker B leaked A's post: %+v", seenByB)
+	}
+	seenByA, err := s.VisibleBoard(ctx, task.ID, BoardQuery{Viewer: wA.ID})
+	testutil.NoError(t, err, "VisibleBoard A")
+	if len(seenByA) != 2 || seenByA[0].Seq != initial.Seq || seenByA[1].Seq != postA.Seq {
+		t.Fatalf("worker A should see its own post, got %+v", seenByA)
+	}
+	seenByLead, err := s.VisibleBoard(ctx, task.ID, BoardQuery{Viewer: protocol.MemberLead})
+	testutil.NoError(t, err, "VisibleBoard lead")
+	if len(seenByLead) != 3 {
+		t.Fatalf("lead should see all posts, got %+v", seenByLead)
 	}
 
-	// MarkRead leaves unprocessed untouched.
-	cur, err := s.MarkRead(ctx, task.ID, "fixer", 3)
-	if err != nil || cur.LastReadSeq != 3 || cur.LastProcessedSeq != 0 {
-		t.Fatalf("unexpected cursor after MarkRead: %+v (%v)", cur, err)
+	// Complete and reopen into round 2 (shared by default); round 2 same-name worker "b" still cannot see round 1 isolated postA.
+	_, _, err = s.CompleteTask(ctx, protocol.BoardPost{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted, Body: "done", Metadata: map[string]any{"interrupted": true, "reason": "start a new review"}}, nil)
+	testutil.NoError(t, err, "CompleteTask")
+	reopened, err := s.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{Reason: "round 2"})
+	testutil.NoError(t, err, "ReopenTask")
+	if reopened.Round != 2 || reopened.Isolated {
+		t.Fatalf("expected round 2 shared task, got %+v", reopened)
 	}
-	if unread, err := s.ListUnreadPosts(ctx, task.ID, "fixer"); err != nil || len(unread) != 0 {
-		t.Fatalf("expected 0 unread, got %d (%v)", len(unread), err)
-	}
-	if addressed, err = s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer"); err != nil || len(addressed) != 2 {
-		t.Fatalf("expected 2 unprocessed before MarkProcessed, got %d (%v)", len(addressed), err)
-	}
-
-	// MarkProcessed is monotonic and clears pending wakeups.
-	cur, err = s.MarkProcessed(ctx, task.ID, "fixer", 3)
-	if err != nil || cur.LastProcessedSeq != 3 || cur.LastReadSeq != 3 {
-		t.Fatalf("unexpected cursor after MarkProcessed(3): %+v (%v)", cur, err)
-	}
-	if curBack, err := s.MarkProcessed(ctx, task.ID, "fixer", 1); err != nil || curBack.LastProcessedSeq != 3 {
-		t.Fatalf("cursor must never regress, got %+v (%v)", curBack, err)
-	}
-	if addressed, err = s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer"); err != nil || len(addressed) != 0 {
-		t.Fatalf("expected 0 unprocessed, got %d (%v)", len(addressed), err)
-	}
-
-	// New post #4 wakes fixer with ONLY #4.
-	p4, err := s.AppendBoardPost(ctx, protocol.BoardPost{
-		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerifyFail, Recipients: []string{"@fixer"}, RefSHA: "deadbeef", Body: "Extra newline",
-	})
-	if err != nil || p4.Seq != 4 {
-		t.Fatalf("expected seq=4, got %+v (%v)", p4, err)
-	}
-	if addressed, err = s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer"); err != nil || len(addressed) != 1 || addressed[0].Seq != 4 {
-		t.Fatalf("expected only seq=4, got %+v (%v)", addressed, err)
+	wB2, _ := addReviewer("b", 2)
+	seenByB2, err := s.VisibleBoard(ctx, task.ID, BoardQuery{Viewer: wB2.ID, Seqs: []int64{postA.Seq}})
+	testutil.NoError(t, err, "VisibleBoard B2")
+	if len(seenByB2) != 0 {
+		t.Fatalf("round 2 worker B2 leaked round 1 private post: %+v", seenByB2)
 	}
 }
 
-func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
-	ctx := t.Context()
+func TestConcurrentBoardAppendsProduceGaplessSequences(t *testing.T) {
+	ctx := context.Background()
 	s := openTestStore(t)
 	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Perm audit", "Check permission audit lifecycle")
-	worker := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
+	task := createTestTask(t, ctx, s, ws.ID, "Concurrent", "Check seqs")
 
-	if _, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
-		TaskID: task.ID, WorkerID: worker.ID, ToolName: "shell", CommandOrPath: "go test ./...", Decision: protocol.DecisionAllow,
-	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument when resolved permission lacks decided_by, got %v", err)
-	}
-
-	autoPerm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
-		TaskID: task.ID, WorkerID: worker.ID, ToolName: "shell", CommandOrPath: "go test ./...",
-		RawParams: json.RawMessage(`{"command":"go test ./..."}`), MatchedRule: "baseline:local-test",
-		Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByPolicyAuto,
-	})
-	if err != nil || autoPerm.ResolvedAt == nil {
-		t.Fatalf("auto permission = %+v (%v)", autoPerm, err)
-	}
-
-	pendingPerm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
-		TaskID: task.ID, WorkerID: worker.ID, ToolName: "shell", CommandOrPath: "git push origin feature",
-		RawParams: json.RawMessage(`{"command":"git push origin feature"}`), MatchedRule: "baseline:git-push", Decision: protocol.DecisionPending,
-	})
-	if err != nil || pendingPerm.ResolvedAt != nil {
-		t.Fatalf("pending permission = %+v (%v)", pendingPerm, err)
-	}
-	if list, err := s.ListPermissionRequests(ctx, task.ID, protocol.DecisionPending); err != nil || len(list) != 1 || list[0].ID != pendingPerm.ID {
-		t.Fatalf("expected 1 pending permission, got %+v (%v)", list, err)
-	}
-
-	resolved, err := s.ResolvePermissionRequest(ctx, pendingPerm.ID, protocol.DecisionAllow, protocol.DecidedByLeadDelegated, "approved by lead")
-	if err != nil || resolved.Decision != protocol.DecisionAllow || resolved.DecidedBy != protocol.DecidedByLeadDelegated || resolved.ResolvedAt == nil {
-		t.Fatalf("unexpected resolved record: %+v (%v)", resolved, err)
-	}
-	if _, err := s.ResolvePermissionRequest(ctx, pendingPerm.ID, protocol.DecisionDeny, protocol.DecidedByUser, "too late"); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("expected ErrConflict on double resolve, got %v", err)
-	}
-	if all, err := s.ListPermissionRequests(ctx, task.ID, ""); err != nil || len(all) != 2 {
-		t.Fatalf("expected 2 audit records total, got %d (%v)", len(all), err)
-	}
-}
-
-func TestConcurrentBoardAppendsAndPermissionResolutions(t *testing.T) {
-	ctx := t.Context()
-	s := openTestStore(t)
-	ws := createTestWorkspace(t, ctx, s)
-	taskA := createTestTask(t, ctx, s, ws.ID, "Task A", "Concurrent writers")
-	taskB := createTestTask(t, ctx, s, ws.ID, "Task B", "Independent seq space")
-	workerA := createTestWorker(t, ctx, s, taskA.ID, "w1", protocol.RoleFixer)
-
-	const writers, postsPerWriter = 8, 10
+	const n = 20
 	var wg sync.WaitGroup
-	errCh := make(chan error, writers*postsPerWriter*2)
-	for g := range writers {
+	errs := make(chan error, n)
+	for i := range n {
 		wg.Add(1)
-		go func(gid int) {
-			defer wg.Done()
-			taskID := taskA.ID
-			if gid%2 == 1 {
-				taskID = taskB.ID
-			}
-			for i := range postsPerWriter {
-				p, err := s.AppendBoardPost(ctx, protocol.BoardPost{
-					TaskID: taskID, AuthorID: fmt.Sprintf("worker-%d", gid), Kind: protocol.PostProgress,
-					Recipients: []string{protocol.MemberLead}, Body: fmt.Sprintf("msg %d-%d", gid, i),
-				})
-				if err != nil {
-					errCh <- err
-					return
-				}
-				if _, err := s.MarkRead(ctx, taskID, protocol.MemberLead, p.Seq); err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}(g)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-
-	for _, tid := range []string{taskA.ID, taskB.ID} {
-		posts, err := s.ListBoardPosts(ctx, tid, 0, 0)
-		testutil.NoError(t, err)
-		if len(posts) != 40 {
-			t.Fatalf("task %s: expected 40 posts, got %d", tid, len(posts))
-		}
-		for i, p := range posts {
-			if p.Seq != int64(i+1) {
-				t.Fatalf("task %s: expected contiguous seq %d, got %d", tid, i+1, p.Seq)
-			}
-		}
-		if cur, err := s.GetMemberCursor(ctx, tid, protocol.MemberLead); err != nil || cur.LastReadSeq != 40 {
-			t.Fatalf("task %s: expected lead last_read_seq=40, got %+v (%v)", tid, cur, err)
-		}
-	}
-
-	perm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
-		TaskID: taskA.ID, WorkerID: workerA.ID, ToolName: "shell", CommandOrPath: "git push origin feat", Decision: protocol.DecisionPending,
-	})
-	testutil.NoError(t, err)
-
-	var winners, conflicts int32
-	const racers = 8
-	var rwg sync.WaitGroup
-	for i := range racers {
-		rwg.Add(1)
 		go func(idx int) {
-			defer rwg.Done()
-			by := protocol.DecidedByUser
-			if idx%2 == 0 {
-				by = protocol.DecidedByLeadDelegated
-			}
-			_, err := s.ResolvePermissionRequest(ctx, perm.ID, protocol.DecisionAllow, by, "race")
-			if err == nil {
-				atomic.AddInt32(&winners, 1)
-			} else if protocol.IsCode(err, protocol.ErrConflict) {
-				atomic.AddInt32(&conflicts, 1)
-			} else {
-				t.Errorf("unexpected error in resolve race: %v", err)
+			defer wg.Done()
+			_, err := s.AppendRoundPost(ctx, protocol.BoardPost{
+				TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: fmt.Sprintf("msg %d", idx),
+			}, task.Round)
+			if err != nil {
+				errs <- err
 			}
 		}(i)
 	}
-	rwg.Wait()
-	if winners != 1 || conflicts != racers-1 {
-		t.Fatalf("expected 1 winner and %d conflicts, got winners=%d conflicts=%d", racers-1, winners, conflicts)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent AppendRoundPost failed: %v", err)
 	}
-}
-
-func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
-	ctx := t.Context()
-	s := openTestStore(t)
-	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Store v4", "v4 invariants")
-
-	for _, reserved := range []string{"lead", "LEAD", "all", "user", "monitor", "verifiers", "fixers", "generals"} {
-		if _, err := s.CreateWorker(ctx, protocol.Worker{
-			TaskID: task.ID, Name: reserved, Role: protocol.RoleGeneral, ProfileID: "self", Driver: protocol.AgentAntigravity,
-		}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-			t.Fatalf("expected ErrInvalidArgument for reserved name %q, got %v", reserved, err)
+	posts, err := s.VisibleBoard(ctx, task.ID, BoardQuery{})
+	testutil.NoError(t, err, "VisibleBoard")
+	if len(posts) != n {
+		t.Fatalf("expected %d posts, got %d", n, len(posts))
+	}
+	for i, p := range posts {
+		if p.Seq != int64(i+1) {
+			t.Fatalf("expected seq %d, got %d", i+1, p.Seq)
 		}
-	}
-	wFixer := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
-	wVerifier := createTestWorker(t, ctx, s, task.ID, "verifier", protocol.RoleVerifier)
-	if wFixer.LastActivityAt != nil || wVerifier.LastActivityAt != nil {
-		t.Fatalf("expected nil initial LastActivityAt")
-	}
-
-	actAt := time.Date(2026, 11, 23, 12, 30, 0, 123456000, time.UTC)
-	testutil.NoError(t, s.UpdateWorkerLastActivity(ctx, wFixer.ID, actAt))
-	if err := s.UpdateWorkerLastActivity(ctx, "wrk_missing", actAt); !protocol.IsCode(err, protocol.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound, got %v", err)
-	}
-	if err := s.UpdateWorkerLastActivity(ctx, "", actAt); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument, got %v", err)
-	}
-	if got, err := s.GetWorkerByName(ctx, task.ID, "fixer"); err != nil || got.LastActivityAt == nil || !got.LastActivityAt.Equal(actAt) {
-		t.Fatalf("expected LastActivityAt=%v, got %+v (%v)", actAt, got, err)
-	}
-
-	_, err := s.MarkRead(ctx, task.ID, "verifier", 2)
-	testutil.NoError(t, err)
-	_, err = s.MarkProcessed(ctx, task.ID, "fixer", 3)
-	testutil.NoError(t, err)
-	cursors, err := s.ListMemberCursors(ctx, task.ID)
-	if err != nil || len(cursors) != 2 || cursors[0].MemberID != "fixer" || cursors[0].LastProcessedSeq != 3 ||
-		cursors[1].MemberID != "verifier" || cursors[1].LastReadSeq != 2 || cursors[1].LastProcessedSeq != 0 {
-		t.Fatalf("unexpected ListMemberCursors: %+v (%v)", cursors, err)
-	}
-
-	for i := 1; i <= 4; i++ {
-		_, err := s.AppendBoardPost(ctx, protocol.BoardPost{
-			TaskID: task.ID, AuthorID: "fixer", Kind: protocol.PostProgress, Body: fmt.Sprintf("post-%d", i),
-		})
-		testutil.NoError(t, err)
-	}
-	for _, invalid := range [][]int64{nil, {}, {1, 0}, {-3}} {
-		if _, err := s.ListBoardPostsBySeqs(ctx, task.ID, invalid); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-			t.Fatalf("expected ErrInvalidArgument for seqs=%v, got %v", invalid, err)
-		}
-	}
-	bySeqs, err := s.ListBoardPostsBySeqs(ctx, task.ID, []int64{4, 1, 4, 99, 2})
-	if err != nil || len(bySeqs) != 3 || bySeqs[0].Seq != 1 || bySeqs[1].Seq != 2 || bySeqs[2].Seq != 4 {
-		t.Fatalf("expected seqs [1, 2, 4], got %+v (%v)", bySeqs, err)
-	}
-}
-
-func TestReopenTaskAllowsSameWorkerNameAcrossRounds(t *testing.T) {
-	ctx := t.Context()
-	s := openTestStore(t)
-	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Round 1", "goal 1")
-	w1 := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
-	testutil.NoError(t, s.UpdateTaskStatus(ctx, task.ID, protocol.TaskCompleted))
-
-	reopened, err := s.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{Goal: "goal 2"})
-	if err != nil || reopened.Status != protocol.TaskActive || reopened.Round != 2 || reopened.Goal != "goal 2" {
-		t.Fatalf("reopened task = %+v (%v)", reopened, err)
-	}
-	w2 := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
-	if w2.Round != 2 || w2.ID == w1.ID {
-		t.Fatalf("expected new round-2 fixer, got %+v", w2)
-	}
-	if _, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: task.ID, Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Driver: protocol.AgentCodex,
-	}); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("expected ErrConflict for duplicate same-round name, got %v", err)
-	}
-	if byName, err := s.GetWorkerByName(ctx, task.ID, "fixer"); err != nil || byName.ID != w2.ID {
-		t.Fatalf("expected latest-round worker %s, got %+v (%v)", w2.ID, byName, err)
 	}
 }

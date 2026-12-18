@@ -111,7 +111,7 @@ async function runContextE2E(dir, prompt, model, tools, call) {
   const miss = JSON.parse(await call(toolName, { query: "TestContextFixtureDoesNotExist" }));
   record("context", { search, expanded, miss });
   await waitFor("deliver");
-  const submission = JSON.parse(await call("worker_submit_verify", {
+  const submission = JSON.parse(await call("worker_submit", {
     summary: "Checked the synthetic test ordering", sample_paths: ["README.md"],
   }));
   record("submission", submission);

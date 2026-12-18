@@ -1,6 +1,5 @@
 // Package client implements a thin Go stdlib Unix domain socket client for
-// swarxd covering all REST endpoints, SSE event streaming, PTY frame
-// attachment, and daemon lazy-start with socket-ready polling.
+// swarxd covering REST endpoints, SSE event streaming, and daemon lazy-start.
 package client
 
 import (
@@ -24,8 +23,11 @@ import (
 )
 
 const (
+	HeaderContextSource = "X-Swarx-Context-Source"
 	// EnvSocketPath overrides the default Unix socket path for swarxd.
 	EnvSocketPath = "SWARX_SOCKET"
+	// EnvStateDir selects the state directory and its default daemon socket.
+	EnvStateDir = "SWARX_STATE_DIR"
 	// EnvWorkerToken provides the worker bearer token for restricted worker calls.
 	EnvWorkerToken = "SWARX_WORKER_TOKEN"
 
@@ -33,9 +35,6 @@ const (
 	HeaderWorkerToken = "X-Swarx-Worker-Token"
 	// HeaderWorkerID identifies the worker making a scoped daemon request.
 	HeaderWorkerID = "X-Swarx-Worker-ID"
-
-	// UpgradeProtocolPTY is the HTTP Upgrade protocol name for PTY NDJSON streams.
-	UpgradeProtocolPTY = "swarx-pty"
 
 	defaultDialTimeout    = 5 * time.Second
 	defaultRequestTimeout = 30 * time.Second
@@ -49,14 +48,14 @@ type StartDaemonFunc func(ctx context.Context, socketPath string) error
 
 // Options configures a Client connecting to swarxd over a Unix socket.
 type Options struct {
-	// LeadSource identifies one foreground caller across its CLI/MCP requests.
-	LeadSource string
+	// ContextSource identifies the foreground session for opt-in evidence sharing only.
+	ContextSource string
 	// SocketPath overrides DefaultSocketPath() when non-empty.
 	SocketPath string
 	// DisableAutoStart disables lazy-starting swarxd when the socket is
 	// unreachable. By default auto-start is enabled.
 	DisableAutoStart bool
-	// StartTimeout bounds how long EnsureDaemon waits for /v1/health after
+	// StartTimeout bounds how long EnsureDaemon waits for /v2/health after
 	// spawning swarxd. Defaults to 5s.
 	StartTimeout time.Duration
 	// RequestTimeout is applied to normal RPC calls when the caller's context
@@ -78,7 +77,7 @@ type Options struct {
 
 // Client is a thin Unix domain socket client for swarxd.
 type Client struct {
-	leadSource     string
+	contextSource  string
 	socketPath     string
 	autoStart      bool
 	startTimeout   time.Duration
@@ -94,17 +93,26 @@ type Client struct {
 	startMu    sync.Mutex
 }
 
-// DefaultSocketPath returns SWARX_SOCKET if set, otherwise
-// ~/.local/state/swarx/swarxd.sock.
-func DefaultSocketPath() string {
-	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
-		return v
+// DefaultStateDir returns SWARX_STATE_DIR if set, otherwise
+// ~/.local/state/swarx.
+func DefaultStateDir() string {
+	if v := strings.TrimSpace(os.Getenv(EnvStateDir)); v != "" {
+		return filepath.Clean(v)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "swarxd.sock")
+		return filepath.Join(os.TempDir(), "swarx")
 	}
-	return filepath.Join(home, ".local", "state", "swarx", "swarxd.sock")
+	return filepath.Join(home, ".local", "state", "swarx")
+}
+
+// DefaultSocketPath is shared by the CLI, MCP and daemon. An explicit
+// socket takes precedence over the socket in the selected state directory.
+func DefaultSocketPath() string {
+	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
+		return filepath.Clean(v)
+	}
+	return filepath.Join(DefaultStateDir(), "swarxd.sock")
 }
 
 // New constructs a Client with the given options.
@@ -139,12 +147,8 @@ func New(opts Options) *Client {
 		ResponseHeaderTimeout: 0, // Allow long-polling Wait and SSE streams.
 	}
 
-	source := strings.TrimSpace(opts.LeadSource)
-	if source == "" {
-		source = fmt.Sprintf("process:%d", os.Getpid())
-	}
 	return &Client{
-		leadSource:     source,
+		contextSource:  opts.ContextSource,
 		socketPath:     socketPath,
 		autoStart:      !opts.DisableAutoStart,
 		startTimeout:   startTimeout,
@@ -183,7 +187,14 @@ func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 	if err := c.doJSONWithTimeout(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &resp, false); err != nil {
 		return nil, err
 	}
+	if resp.APIVersion != protocol.APIVersion {
+		return nil, incompatibleDaemon()
+	}
 	return &resp, nil
+}
+
+func incompatibleDaemon() error {
+	return protocol.Errorf(protocol.ErrConflict, "swarxd protocol mismatch: need API v%d. Restart the updated daemon after active sessions finish", protocol.APIVersion)
 }
 
 // --- Profiles ---
@@ -231,28 +242,12 @@ func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protoc
 
 // CreateTask creates a new swarm task in a workspace.
 func (c *Client) CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error) {
-	if req.ReuseTaskID != "" {
-		if err := c.requireLeadOwnership(ctx); err != nil {
-			return nil, err
-		}
-	}
 	return requestJSON[protocol.CreateTaskResponse](ctx, c, http.MethodPost, protocol.PathTasks, nil, req)
-}
-
-// GetPolicyDefaults returns the effective default approval and merge settings
-// for workspacePath resolved from repo -> global -> baseline.
-func (c *Client) GetPolicyDefaults(ctx context.Context, workspacePath string) (*protocol.PolicyDefaultsResponse, error) {
-	return requestJSON[protocol.PolicyDefaultsResponse](ctx, c, http.MethodGet, protocol.PathPolicyDefaults, queryValues("workspace_path", strings.TrimSpace(workspacePath)), nil)
 }
 
 // GetTask fetches the aggregated TaskSnapshot for a task.
 func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error) {
 	return requestResource[protocol.TaskSnapshot](ctx, c, taskResource, http.MethodGet, taskID, nil)
-}
-
-// TaskView issues a local read-only link scoped to a single task.
-func (c *Client) TaskView(ctx context.Context, taskID string) (*protocol.TaskView, error) {
-	return requestResource[protocol.TaskView](ctx, c, taskResource, http.MethodPost, taskID, nil, "view")
 }
 
 // RenameTask updates a task's display title.
@@ -263,13 +258,7 @@ func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protoco
 // ReopenTask transitions a completed task back into active state for a new
 // collaboration round and returns the updated snapshot.
 func (c *Client) ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (*protocol.TaskSnapshot, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if err := c.requireLeadOwnership(ctx); err != nil {
-		return nil, err
-	}
-	return requestJSON[protocol.TaskSnapshot](ctx, c, http.MethodPost, taskResource.path(taskID, "reopen"), nil, req)
+	return requestResource[protocol.TaskSnapshot](ctx, c, taskResource, http.MethodPost, taskID, req, "reopen")
 }
 
 // CompleteTask marks a task completed after lead final review.
@@ -277,7 +266,7 @@ func (c *Client) CompleteTask(ctx context.Context, taskID string, req protocol.C
 	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPost, taskID, req, "complete")
 }
 
-// CancelTask cancels a task and optionally discards unmerged worktrees.
+// CancelTask cancels the task and preserves its worktrees.
 func (c *Client) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (*protocol.Task, error) {
 	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPost, taskID, req, "cancel")
 }
@@ -286,41 +275,7 @@ func (c *Client) CancelTask(ctx context.Context, taskID string, req protocol.Can
 
 // SpawnWorker spawns a background worker on a task using an allowlisted profile.
 func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if req.InitialAssignment != "" {
-		if err := c.requireHealth(ctx, func(h protocol.HealthResponse) error {
-			if !h.InitialAssignmentSupported {
-				return protocol.NewError(protocol.ErrConflict, "restart the updated swarxd before scheduling work at startup")
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	// Older daemons ignore unrecognized JSON fields and would start the default model.
-	if req.ForegroundModel != "" {
-		if err := c.requireHealth(ctx, func(health protocol.HealthResponse) error {
-			supported := health.ForegroundModelForAllDrivers
-			if !supported && health.ForegroundModelSupported {
-				// Daemons predating multi-driver inheritance accept the field but
-				// only apply it to synthesized Codex workers.
-				snapshot, err := c.GetTask(ctx, taskID)
-				if err != nil {
-					return err
-				}
-				supported = snapshot.Task.LeadAgent == protocol.AgentCodex || snapshot.Task.LeadAgent == "codex-acp"
-			}
-			if !supported {
-				return protocol.NewError(protocol.ErrConflict, "the running swarxd cannot inherit the foreground model; restart it with the updated swarx after its active sessions finish")
-			}
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return requestJSON[protocol.SpawnWorkerResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "workers"), nil, req)
+	return requestResource[protocol.SpawnWorkerResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "workers")
 }
 
 // StopWorker stops a running or waiting worker.
@@ -348,7 +303,7 @@ func (c *Client) workerAction(ctx context.Context, taskID, workerID, action stri
 	return requestJSON[protocol.WorkerActionResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "workers", workerID, action), nil, req)
 }
 
-// --- Board, Inbox, Verification, Clarifications & Wait ---
+// --- Board, Verification, Clarifications & Wait ---
 
 // ListBoardOptions filters board posts returned by ListBoard.
 type ListBoardOptions struct {
@@ -356,7 +311,6 @@ type ListBoardOptions struct {
 	Limit    int
 	MemberID string
 	Seqs     []int64
-	Thread   string
 }
 
 // ListBoard returns ordered append-only board posts for a task.
@@ -364,18 +318,19 @@ func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOpt
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	if opts.Thread != "" {
-		if err := requireID("thread", opts.Thread); err != nil {
-			return nil, err
-		}
-		if err := c.requireThreads(ctx); err != nil {
-			return nil, err
-		}
+	if opts.SinceSeq < 0 || opts.Limit < 0 {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "since_seq and limit must be non-negative")
 	}
 	var seqs string
 	if len(opts.Seqs) > 0 {
+		if opts.SinceSeq != 0 || opts.Limit != 0 {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "seqs cannot be combined with since_seq or limit")
+		}
 		parts := make([]string, len(opts.Seqs))
 		for i, seq := range opts.Seqs {
+			if seq <= 0 {
+				return nil, protocol.NewError(protocol.ErrInvalidArgument, "seqs must contain positive integers")
+			}
 			parts[i] = strconv.FormatInt(seq, 10)
 		}
 		seqs = strings.Join(parts, ",")
@@ -385,83 +340,35 @@ func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOpt
 		"limit", posInt64(int64(opts.Limit)),
 		"member_id", opts.MemberID,
 		"seqs", seqs,
-		"thread", opts.Thread,
 	)
 	return requestJSON[protocol.ListBoardResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "board"), q, nil)
 }
 
 // PostMessage appends a new message to a task's board.
 func (c *Client) PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if req.Thread != "" || req.Content != "" || req.Evidence != "" || len(req.Cites) > 0 {
-		if req.Thread != "" {
-			if err := requireID("thread", req.Thread); err != nil {
-				return nil, err
-			}
-		}
-		if err := c.requireThreads(ctx); err != nil {
-			return nil, err
-		}
-	}
-	if req.Kind == protocol.PostAssignment || req.Kind == protocol.PostReviewPass || req.Kind == protocol.PostReviewFail ||
-		req.AssignmentType != "" || req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
-		review := req.AssignmentType == protocol.AssignmentReview || req.AssignmentSeq != 0 || req.ReviewSeq != 0 || req.Result != ""
-		if err := c.requireAssignmentWorkflow(ctx, review); err != nil {
-			return nil, err
-		}
-	}
-	return requestJSON[protocol.PostMessageResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "board"), nil, req)
+	return requestResource[protocol.PostMessageResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "board")
 }
 
-// Thread lists or updates the task's communication threads.
-func (c *Client) Thread(ctx context.Context, taskID string, req protocol.ThreadRequest) (*protocol.ThreadResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if err := c.requireThreads(ctx); err != nil {
-		return nil, err
-	}
-	return requestJSON[protocol.ThreadResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "threads"), nil, req)
+// Submit delivers work against an assignment without staging or committing files.
+func (c *Client) Submit(ctx context.Context, taskID string, req protocol.SubmitRequest) (*protocol.SubmitResponse, error) {
+	return requestResource[protocol.SubmitResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "submit")
 }
 
-// Inbox fetches unread/actionable posts, pending permissions, and waiting merges
-// for a member (defaults to "lead" when memberID is empty).
-func (c *Client) Inbox(ctx context.Context, taskID, memberID string) (*protocol.InboxResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	return requestJSON[protocol.InboxResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "inbox"), queryValues("member_id", memberID), nil)
-}
-
-// Reply answers a worker's clarification question and resumes the worker.
-func (c *Client) Reply(ctx context.Context, taskID string, req protocol.ReplyRequest) (*protocol.PostMessageResponse, error) {
-	return requestResource[protocol.PostMessageResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "reply")
-}
-
-// SubmitVerify commits a worker's worktree branch, anchors HEAD SHA, and
-// notifies verifier(s).
-func (c *Client) SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (*protocol.SubmitVerifyResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
+// Verdict judges one delivery or a named group of deliveries.
+func (c *Client) Verdict(ctx context.Context, taskID string, req protocol.VerdictRequest) (*protocol.VerdictResponse, error) {
 	if req.AssignmentSeq != 0 {
-		if err := c.requireAssignmentWorkflow(ctx, false); err != nil {
-			return nil, err
+		if req.AssignmentSeq < 0 || req.DeliverySeq != 0 || len(req.DeliverySeqs) > 0 || req.Result != protocol.VerdictDiscard {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "assignment_seq is only for discarding an unsubmitted candidate")
+		}
+	} else if (req.DeliverySeq == 0) == (len(req.DeliverySeqs) == 0) || req.DeliverySeq < 0 {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide delivery_seq or delivery_seqs")
+	}
+	for _, seq := range req.DeliverySeqs {
+		if seq <= 0 {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "delivery_seqs must be positive")
 		}
 	}
-	return requestJSON[protocol.SubmitVerifyResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "submit-verify"), nil, req)
-}
-
-// IntegrationSnapshot records the workspace state the verifier is about to test.
-func (c *Client) IntegrationSnapshot(ctx context.Context, taskID string, req protocol.IntegrationSnapshotRequest) (*protocol.PostMessageResponse, error) {
-	return requestResource[protocol.PostMessageResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "integration-snapshot")
-}
-
-// ReportVerify records a verifier's pass/fail report against a submission or an integration snapshot.
-func (c *Client) ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error) {
-	return requestResource[protocol.ReportVerifyResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "report-verify")
+	return requestResource[protocol.VerdictResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "verdict")
 }
 
 // AskLead raises a design/requirements clarification question from a worker.
@@ -491,50 +398,14 @@ func (c *Client) Wait(ctx context.Context, taskID string, req protocol.WaitReque
 	return &resp, nil
 }
 
-// --- Permissions, Approval Mode, Merge & Diff ---
-
-// ListPermissions returns permission requests (optionally only pending ones)
-// for a task.
-func (c *Client) ListPermissions(ctx context.Context, taskID string, pendingOnly bool) (*protocol.ListPermissionsResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	return requestJSON[protocol.ListPermissionsResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "permissions"), queryValues("pending_only", boolFlag(pendingOnly)), nil)
-}
-
-// ApprovePermission resolves a pending permission request.
-func (c *Client) ApprovePermission(ctx context.Context, taskID, permID string, req protocol.ApprovePermissionRequest) (*protocol.ApprovePermissionResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if err := requireID("permission_id", permID); err != nil {
-		return nil, err
-	}
-	path := taskResource.path(taskID, "permissions", permID, "approve")
-	return requestJSON[protocol.ApprovePermissionResponse](ctx, c, http.MethodPost, path, nil, req)
-}
-
-// SetApprovalMode dynamically toggles a task's lead_approval_mode.
-func (c *Client) SetApprovalMode(ctx context.Context, taskID string, req protocol.SetApprovalModeRequest) (*protocol.SetApprovalModeResponse, error) {
-	return requestResource[protocol.SetApprovalModeResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "approval-mode")
-}
-
-// SetLeadMergeAuthorization updates whether the foreground lead is authorized
-// to merge verified worktree branches for a task.
-func (c *Client) SetLeadMergeAuthorization(ctx context.Context, taskID string, allow bool) (*protocol.Task, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	req := struct {
-		AllowLeadMerge bool `json:"allow_lead_merge"`
-	}{
-		AllowLeadMerge: allow,
-	}
-	return requestJSON[protocol.Task](ctx, c, http.MethodPost, taskResource.path(taskID, "merge-authorization"), nil, req)
-}
-
 // Merge merges a verified worktree branch into the main branch/workspace.
 func (c *Client) Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error) {
+	if !req.UserAuthorized {
+		return nil, protocol.NewError(protocol.ErrMergeNotAuthorized, "merge requires explicit user authorization")
+	}
+	if strings.TrimSpace(req.ExpectedSHA) == "" || strings.TrimSpace(req.TargetBranch) == "" || (strings.TrimSpace(req.WorkerID) == "" && strings.TrimSpace(req.WorkerName) == "") {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "merge requires a worker, expected_sha and target_branch")
+	}
 	return requestResource[protocol.MergeResponse](ctx, c, taskResource, http.MethodPost, taskID, req, "merge")
 }
 
@@ -586,7 +457,8 @@ func (c *Client) doJSONWithContext(ctx context.Context, method, path string, que
 		}
 	}
 
-	resp, err := c.sendRequest(ctx, method, path, query, payload, allowAutoStart)
+	_, contextControl := reqBody.(protocol.ContextControlRequest)
+	resp, err := c.sendRequest(ctx, method, path, query, payload, allowAutoStart, contextControl)
 	if err != nil {
 		return err
 	}
@@ -610,7 +482,7 @@ func (c *Client) doJSONWithContext(ctx context.Context, method, path string, que
 	return nil
 }
 
-func (c *Client) sendRequest(ctx context.Context, method, path string, query url.Values, payload []byte, allowAutoStart bool) (*http.Response, error) {
+func (c *Client) sendRequest(ctx context.Context, method, path string, query url.Values, payload []byte, allowAutoStart, contextControl bool) (*http.Response, error) {
 	return withAutoStart(ctx, c, allowAutoStart, func() (*http.Response, error) {
 		var bodyReader io.Reader
 		if payload != nil {
@@ -625,6 +497,9 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, query url
 		}
 		req.Header.Set("Accept", "application/json")
 		c.applyAuthHeaders(req)
+		if contextControl && c.contextSource != "" {
+			req.Header.Set(HeaderContextSource, c.contextSource)
+		}
 		return c.httpClient.Do(req)
 	})
 }
@@ -651,9 +526,6 @@ func withAutoStart[T any](ctx context.Context, c *Client, allowAutoStart bool, a
 
 func (c *Client) applyAuthHeaders(req *http.Request) {
 	h := req.Header
-	if c.workerToken == "" && c.workerID == "" {
-		h.Set(protocol.HeaderLeadSource, c.leadSource)
-	}
 	if c.workerToken != "" {
 		h.Set(HeaderWorkerToken, c.workerToken)
 		h.Set("Authorization", "Bearer "+c.workerToken)
@@ -675,13 +547,6 @@ func queryValues(kv ...string) url.Values {
 		q.Set(kv[i], kv[i+1])
 	}
 	return q
-}
-
-func boolFlag(b bool) string {
-	if b {
-		return "true"
-	}
-	return ""
 }
 
 func posInt64(v int64) string {
@@ -741,6 +606,9 @@ func decodeHTTPError(status int, body []byte) error {
 	if len(body) > 0 && json.Unmarshal(body, &direct) == nil && direct.Code != "" {
 		return &direct
 	}
+	if status == http.StatusNotFound && (len(body) == 0 || strings.TrimSpace(string(body)) == "404 page not found") {
+		return incompatibleDaemon()
+	}
 	msg := strings.TrimSpace(string(body))
 	if msg == "" {
 		msg = http.StatusText(status)
@@ -782,52 +650,4 @@ func classifyTransportError(ctx context.Context, err error, socketPath string) e
 		return protocol.WrapError(protocol.ErrDaemonUnavailable, fmt.Sprintf("swarxd unavailable at %s", socketPath), err).WithRetryable(true)
 	}
 	return protocol.WrapError(protocol.ErrDaemonUnavailable, "daemon transport error", err).WithRetryable(true)
-}
-
-func (c *Client) requireHealth(ctx context.Context, check func(protocol.HealthResponse) error) error {
-	var health protocol.HealthResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
-		return err
-	}
-	return check(health)
-}
-
-// Older daemons ignore new fields. Check before asking them to reuse a task
-// or launch a process whose safe start depends on comparing lead owners.
-func (c *Client) requireLeadOwnership(ctx context.Context) error {
-	return c.requireHealth(ctx, func(health protocol.HealthResponse) error {
-		if !health.LeadOwnershipSupported {
-			return protocol.NewError(protocol.ErrConflict, "running swarxd does not support strict task reuse or lead handoff; restart the updated daemon after active sessions finish")
-		}
-		return nil
-	})
-}
-
-// Older daemons can silently treat a review verdict as a chat message or
-// submit changes without linking the assignment. Check before writing.
-func (c *Client) requireAssignmentWorkflow(ctx context.Context, review bool) error {
-	return c.requireHealth(ctx, func(health protocol.HealthResponse) error {
-		if !health.AssignmentWorkflowSupported {
-			return protocol.NewError(protocol.ErrConflict, "running swarxd does not support structured assignments; restart the updated daemon after active sessions finish and retry")
-		}
-		if review && !health.ReviewCheckpointSupported {
-			return protocol.NewError(protocol.ErrConflict, "running swarxd cannot bind reviews to a version before work starts; restart the updated daemon after active sessions finish and retry")
-		}
-		return nil
-	})
-}
-
-// Older daemons ignore thread fields and filters, which could expose private posts.
-func (c *Client) requireThreads(ctx context.Context) error {
-	return c.requireHealth(ctx, func(health protocol.HealthResponse) error {
-		if !health.ThreadsSupported {
-			return protocol.NewError(protocol.ErrConflict, "running swarxd does not support communication threads. Restart the updated daemon after active sessions finish and retry")
-		}
-		return nil
-	})
-}
-
-// Takeover transfers the named task from the observed owner to this foreground caller.
-func (c *Client) Takeover(ctx context.Context, taskID, from string) (*protocol.Task, error) {
-	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPost, taskID, protocol.TakeoverRequest{ExpectedOwner: &from}, "takeover")
 }

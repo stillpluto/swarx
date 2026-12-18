@@ -103,9 +103,6 @@ func normalizeTask(task *protocol.Task) error {
 	if task.LeadProfile == "" {
 		task.LeadProfile = "self"
 	}
-	if err := defaultEnum(&task.LeadApprovalMode, protocol.DefaultApprovalMode, "lead_approval_mode"); err != nil {
-		return err
-	}
 	if err := defaultEnum(&task.Status, protocol.TaskActive, "task status"); err != nil {
 		return err
 	}
@@ -135,11 +132,11 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 	}
 	task.UpdatedAt = task.CreatedAt
 
-	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		task.ID, task.WorkspaceID, task.Title, task.Goal, encodeStringSlice(task.Conventions), encodeStringSlice(task.AllowedProfiles),
-		task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), task.AllowLeadMerge,
-		string(task.Status), task.Round, string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
-		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner)
+		task.LeadAgent, task.LeadProfile,
+		string(task.Status), task.Round, task.Isolated, string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
+		formatTime(task.CreatedAt), formatTime(task.UpdatedAt))
 	if err != nil {
 		return protocol.Task{}, err
 	}
@@ -147,8 +144,8 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 }
 
 const taskColumns = `id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
-       lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-       status, round, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner`
+       lead_agent, lead_profile,
+       status, round, isolated, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at`
 const taskSelect = "SELECT " + taskColumns + " FROM tasks"
 
 func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
@@ -184,13 +181,6 @@ func listTasks(ctx context.Context, db rowQuerier, filter TaskFilter) ([]protoco
 	return queryRows(ctx, db, scanTask, q, args...)
 }
 
-func (s *Store) UpdateTaskStatus(ctx context.Context, taskID string, status protocol.TaskStatus) error {
-	if !status.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid task status %q", status)
-	}
-	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", string(status), formatTime(time.Now().UTC()), taskID)
-}
-
 func requireTaskOpen(ctx context.Context, conn *sql.Conn, taskID string) error {
 	_, err := requireTaskOpenRound(ctx, conn, taskID)
 	return err
@@ -220,8 +210,7 @@ func taskStatusAndRound(ctx context.Context, conn *sql.Conn, taskID string) (pro
 
 // ReopenTask transitions a completed task back to active and increments its
 // collaboration round so new members with the same names do not collide with
-// prior-round audit records. If the task is already open, it returns the task
-// unchanged without bumping the round.
+// prior-round audit records. An open task must be continued in its existing round.
 func (s *Store) ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (protocol.Task, error) {
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		status, round, err := taskStatusAndRound(ctx, conn, taskID)
@@ -232,10 +221,14 @@ func (s *Store) ReopenTask(ctx context.Context, taskID string, req protocol.Reop
 			return protocol.Errorf(protocol.ErrConflict, "cannot reopen %s task %q", status, taskID)
 		}
 		if status != protocol.TaskCompleted {
-			return nil
+			return protocol.NewError(protocol.ErrConflict, "only a completed task can be reopened")
 		}
-		sets := []string{"status = ?", "round = ?", "updated_at = ?"}
-		args := []any{string(protocol.TaskActive), round + 1, formatTime(time.Now().UTC())}
+		isolated := false
+		if req.Isolated != nil {
+			isolated = *req.Isolated
+		}
+		sets := []string{"status = ?", "round = ?", "isolated = ?", "updated_at = ?"}
+		args := []any{string(protocol.TaskActive), round + 1, isolated, formatTime(time.Now().UTC())}
 		if title := strings.TrimSpace(req.Title); title != "" {
 			sets = append(sets, "title = ?")
 			args = append(args, title)
@@ -249,8 +242,10 @@ func (s *Store) ReopenTask(ctx context.Context, taskID string, req protocol.Reop
 			args = append(args, encodeStringSlice(req.Conventions))
 		}
 		args = append(args, taskID)
-		_, err = conn.ExecContext(ctx, "UPDATE tasks SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
-		return err
+		if _, err = conn.ExecContext(ctx, "UPDATE tasks SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...); err != nil {
+			return err
+		}
+		return recordReopen(ctx, conn, taskID, round+1, req.Reason)
 	})
 	if err != nil {
 		return protocol.Task{}, err
@@ -267,17 +262,6 @@ func (s *Store) UpdateTaskTitle(ctx context.Context, taskID, title string) error
 	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?", trimmed, formatTime(time.Now().UTC()), taskID)
 }
 
-func (s *Store) UpdateTaskApprovalMode(ctx context.Context, taskID string, mode protocol.ApprovalMode) error {
-	if !mode.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid lead_approval_mode %q", mode)
-	}
-	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET lead_approval_mode = ?, updated_at = ? WHERE id = ?", string(mode), formatTime(time.Now().UTC()), taskID)
-}
-
-func (s *Store) UpdateTaskAllowLeadMerge(ctx context.Context, taskID string, allow bool) error {
-	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET allow_lead_merge = ?, updated_at = ? WHERE id = ?", allow, formatTime(time.Now().UTC()), taskID)
-}
-
 // UpdateTaskLeadWaitSeq monotonically advances lead_wait_seq for a task.
 func (s *Store) UpdateTaskLeadWaitSeq(ctx context.Context, taskID string, seq int64) error {
 	if seq < 0 {
@@ -286,42 +270,9 @@ func (s *Store) UpdateTaskLeadWaitSeq(ctx context.Context, taskID string, seq in
 	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET lead_wait_seq = MAX(lead_wait_seq, ?) WHERE id = ?", seq, taskID)
 }
 
-// ChangeLeadOwner compares the owner's observed value inside the write transaction.
-// The empty value is the unclaimed state for GUI-created and pre-migration tasks.
-func (s *Store) ChangeLeadOwner(ctx context.Context, taskID, expected, next string) error {
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		if err := requireTaskOpen(ctx, conn, taskID); err != nil {
-			return err
-		}
-		res, err := conn.ExecContext(ctx, "UPDATE tasks SET lead_owner = ? WHERE id = ? AND lead_owner = ?", next, taskID, expected)
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n != 1 {
-			return protocol.Errorf(protocol.ErrConflict, "lead owner changed for %s; refresh status before taking over", taskID)
-		}
-		return nil
-	})
-}
-
-func (s *Store) AdvanceOwnedWait(ctx context.Context, taskID, owner string, seq int64) error {
-	res, err := s.db.ExecContext(ctx, "UPDATE tasks SET lead_wait_seq = MAX(lead_wait_seq, ?) WHERE id = ? AND lead_owner = ?", seq, taskID, owner)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n != 1 {
-		return protocol.Errorf(protocol.ErrConflict, "lead owner changed while waiting on %s", taskID)
-	}
-	return nil
-}
-
 // UpdateTaskOnReuse updates an existing placeholder or completed task in-place
-// while preserving its task ID and attached PTY session binding.
-func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task) (protocol.Task, error) {
+// while preserving its task ID.
+func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task, reopen bool) (protocol.Task, error) {
 	if err := normalizeTask(&task); err != nil {
 		return protocol.Task{}, err
 	}
@@ -339,22 +290,24 @@ func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task) (prot
 		if existingStatus.Terminal() {
 			return protocol.Errorf(protocol.ErrConflict, "task %q is already %s", task.ID, existingStatus)
 		}
+		if (existingStatus == protocol.TaskCompleted) != reopen || task.Round != existingRound {
+			return protocol.NewError(protocol.ErrConflict, "reuse requires an empty open task, or explicit reopen of a completed task")
+		}
 		nextRound := existingRound
 		query := `
 UPDATE tasks SET
 	workspace_id = ?, title = ?, goal = ?, conventions_json = ?, allowed_profiles_json = ?,
-	lead_agent = ?, lead_profile = ?, lead_approval_mode = ?, allow_lead_merge = ?,
-	status = ?, round = ?, active_worktree_mode = ?, rework_limit = ?, updated_at = ?, lead_owner = ?
+	lead_agent = ?, lead_profile = ?,
+	status = ?, round = ?, isolated = ?, active_worktree_mode = ?, rework_limit = ?, updated_at = ?
 WHERE id = ?`
 		if existingStatus == protocol.TaskCompleted {
 			var activeCount int
 			if err := conn.QueryRowContext(
 				ctx,
-				"SELECT COUNT(*) FROM workers WHERE task_id = ? AND status IN (?, ?, ?, ?)",
+				"SELECT COUNT(*) FROM workers WHERE task_id = ? AND status IN (?, ?, ?)",
 				task.ID,
 				string(protocol.WorkerStarting),
 				string(protocol.WorkerRunning),
-				string(protocol.WorkerWaitingPermission),
 				string(protocol.WorkerWaitingClarification),
 			).Scan(&activeCount); err != nil {
 				return err
@@ -364,22 +317,28 @@ WHERE id = ?`
 			}
 			nextRound = existingRound + 1
 		} else {
-			query += " AND NOT EXISTS (SELECT 1 FROM workers WHERE task_id = tasks.id)"
+			query += " AND NOT EXISTS (SELECT 1 FROM workers WHERE task_id = tasks.id) AND NOT EXISTS (SELECT 1 FROM board_posts WHERE task_id = tasks.id)"
 		}
 		result, err := conn.ExecContext(ctx, query,
 			task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
-			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), task.AllowLeadMerge,
-			string(task.Status), nextRound, string(task.ActiveWorktreeMode), task.ReworkLimit, formatTime(updatedAt), task.LeadOwner,
+			task.LeadAgent, task.LeadProfile,
+			string(task.Status), nextRound, task.Isolated, string(task.ActiveWorktreeMode), task.ReworkLimit, formatTime(updatedAt),
 			task.ID,
 		)
 		if err != nil {
 			return err
 		}
 		n, err := result.RowsAffected()
-		if err == nil && n == 0 {
-			return protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: task already has members", task.ID)
+		if err != nil {
+			return err
 		}
-		return err
+		if n == 0 {
+			return protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: task already has members or messages", task.ID)
+		}
+		if reopen {
+			return recordReopen(ctx, conn, task.ID, nextRound, task.Goal)
+		}
+		return nil
 	})
 	if err != nil {
 		return protocol.Task{}, err
@@ -392,8 +351,8 @@ func scanTask(sc scanner) (protocol.Task, error) {
 	var convRaw, allowRaw, createdRaw, updatedRaw string
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
-		&t.LeadAgent, &t.LeadProfile, &t.LeadApprovalMode, &t.AllowLeadMerge,
-		&t.Status, &t.Round, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner,
+		&t.LeadAgent, &t.LeadProfile,
+		&t.Status, &t.Round, &t.Isolated, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw,
 	); err != nil {
 		return protocol.Task{}, err
 	}
@@ -422,22 +381,24 @@ const workerColumns = `id, task_id, round, name, role, profile_id, driver, model
        worktree_requested, worktree_mode, worktree_scope, worktree_reason, task_root_git_kind, task_root_branch`
 const workerSelect = "SELECT " + workerColumns + " FROM workers"
 
-func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.Worker, error) {
+// CreateAssignedWorker makes a member visible together with its first numbered
+// assignment. If launch fails, retry can still deliver that exact instruction.
+func (s *Store) CreateAssignedWorker(ctx context.Context, w protocol.Worker, initial protocol.BoardPost, kind protocol.AssignmentType) (protocol.Worker, protocol.BoardPost, error) {
 	if err := requireNonEmpty(w.TaskID, "worker task_id is required"); err != nil {
-		return protocol.Worker{}, err
+		return protocol.Worker{}, protocol.BoardPost{}, err
 	}
 	w.Name = strings.TrimSpace(w.Name)
 	if w.Name == "" {
-		return protocol.Worker{}, protocol.NewError(protocol.ErrInvalidArgument, "worker name is required")
+		return protocol.Worker{}, protocol.BoardPost{}, protocol.NewError(protocol.ErrInvalidArgument, "worker name is required")
 	}
 	if protocol.IsReservedMemberName(w.Name) {
-		return protocol.Worker{}, protocol.Errorf(protocol.ErrInvalidArgument, "worker name %q is reserved", w.Name)
+		return protocol.Worker{}, protocol.BoardPost{}, protocol.Errorf(protocol.ErrInvalidArgument, "worker name %q is reserved", w.Name)
 	}
 	if err := defaultEnum(&w.Role, protocol.RoleGeneral, "worker role"); err != nil {
-		return protocol.Worker{}, err
+		return protocol.Worker{}, protocol.BoardPost{}, err
 	}
 	if err := defaultEnum(&w.Status, protocol.WorkerStarting, "worker status"); err != nil {
-		return protocol.Worker{}, err
+		return protocol.Worker{}, protocol.BoardPost{}, err
 	}
 	if w.ID == "" {
 		w.ID = generateID("wrk")
@@ -461,6 +422,8 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 		}
 		if w.Round <= 0 {
 			w.Round = taskRound
+		} else if w.Round != taskRound {
+			return protocol.NewError(protocol.ErrConflict, "task round changed while preparing worker")
 		}
 		_, err = conn.ExecContext(ctx, "INSERT INTO workers("+workerColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			w.ID, w.TaskID, w.Round, w.Name, string(w.Role), w.ProfileID, w.Driver, w.Model, w.Thinking, w.ForegroundModel, w.NativeSessionID,
@@ -471,12 +434,22 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 		if isSQLiteConstraint(err) && strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return protocol.Errorf(protocol.ErrConflict, "worker %q already exists in task %q round %d", w.Name, w.TaskID, w.Round)
 		}
+		if err != nil {
+			return err
+		}
+		a := protocol.Assignment{WorkerID: w.ID, WorkerName: w.Name, Type: kind, Body: initial.Body, VerifierID: w.AssignedVerifier}
+		inserted, _, err := appendAssignmentTx(ctx, conn, initial, a)
+		if err != nil {
+			return err
+		}
+		initial = inserted
+		_, err = conn.ExecContext(ctx, "INSERT INTO member_cursors(task_id,member_id,last_read_seq,last_processed_seq,updated_at) VALUES (?,?,?,?,?)", w.TaskID, w.ID, inserted.Seq-1, inserted.Seq-1, formatTime(inserted.CreatedAt))
 		return err
 	})
 	if err != nil {
-		return protocol.Worker{}, err
+		return protocol.Worker{}, protocol.BoardPost{}, err
 	}
-	return w, nil
+	return w, initial, nil
 }
 
 func (s *Store) GetWorker(ctx context.Context, id string) (protocol.Worker, error) {
@@ -485,7 +458,7 @@ func (s *Store) GetWorker(ctx context.Context, id string) (protocol.Worker, erro
 }
 
 func (s *Store) GetWorkerByName(ctx context.Context, taskID, name string) (protocol.Worker, error) {
-	row := s.db.QueryRowContext(ctx, workerSelect+" WHERE task_id = ? AND name = ? ORDER BY round DESC LIMIT 1", taskID, name)
+	row := s.db.QueryRowContext(ctx, workerSelect+" WHERE task_id = ? AND name = ? AND round=(SELECT round FROM tasks WHERE id=workers.task_id)", taskID, name)
 	return scanExisting(row, scanWorker, "worker", name)
 }
 
@@ -494,7 +467,7 @@ func (s *Store) ListWorkers(ctx context.Context, taskID string) ([]protocol.Work
 }
 
 func listWorkers(ctx context.Context, db rowQuerier, taskID string) ([]protocol.Worker, error) {
-	return queryRows(ctx, db, scanWorker, workerSelect+" WHERE task_id = ? ORDER BY round ASC, name ASC", taskID)
+	return queryRows(ctx, db, scanWorker, workerSelect+" WHERE task_id = ? AND round=(SELECT round FROM tasks WHERE id=workers.task_id) ORDER BY name ASC", taskID)
 }
 
 func (s *Store) UpdateWorkerStatus(ctx context.Context, workerID string, status protocol.WorkerStatus, lastError string) error {
@@ -508,6 +481,11 @@ func (s *Store) UpdateWorkerStatus(ctx context.Context, workerID string, status 
 		}
 		if err := requireTaskOpen(ctx, conn, taskID); err != nil {
 			return err
+		}
+		if status == protocol.WorkerStarting {
+			if err := checkWriterSlot(ctx, conn, workerID, false); err != nil {
+				return err
+			}
 		}
 		_, err := conn.ExecContext(ctx, "UPDATE workers SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
 			string(status), lastError, formatTime(time.Now().UTC()), workerID)
@@ -537,29 +515,6 @@ func (s *Store) WorkerContextHintDelivered(ctx context.Context, workerID string,
 func (s *Store) MarkWorkerContextHintDelivered(ctx context.Context, workerID string, round int, driver, sessionID string) error {
 	return s.execWrite(ctx, `UPDATE workers SET context_hint_delivered = 1 WHERE `+currentWorkerSession,
 		workerID, round, driver, sessionID)
-}
-
-// SetWorkerWorkspace records the prepared directory and its selection together.
-func (s *Store) SetWorkerWorkspace(ctx context.Context, worker protocol.Worker) error {
-	return s.execWorkerUpdate(ctx, worker.ID, `worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?,
-                   worktree_scope = ?, worktree_reason = ?, task_root_git_kind = ?, task_root_branch = ?`,
-		worker.WorktreePath, worker.BranchName, worker.BaseSHA, worker.HeadSHA,
-		worker.WorktreeScope, worker.WorktreeReason, worker.TaskRootGitKind, worker.TaskRootBranch,
-	)
-}
-
-// UpdateWorkerRound updates a worker's collaboration round when promoted into
-// a newly reopened round.
-func (s *Store) UpdateWorkerRound(ctx context.Context, workerID string, round int) error {
-	if round <= 0 {
-		return nil
-	}
-	// A native transcript can contain retrieved output. Do not replay it into
-	// a round that cannot read those observations through the worker API.
-	const hadEvidence = `EXISTS (SELECT 1 FROM context_observations o WHERE o.task_id = workers.task_id AND o.round = workers.round)`
-	return s.execWorkerUpdate(ctx, workerID, `round = ?,
-		native_session_id = CASE WHEN `+hadEvidence+` THEN '' ELSE native_session_id END,
-		context_hint_delivered = CASE WHEN `+hadEvidence+` THEN 0 ELSE context_hint_delivered END`, round)
 }
 
 // UpdateWorkerLastActivity persists the worker's latest observed runtime activity timestamp.
@@ -629,4 +584,65 @@ func unmarshalStringSlice(raw string) ([]string, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+func recordReopen(ctx context.Context, conn *sql.Conn, id string, round int, reason string) error {
+	// A lead may request a merge after completing the previous round.
+	// Its pause remains on that round's board, never in the new work list.
+	if _, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id=?", id); err != nil {
+		return err
+	}
+	_, err := insertBoardPostTx(ctx, conn, protocol.BoardPost{TaskID: id, Round: round, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskReopened, Body: strings.TrimSpace(fmt.Sprintf("Round %d opened. %s", round, reason))})
+	return err
+}
+
+// Process handles do not survive a daemon restart. Preserve deliveries and
+// blocked questions for explicit retry and reply.
+func (s *Store) StopOrphanedWorkers(ctx context.Context) error {
+	return s.execWrite(ctx, `UPDATE workers SET
+        last_error=CASE WHEN status='idle' THEN '' ELSE 'daemon restarted' END,status='stopped'
+        WHERE status IN ('idle','starting','running') AND EXISTS
+        (SELECT 1 FROM tasks WHERE tasks.id=workers.task_id AND tasks.round=workers.round
+            AND tasks.status IN ('active','waiting_merge','waiting_confirmation'))`)
+}
+
+func (s *Store) CancelTask(ctx context.Context, id, reason string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		round, err := requireTaskOpenRound(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		if _, err = conn.ExecContext(ctx, "UPDATE workers SET status='stopped',last_error=? WHERE task_id=? AND round=?", reason, id, round); err != nil {
+			return err
+		}
+		if _, err = conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id=?", id); err != nil {
+			return err
+		}
+		return execExisting(ctx, conn, "task", id, "UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", formatTime(time.Now().UTC()), id)
+	})
+}
+
+// A worker can become a writer after registration, or resume after another
+// writer has taken the shared checkout. Check all such transitions in the
+// transaction that reserves the slot. Explicit off permits sharing in Git.
+func checkWriterSlot(ctx context.Context, conn *sql.Conn, workerID string, addingWork bool) error {
+	var conflict bool
+	err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+        SELECT 1 FROM workers w
+        JOIN workers other ON other.task_id=w.task_id AND other.round=w.round AND other.id!=w.id
+        JOIN assignments a ON a.task_id=w.task_id AND a.round=w.round AND a.worker_id=other.id
+        WHERE w.id=? AND w.worktree_scope='shared' AND other.worktree_scope='shared'
+          AND (w.worktree_mode='auto' OR w.base_sha='')
+          AND other.status NOT IN ('failed','quota_exhausted','stopped')
+          AND a.type='implementation' AND a.status!='discard'
+          AND (? OR EXISTS(SELECT 1 FROM assignments mine WHERE mine.task_id=w.task_id
+             AND mine.round=w.round AND mine.worker_id=w.id AND mine.type='implementation' AND mine.status!='discard'))
+        )`, workerID, addingWork).Scan(&conflict)
+	if err != nil {
+		return err
+	}
+	if conflict {
+		return protocol.NewError(protocol.ErrConflict, "another writer is using this shared directory; stop it first or spawn an isolated worker")
+	}
+	return nil
 }

@@ -4,109 +4,94 @@ Use the section that matches the next decision. For CLI syntax, run `swarx <comm
 
 ## Task continuity
 
-Check the task ID, workspace, round, and `lead_owner` with `swarm_status` or `swarx status`. If several conversations share an MCP server without distinct session identities, use each conversation's foreground terminal with its host session ID or a distinct `SWARX_LEAD_SOURCE`.
+Check the task ID, workspace and round with `swarm_status` or `swarx status`. Any foreground session can inspect and continue tasks.
 
 | Task state | Action |
 | --- | --- |
-| Open with workers | Continue the current round. Inspect existing assignments before adding work. |
-| Open without workers | Use `reuse_task_id` on `swarm_create_task` or `create --reuse-task` to update the task in place. |
-| Completed | Use `swarm_reopen` or `swarx reopen` to start a new round. Restore any isolation rules before dispatch. |
+| Open with workers | Continue the active round. Inspect existing assignments before adding work. |
+| Empty open task | Use `reuse_task_id` on `swarm_create` or `create --reuse-task-id ID` with the updated title and goal. |
+| Completed | Use `swarm_create` with `reuse_task_id` and `reopen=true`, or `swarx reopen --task ID`. Set `isolated=true` / `--isolated` for an independent new round. |
 | Failed or cancelled | Create a new task. |
 
-Spawning, posting an ordinary message, or reusing a completed task can reopen it. Use read-only status and board queries for inspection. A retry can reopen a round only if it had no isolation or threads. A reused name identifies a new worker in the new round.
-
-For an ownership conflict, identify the current owner first. Transfer control only at the user's request, from the receiving session, using `swarx takeover --task <id> --from <lead_owner>`.
+A reused member name identifies a new worker in the new round. Old isolated posts remain private to their recorded audience. Resume or retry the current worker only while its round remains open.
 
 ## Profiles and models
 
-Model discovery can start local drivers. Restrict both discovery and dispatch to the user's authorized choices. An installed or signed-in client alone grants no permission.
+All five drivers (`agy`, `codex`, `claude`, `pi`, `opencode`) support synthesized `self` and direct model choices. Model discovery can start local drivers. Check the user's allowed services before querying models, including automatic discovery. With no project or task restrictions, discovery can query all eligible installed drivers. Use `swarx doctor --json` for installation checks before a scan.
 
 | Operation | MCP | CLI |
 | --- | --- | --- |
-| Discover profiles | `swarm_list_profiles` with `task_id` or workspace and lead | `profiles list` with `--task` or `--workspace` and `--lead-agent` |
+| Discover profiles and models | `swarm_list_profiles` with `task_id` or workspace and lead agent | `models` or `profiles list` with `--task` or `--workspace` and `--lead-agent` |
 | Limit discovery | `task_allowlist` | `--allow` |
 | Limit a new task | `allowed_profiles` | `create --allow-profile` |
 | Use a named profile | `swarm_spawn` with `profile_id` | `spawn --profile` |
 | Make a one-time selection | `agent`, `model`, optional `thinking` | `--agent`, `--model`, optional `--thinking` |
 
-Use exact IDs from the authorized catalog. Leave unspecified settings unchanged. For the generated `self` profile, obtain the active turn's model from the host or `swarx current-model --lead-agent <client>`. Supported CLI clients can resolve it with `--foreground-model current`. If a required choice cannot be verified, explain what is missing. Never print the environment, credentials, or raw session history.
+Project and task allowlists restrict both discovery and dispatch. A restricted preset with no explicit model grants use of its driver defaults. A pinned catalog choice requires the exact allowed model ID. For synthesized `self`, leave unspecified model and thinking settings at the driver's defaults. If the active model is required, obtain its exact ID from the host or `swarx current-model --lead-agent agy` or `--lead-agent codex`, or pass `--foreground-model current` in those supported clients. Never print environment secrets, credentials, or raw history.
 
-For a new pair, `swarm_team` takes a `goal`, a `profile` for the first worker (default `self`), and a `reviewer` for the second (default the first profile). The CLI uses `swarx team` with `--agent` for the lead and `--profile` and `--reviewer` for the workers. Preview with `dry_run=true` or `--dry-run`. If setup must precede dispatch, create the task and spawn workers separately.
-
-Change persistent settings only when requested. `swarx profiles set` replaces the named profile and defaults to global scope. For project changes, use `--scope repo` and preserve existing fields the user wants to keep. Use `swarx profiles allow` to narrow project access. Validate with `swarx profiles validate --allow <profile>` and confirm the effective selection. Refresh a specific catalog with `swarx models --allow <profile> --refresh`.
-
-## Task views
-
-Honor explicit browser or disabled settings. If the host has a visible preview tool, request `view=panel` on team launch, task creation, or explicit reopen. The CLI flag is `--view panel`. Otherwise omit the option and let Swarx choose.
-
-Read `view` from the result or `data.view` from CLI JSON. For `target=panel`, immediately open that response's `view.url` beside the conversation. In Codex, use `open_in_codex` with `placement=right`, `target.type=browser`, and `target.url` set to that URL. If the preview fails, use `swarx view --task <id> --view browser` in the same environment.
-
-For `link`, relay the warning and link to the user. For `app`, `browser`, `existing`, or an absent view, take no further display action. Keep local URLs out of worker messages. A display failure leaves the task intact.
+`swarm_team` takes a `goal`, `profile` for the first member (default `self`) and optional `reviewer` for the second. The CLI uses `swarx team --agent codex --profile PROFILE --reviewer PROFILE "goal"`, or any supported driver. Preview with `dry_run=true` or `--dry-run`. Preview checks local configuration and paths. Launch confirms model availability and authentication.
 
 ## Assignments and submissions
 
-Set file ownership and the expected deliverable in each brief. For a new formal assignment, use `swarm_assign` or `swarx assign` with one available current-round `member`, an `assignment_type`, and a `body` that states the acceptance criteria. Serialize formal implementation assignments in the same workspace. Keep the original assignment for rework.
+| Workspace mode | Meaning |
+| --- | --- |
+| `auto` (default) | First writer shares the current checkout; concurrent subsequent writers get isolated worktrees. |
+| `on` | Dedicated Git worktree and branch. In an isolated candidate comparison, every candidate starts from the same pinned base SHA. |
+| `off` | Shared directory; useful for one writer paired with a verifier. |
+
+Read-only review members can use the shared directory without a writer slot. A non-Git directory cannot be isolated into branches. Serialize its write assignments.
+
+`swarm_spawn` persists a numbered initial assignment. Use `initial_assignment=review` for independent investigations and `implementation` for edits. Register any paired verifier first and pass its name in `verifier` when spawning the writer. Use `swarm_post` with `kind=assignment`, `assignment_type`, one worker in `to`, and an acceptance brief for subsequent work.
 
 | Work issued | Required response |
 | --- | --- |
-| Ordinary brief | Report findings on the board. For changes, use `worker_submit_verify` and **omit** `assignment_seq`. |
-| Implementation assignment | Use `worker_submit_verify` with the original assignment's board sequence as `assignment_seq` on every submission. |
-| Review assignment | Inspect the recorded workspace version. Use `worker_post` with `assignment_seq`, `result` (`pass` or `fail`), and supporting evidence in `body`. On recheck, keep the assignment number and set `review_seq` to the new notice's sequence. |
+| Investigation or independent review | `worker_submit` with `assignment_seq` and findings, checks and supporting evidence. |
+| Implementation | `worker_submit` with `assignment_seq` and summary; include relevant test commands and sample paths. For rework, keep the original assignment number and submit again to obtain a new delivery number. |
+| Paired verification | `worker_verdict` with the exact `delivery_seq` tested, `result=pass` or `result=fail` and evidence. For failure, include failed tests and reproduction steps. Retry must retain the original pending delivery. |
 
-For coordination, use `recipients` or `post --to` to notify current workers or role groups directly. Text mentions have no routing effect. Without recipients, matching thread subscriptions can still notify readers.
+Use `to` or `post --to` for explicit wakeups. Text mentions are ordinary text. A progress post with no recipient is a board note. Answer a numbered clarification using `swarm_post(kind=reply, reply_to_seq=..., body=...)` or `swarx post --task ID --kind reply --reply-to-seq NUMBER --body "answer"`.
 
 ## Independent reviews
 
-For independent first judgments, call `swarm_thread` with `action=isolate` or `swarx thread isolate` before the first spawn. Give workers equivalent source material. Check their actual worktrees and starting revisions separately. Shared files and prior sessions can reveal another reviewer's conclusions.
+Create the round with `isolated=true` (CLI `create --isolated`). Give independent workers equivalent source material and use `initial_assignment=review`. Unpaired reports go to the lead. The isolated board exposes a worker's own messages, assignments, lead responses, paired deliveries and relevant verdicts. Shared files and prior content outside the board can still affect independence.
 
-If reviewers need a named thread, have them wait until you can create it with current worker IDs. Choose `star` for lead-to-worker communication, `peer` for a pair, `mesh` for a group, `pipeline` for ordered delivery, or `custom` for explicit writers and readers.
+To discuss first-round findings, close the review and explicitly reopen the task. Forward the selected points through a new lead post or assignment without copying other draft reports. For competing implementations use `worktree=on` for each, review their diffs and checks, accept one and discard others by delivery number. Discard resolves the task's delivery status while preserving every candidate.
 
-- `immediate` shares each post as it arrives.
-- `barrier` freezes each writer's first post and releases copies when all have responded. With `share=evidence`, only the dedicated `evidence` field is released. Use a new thread and `cites` for revised judgments.
-- `late_fusion` keeps each submission visible only to its author and the lead.
+## Authorization and merges
 
-Specify subscribers for notifications. Use `audit` to distinguish delivery, reading, and citation. Investigate missing submissions before using `advance` with a reason to release an incomplete barrier. Use `close` to end the exchange. In an isolated round, only explicitly paired verifiers receive submissions. Unpaired submissions go to the lead.
+Authorization follows the original conversation. Ask the user only for unresolved permissions or decisions. The local drivers answer routine permission callbacks synchronously. Damage-prevention guardrails are separate from the task's editing, Git and service scope. Workers cannot call foreground tools or make merge decisions.
 
-## Permissions and merges
+Follow the repository's commit rules. Submitting an isolated worktree checks a clean, existing commit beyond its baseline. It does not stage or commit files. For a comparison without commit permission, have each worker report the assignment number, changes and checks via `worker_post` with `to=["lead"]`. Inspect `swarx diff --task ID --worker NAME` and present the uncommitted drafts. For an unsubmitted candidate the user rejects, stop it if still active and use `action=discard` with its `assignment_seq` (CLI `verdict --assignment-seq NUMBER --result discard --summary "reason"`). This leaves the uncommitted work intact.
 
-Check new-task defaults with `swarx policy show` and the active task with `swarm_status`. Project settings override global defaults. Hard denials apply in every mode.
+For an explicit merge, check the requested target branch, latest passing delivery and exact verified SHA. The target checkout must be clean and the merge fast-forwardable.
 
-- In `always_allow` mode (the default), Swarx automatically approves delegable requests that would otherwise require confirmation.
-- In `lead_delegated` mode, use `swarm_approve` or `swarx approve --as-lead` only within the delegated scope.
-- For `manual` or `non_delegable` requests, explain the operation and impact. Give the user the task and request IDs so they can run `swarx approve --task <task> --id <request>` with `--allow` or `--deny`. Never act as the user or change the approval mode.
+```sh
+swarx merge --task ID --worker NAME --expected-sha SHA --target-branch main --user-authorized
+```
 
-Follow the host's permission process for local socket access. Driver sandbox permissions and task approvals apply separately. Codex sandbox expansion requires a user decision unless an effective global rule explicitly allows it. External MCP tools without a matching rule require user approval. Workers cannot call lead tools.
-
-Check the repository's commit policy before dispatching changes to isolated worktrees. Submitting from a worktree can create a commit. For a merge, confirm explicit authorization, `allow_lead_merge`, and a passing verdict on the exact branch tip before using `swarm_merge`. Preserve the branch and worktree if authorization is missing, the revision changes, or conflicts arise.
+The equivalent MCP operation is `swarm_manage(action=merge, worker_id=..., expected_sha=..., target_branch=..., user_authorized=true)`. The user needs to authorize this exact operation before setting the flag. If authorization, versions or branch ancestry fail, retain the branch and worktree. Obtain authorization and re-verify any updated commit. Passing or discarding a delivery does not authorize deleting its worktree, pushing it, or rewriting history.
 
 ## Monitoring and recovery
 
-Use `swarm_wait` or `swarx --json wait` when you need a worker event. Inspect `swarm_inbox` for pending requests and `swarm_board` with `seqs` for original posts. Board reads leave the lead cursor unchanged.
+Use `swarm_wait` or `swarx --json wait` to await a worker event. Omit `since_seq` to resume from the stored lead cursor. Read-only `swarm_status` returns assignments, deliveries, pending clarifications, merge pauses and the suggested next action. Use `swarm_board` with `seqs` to inspect original posts. Status and board reads do not advance the wait cursor.
 
 | Signal | Response |
 | --- | --- |
-| `board_message` or `ready_for_lead` | Check the author, revision, and pending assignments. Distinguish progress from a formal verdict. |
-| `clarification_requested` | Resolve routine details or ask the user, then reply to the original post sequence. |
-| `permission_requested` | Apply the [active approval policy](#permissions-and-merges). |
-| `heartbeat` or `monitor_ping` | Check status, inbox, and recent posts. Read-only findings may already be available. |
-| `rework_escalated` or `merge_conflict` | Preserve the submission, inspect the diff and failed checks, and identify the decision or correction needed. |
+| `board_message` or `ready_for_lead` | Find the numbered delivery and inspect the evidence. |
+| `clarification_requested` | Resolve the question or ask the user, then post a reply referencing the original question. |
+| `heartbeat` or `monitor_ping` | Inspect the current status and recent progress. |
+| `rework_escalated` or `merge_conflict` | Preserve the delivery, inspect the failed checks or diff, and decide on correction. |
 
-Use `swarm_worker` to stop an unneeded worker, retry a stopped or failed worker after resolving the cause, or switch profiles with `action=switch_profile` and `profile_id`. Respect any explicit model restriction. Switch only to an authorized fallback or a choice confirmed by the user.
+Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member operations. Retry after resolving the cause. Switch only to an authorized profile. To observe a single task in a browser, explicitly run `swarx view --task ID`. Otherwise use terminal status or board queries.
 
 ## Integration verification
 
-For shared workspaces, verification covers the whole workspace by default. Narrow it with `verify_paths` or repeated `--verify-path` only when the full input set, including dependencies, is known. Keep temporary artifacts in the verifier's evidence directory. Include deliverable tests in the submitted version.
+A shared Git delivery refers to the tree of the entire current directory, including staged, unstaged and unignored files. Keep test artifacts in the verifier's designated directory outside the checkout. Ignored untracked files and uncommitted changes inside submodules are outside the tree contract. Non-Git folders provide manual or test conclusions without automatic version checks.
 
-When several workers need a single combined verdict, collect the relevant `submit_verify` posts and designate an independent verifier in the shared workspace.
-
-1. Before testing, the verifier calls `worker_integration_snapshot` with `covered_submit_seqs`. Include any additional inputs in `verify_paths`. Git snapshots include the repository and declared paths. Other workspaces combine the submission scopes.
-2. Test in the returned `worktree_path`. Use `worker_report_verify` with `integration_snapshot_seq`, `result`, and `summary`. For failures, include `failed_tests` and `repro_steps`.
-3. After a formal `verify_pass`, complete normally. If inputs changed, take a fresh snapshot and rerun the checks. Uncovered submissions and isolated branches still need their own verdicts.
+To verify several shared deliveries together, gather their delivery numbers and post a review assignment addressed to the shared verifier with `covered_submits`. The service anchors the current Git tree at dispatch; the verifier tests that version and calls `worker_verdict` with the exact `review_assignment_seq`, `delivery_seqs`, the result, and evidence. Work that changes after verification or supersedes a covered delivery requires fresh acceptance.
 
 ## Completion
 
-Before closing, check for active or blocked workers, `pending_assignments`, and unresolved submissions. Compare the original submissions with subsequent verdicts. Follow any recheck notice for changed inputs. A dedicated verifier must resolve submissions routed to that verifier.
+Check all current assignments and required verdicts. An assigned verifier resolves its paired delivery with `worker_verdict`. An unpaired delivery goes to the lead, who verifies the work and uses `swarm_manage(action=accept, delivery_seq=..., summary=...)` or `swarx verdict --task ID --delivery-seq NUMBER --result pass --summary "evidence"`. Selectively discard candidates with `action=discard` or `--result discard`, citing the decision.
 
-For each pending submission routed to the lead, verify the actual work and supply its sequence in `accept_submits` with a `reason` on `swarm_complete`. The CLI accepts repeated `--accept-submit` with `--reason`. Check the declared inputs even if a later submission covers the entire workspace.
-
-Use `interrupt` with a reason only for a deliberate early stop. Report unresolved work to the user. Forced worktree cleanup is a separate decision.
+When the evidence satisfies the user’s goal and all required work is resolved, call `swarm_manage(action=complete, summary=...)` or `swarx complete --task ID --summary "result"`. Use `interrupt=true` with a reason only when the user deliberately ends unfinished work. Completion preserves the worktrees and verified results.

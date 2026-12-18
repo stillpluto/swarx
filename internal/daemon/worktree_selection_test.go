@@ -46,7 +46,7 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 		{"second", protocol.RoleFixer, "", protocol.WorktreeAuto, protocol.WorktreeIsolated, protocol.WorktreeReasonAutoOtherWriter},
 		{"shared", protocol.RoleFixer, protocol.WorktreeOff, protocol.WorktreeOff, protocol.WorktreeShared, protocol.WorktreeReasonModeOff},
 		{"independent", protocol.RoleVerifier, protocol.WorktreeOn, protocol.WorktreeOn, protocol.WorktreeIsolated, protocol.WorktreeReasonModeOn},
-		{"auto-review", protocol.RoleVerifier, protocol.WorktreeAuto, protocol.WorktreeAuto, protocol.WorktreeIsolated, protocol.WorktreeReasonAutoOtherWriter},
+		{"auto-review", protocol.RoleVerifier, protocol.WorktreeAuto, protocol.WorktreeAuto, protocol.WorktreeShared, protocol.WorktreeReasonAutoVerifier},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
@@ -131,45 +131,30 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 	}
 }
 
-func TestWorkerWorktreeSelectionRecordsNonGitFallback(t *testing.T) {
+func TestNonGitRejectsParallelWritersBeforeRegistration(t *testing.T) {
 	ctx := t.Context()
 	_, cli, dir := startTestDaemon(t, nil)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: dir, Title: "Plain directory", LeadAgent: protocol.AgentAntigravity,
 	})
 	testutil.NoError(t, err)
-	for _, name := range []string{"first", "second"} {
-		if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: name, ProfileID: "self"}); err != nil {
-			t.Fatal(err)
-		}
+	first, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "first", ProfileID: "self"})
+	testutil.NoError(t, err)
+	if first.Worker.WorktreeScope != protocol.WorktreeShared {
+		t.Fatal("first writer must share")
 	}
-	if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
-		Name: "isolated", ProfileID: "self", Worktree: protocol.WorktreeOn,
-	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("forcing isolation outside Git should fail: %v", err)
+	for _, mode := range []protocol.WorktreeMode{protocol.WorktreeOn, protocol.WorktreeAuto, protocol.WorktreeOff} {
+		if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self", Worktree: mode}); !protocol.IsCode(err, protocol.ErrInvalidArgument) && !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("unsafe writer admitted with mode %s: %v", mode, err)
+		}
 	}
 	snap, err := cli.GetTask(ctx, task.Task.ID)
 	testutil.NoError(t, err)
-	if len(snap.Workers) != 3 {
-		t.Fatalf("expected three worker records, got %+v", snap.Workers)
+	if len(snap.Workers) != 1 || len(snap.Assignments) != 1 {
+		t.Fatalf("failed preparations must leave no worker or assignment: %+v", snap)
 	}
-	for _, w := range snap.Workers {
-		switch w.Name {
-		case "first":
-			if w.WorktreeScope != protocol.WorktreeShared || w.WorktreeReason != protocol.WorktreeReasonAutoNoWriters {
-				t.Fatalf("first worker already selected shared mode: %+v", w)
-			}
-		case "second":
-			if w.WorktreeRequested != "" || w.WorktreeMode != protocol.WorktreeAuto || w.WorktreeScope != protocol.WorktreeShared ||
-				w.WorktreeReason != protocol.WorktreeReasonGitUnavailable || w.WorktreePath != dir ||
-				w.TaskRootGitKind != "" || w.TaskRootBranch != "" {
-				t.Fatalf("second worker should report fallback to the actual shared directory: %+v", w)
-			}
-		case "isolated":
-			if w.WorktreeRequested != protocol.WorktreeOn || w.WorktreeMode != protocol.WorktreeOn || w.WorktreeScope != "" ||
-				w.WorktreeReason != "" || w.WorktreePath != "" || w.Status != protocol.WorkerFailed || w.LastError == "" {
-				t.Fatalf("failed preparation should keep request and error without inventing a directory: %+v", w)
-			}
-		}
-	}
+	_, err = cli.StopWorker(ctx, task.Task.ID, first.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	_, err = cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self"})
+	testutil.NoError(t, err, "serial work remains available")
 }

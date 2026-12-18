@@ -1,9 +1,10 @@
 package swarm
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -11,392 +12,298 @@ import (
 	"github.com/stillpluto/swarx/internal/worktree"
 )
 
-func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
+// A delivery can name a reviewer when the initial assignment didn't. A
+// later combined review takes precedence for the submissions it covers.
+func pendingReviewers(assignments []protocol.Assignment, deliveries []protocol.Delivery) map[int64]string {
+	reviewers := make(map[int64]string)
+	for _, d := range deliveries {
+		if d.Status == protocol.DeliveryPending {
+			reviewers[d.Seq] = d.VerifierID
+		}
+	}
+	for _, a := range assignments {
+		if a.Status == protocol.DeliveryPending {
+			for _, seq := range a.CoveredSubmits {
+				reviewers[seq] = a.WorkerID
+			}
+		}
+	}
+	return reviewers
+}
+
+// Status and completion use the same priorities, without querying Git.
+func outstanding(workers []protocol.Worker, assignments []protocol.Assignment, reviewers map[int64]string) string {
+	roster := indexWorkers(workers)
+	var waiting string
+	for _, a := range assignments {
+		if a.Status == protocol.DeliveryFail {
+			return fmt.Sprintf("Check rework on assignment #%d by @%s.", a.Seq, a.WorkerName)
+		}
+		if a.Status != protocol.DeliveryPending {
+			continue
+		}
+		if a.LatestSubmit > 0 {
+			v := roster.byID[reviewers[a.LatestSubmit]]
+			if v == nil {
+				return fmt.Sprintf("Review delivery #%d from @%s and accept or discard it.", a.LatestSubmit, a.WorkerName)
+			}
+			if !workerStatusRoutable(v.Status) {
+				return fmt.Sprintf("Retry @%s to check delivery #%d.", v.Name, a.LatestSubmit)
+			}
+			waiting = fmt.Sprintf("Wait for @%s to check delivery #%d.", v.Name, a.LatestSubmit)
+			continue
+		}
+		if w := roster.byID[a.WorkerID]; w != nil && !workerStatusRoutable(w.Status) {
+			if w.Role == protocol.RoleVerifier && len(a.CoveredSubmits) == 0 {
+				// Prefer the queued submission over its standing instruction.
+				waiting = cmp.Or(waiting, fmt.Sprintf("Retry @%s or switch profile for assignment #%d.", w.Name, a.Seq))
+				continue
+			}
+			return fmt.Sprintf("Retry @%s or switch profile for assignment #%d.", w.Name, a.Seq)
+		}
+		waiting = cmp.Or(waiting, fmt.Sprintf("Wait for @%s to finish assignment #%d.", a.WorkerName, a.Seq))
+	}
+	if waiting != "" {
+		return waiting
+	}
+	for _, w := range workers {
+		if w.Status.Active() {
+			return fmt.Sprintf("Wait for @%s to finish the current turn.", w.Name)
+		}
+	}
+	return ""
+}
+
+func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
 	req.Reason = strings.TrimSpace(req.Reason)
-	if req.Interrupt || len(req.AcceptSubmits) > 0 {
-		if req.Reason == "" {
-			return protocol.Task{}, protocol.NewError(protocol.ErrInvalidArgument, "reason is required when accepting submissions or interrupting completion")
-		}
-	} else if req.Reason != "" {
-		return protocol.Task{}, protocol.NewError(protocol.ErrInvalidArgument, "reason requires accept_submits or interrupt")
+	if req.Interrupt != (req.Reason != "") {
+		return protocol.Task{}, protocol.NewError(protocol.ErrInvalidArgument, "interrupt and a non-empty reason must be provided together")
 	}
-	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
-	if err != nil {
-		return protocol.Task{}, err
+	t, ws, err := c.loadTaskWorkspace(ctx, id)
+	if err != nil || t.Status == protocol.TaskCompleted {
+		return t, err
 	}
-	if task.Status == protocol.TaskCompleted {
-		return task, nil
+	if t.Status.Terminal() {
+		return t, protocol.NewError(protocol.ErrConflict, "task is already closed")
 	}
-	posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
-	if err != nil {
-		return protocol.Task{}, err
-	}
-	integration := latestIntegrationReview(posts)
-	checkedAnchors, err := c.verifyCompletionAnchors(ctx, taskID, ws.RootPath, req, posts, integration)
-	if err != nil {
-		return protocol.Task{}, err
-	}
-	if !req.Interrupt && integration.Verdict.Kind == protocol.PostVerifyPass {
-		root, isGit, err := integrationWorkspaceRoot(ws.RootPath)
-		if err != nil {
-			return protocol.Task{}, err
-		}
-		if err := verifyIntegrationAnchor(ctx, root, isGit, integration.Snapshot); err != nil {
-			return protocol.Task{}, err
-		}
-	}
-	reviewIDs := latestReviewPasses(posts)
-	var checkedVersions map[int64]int64
+	var checked []protocol.Delivery
 	if !req.Interrupt {
-		checkedVersions, err = c.checkReviewsForCompletion(ctx, taskID, ws.RootPath, posts, req)
+		checked, err = c.store.ListDeliveries(ctx, id, t.Round)
 		if err != nil {
-			return protocol.Task{}, err
+			return t, err
+		}
+		if err := c.verifyPassed(ctx, ws, checked); err != nil {
+			return t, err
 		}
 	}
-
-	body := "Task completed"
-	if summary := strings.TrimSpace(req.Summary); summary != "" {
-		body += ": " + summary
+	body := strings.TrimSpace(req.Summary)
+	if body == "" {
+		body = "Task completed"
 	}
-	post, workers, err := c.store.CompleteTask(ctx, protocol.BoardPost{
-		TaskID: taskID, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted,
-		Recipients: []string{protocol.MemberAll}, Body: body,
-	}, func(post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost) error {
-		post.Body = body
-		post.Metadata = nil
-		current := reviewCheckpoints(posts)
-		for seq, checkpoint := range checkedVersions {
-			if current[seq].Seq != checkpoint {
-				return protocol.NewError(protocol.ErrConflict, "review version changed during completion; retry after rechecking the workspace")
-			}
-		}
-		if !req.Interrupt && !maps.Equal(reviewIDs, latestReviewPasses(posts)) {
-			return protocol.NewError(protocol.ErrConflict, "assignment reviews changed during completion; read the board and retry")
-		}
-		if !req.Interrupt && latestIntegrationReview(posts).Verdict.ID != integration.Verdict.ID {
-			return protocol.NewError(protocol.ErrConflict, "the integration verdict changed during completion; read the board and retry")
-		}
-		covering := completionWorkspaceAnchors(req, posts, workers, ws.RootPath, integration)
-		workersByID := indexWorkers(workers).byID
-		coverage := make(map[int64]int64)
-		if err := evaluateTaskCompletion(req, post, workers, posts, integration, pendingAssignments(posts), func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
-			before := checkedAnchors[sub.Seq]
-			anchor := covering[sub.Seq]
-			if !sameWorkerAnchor(before.submitter, worker) || before.coveringSeq != anchor.Seq {
-				return protocol.Errorf(protocol.ErrSHADrift, "worker @%s changed while checking submission #%d; read the board and retry", worker.Name, sub.Seq)
-			}
-			if anchor.Seq > 0 {
-				anchorW := workersByID[before.anchorWorker.ID]
-				if anchorW == nil || !sameWorkerAnchor(before.anchorWorker, *anchorW) {
-					return protocol.Errorf(protocol.ErrSHADrift, "workspace anchor #%d changed while checking submission #%d; read the board and retry", anchor.Seq, sub.Seq)
-				}
-				coverage[sub.Seq] = anchor.Seq
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if len(coverage) > 0 {
-			post.Metadata["accepted_submit_anchor_seqs"] = coverage
-		}
-		return nil
-	})
-	if err != nil {
-		return protocol.Task{}, err
+	p := protocol.BoardPost{TaskID: id, Round: t.Round, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted, Body: body}
+	if req.Interrupt {
+		p.Metadata = map[string]any{"interrupted": true, "reason": req.Reason}
 	}
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-
-	for _, w := range workers {
-		c.stopWorkerRunner(w.ID)
-		if w.Status.Active() || w.Status.Blocked() || w.Status == protocol.WorkerIdle {
-			w.Status = protocol.WorkerStopped
-			w.UpdatedAt = post.CreatedAt
-			c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, w)
-		}
-		if w.BranchName != "" {
-			handle := worktreeHandleFromWorker(w, ws.RootPath)
-			_ = c.worktree.Cleanup(ctx, ws.RootPath, handle, !req.CleanupForced, req.CleanupForced)
-		}
-		if !req.Interrupt && w.VerificationOutputDir != "" {
-			_ = worktree.CleanupVerificationOutput(ws.RootPath, w.VerificationOutputDir)
-		}
-	}
-	c.clearTaskTracking(taskID)
-	return c.publishTaskUpdated(ctx, taskID)
-}
-
-// Queue only reviews of the final candidate. Both the initial preflight and
-// the write transaction reject outstanding implementation work or bad accepts.
-func (c *Coordinator) checkReviewsForCompletion(ctx context.Context, taskID, workspace string, posts []protocol.BoardPost, req protocol.CompleteTaskRequest) (map[int64]int64, error) {
-	posts = currentRoundPosts(posts)
-	checkpoints := reviewCheckpoints(posts)
-	versions := make(map[int64]int64)
-	var root, ref string
-	var stale []string
-	for _, assignment := range posts {
-		if !isReviewAssignment(assignment) {
-			continue
-		}
-		if ref == "" {
-			var err error
-			root, ref, err = reviewWorkspaceAnchor(ctx, workspace)
-			if err != nil {
-				return nil, err
-			}
-		}
-		seq := assignment.Seq
-		checkpoint := checkpoints[seq]
-		versions[seq] = checkpoint.Seq
-		if checkpoint.RefSHA == ref && checkpoint.MetaString("worktree_path") == root {
-			continue
-		}
-		notification, err := c.enqueueReviewRecheck(ctx, taskID, seq, checkpoint.Seq, root, ref, func(workers []protocol.Worker, current []protocol.BoardPost) error {
-			return evaluateTaskCompletion(req, &protocol.BoardPost{}, workers, current, latestIntegrationReview(current), pendingImplementations(current), nil)
-		})
-		if err != nil {
-			return nil, err
-		}
-		stale = append(stale, notification)
-	}
-	if len(stale) > 0 {
-		return nil, protocol.NewError(protocol.ErrSHADrift, "reviewed workspace changed: "+strings.Join(stale, ", ")).WithDetails(map[string]any{"stale_reviews": stale, "actual_sha": ref})
-	}
-	return versions, nil
-}
-
-func pendingImplementations(posts []protocol.BoardPost) []protocol.BoardPost {
-	return slices.DeleteFunc(pendingAssignments(posts), isReviewAssignment)
-}
-
-// Verify Git before the completion transaction. The transaction rechecks the
-// current board and compares each verified worker's persisted worktree handle.
-func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoRoot string, req protocol.CompleteTaskRequest, posts []protocol.BoardPost, integration integrationReview) (map[int64]checkedCompletionAnchor, error) {
-	workers, err := c.store.ListWorkers(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	covering := completionWorkspaceAnchors(req, posts, workers, repoRoot, integration)
-	workersByID := indexWorkers(workers).byID
-	checked := make(map[int64]checkedCompletionAnchor, len(req.AcceptSubmits))
-	verified := make(map[int64]bool)
-	err = evaluateTaskCompletion(req, &protocol.BoardPost{}, workers, posts, integration, pendingImplementations(posts), func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
-		acceptedSeq := sub.Seq
-		check := checkedCompletionAnchor{submitter: worker}
-		if anchor := covering[sub.Seq]; anchor.Seq > 0 {
-			anchorW := workersByID[anchor.MetaString("author_worker_id")]
-			if anchorW == nil {
-				return protocol.Errorf(protocol.ErrConflict, "cannot find the worker for workspace anchor #%d", anchor.Seq)
-			}
-			worker = *anchorW
-			check.coveringSeq = anchor.Seq
-			check.anchorWorker = worker
-			sub.Seq, sub.RefSHA = anchor.Seq, anchor.RefSHA
-		}
-		if !verified[sub.Seq] {
-			handle, err := c.submissionVerificationHandle(ctx, worker, repoRoot, sub.Seq)
-			if err != nil {
-				return err
-			}
-			// A scoped shared delivery still has its own verifiable inputs
-			// when the worker's latest submission uses a different scope.
-			if !(handle.Shared && len(handle.VerifyPaths) > 0) && worker.HeadSHA != "" && worker.HeadSHA != sub.RefSHA {
-				return protocol.Errorf(protocol.ErrSHADrift, "submission #%d ref_sha %q does not match worker @%s head_sha %q", sub.Seq, sub.RefSHA, worker.Name, worker.HeadSHA)
-			}
-			if err := c.worktree.VerifyAnchor(ctx, repoRoot, handle, sub.RefSHA); err != nil {
-				return err
-			}
-			verified[sub.Seq] = true
-		}
-		checked[acceptedSeq] = check
-		return nil
-	})
-	return checked, err
-}
-
-type checkedCompletionAnchor struct {
-	submitter    protocol.Worker
-	anchorWorker protocol.Worker
-	coveringSeq  int64
-}
-
-// The latest accepted or verified full shared submission is the live anchor
-// for earlier explicitly accepted submissions in that same workspace.
-func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protocol.BoardPost, workers []protocol.Worker, root string, integration integrationReview) map[int64]protocol.BoardPost {
-	if len(req.AcceptSubmits) == 0 {
-		return nil
-	}
-	posts = currentRoundPosts(posts)
-	workersByID := indexWorkers(workers).byID
-	latest := make(map[string]protocol.BoardPost)
-	var covered map[int64]protocol.BoardPost
-	for _, post := range slices.Backward(posts) {
-		worker := workersByID[post.MetaString("author_worker_id")]
-		path := post.MetaString("worktree_path")
-		paths := post.MetaStrings("verify_paths")
-		if post.Kind != protocol.PostSubmitVerify || post.RefSHA == "" ||
-			worker == nil || !worktreeHandleFromWorker(*worker, root).Shared || !integrationWorkerUsesWorkspace(*worker, path) ||
-			post.MetaString("branch_name") != "" || (len(paths) > 0 && !slices.Equal(paths, []string{"."})) {
-			continue
-		}
-		if len(paths) == 0 && strings.HasPrefix(post.RefSHA, "scope:") {
-			continue // Older scoped deliveries may have recorded their paths only in the brief.
-		}
-		path = canonicalWorkspacePath(path)
-		newest := latest[path]
-		if newest.Seq == 0 {
-			if keyForSubmission(post).assignment > 0 {
-				latest[path] = post
-			}
-			continue
-		}
-		// A Git-wide patch anchor does not include Git-ignored paths
-		// captured by a whole-directory input anchor.
-		if !slices.Contains(req.AcceptSubmits, post.Seq) || !slices.Equal(paths, newest.MetaStrings("verify_paths")) {
-			continue
-		}
-		var newestID, newestName string
-		if nw := workersByID[newest.MetaString("author_worker_id")]; nw != nil {
-			newestID, newestName = nw.ID, nw.Name
-		}
-		verdict := latestSubmissionVerdict(posts, newest, newestID, newestName)
-		if slices.Contains(req.AcceptSubmits, newest.Seq) || verdict.Kind == protocol.PostVerifyPass ||
-			(!req.Interrupt && integration.resolves(unverifiedSubmit{Post: newest, Failed: verdict.Kind == protocol.PostVerifyFail, VerdictSeq: verdict.Seq})) {
-			if covered == nil {
-				covered = make(map[int64]protocol.BoardPost)
-			}
-			covered[post.Seq] = newest
-		}
-	}
-	return covered
-}
-
-func evaluateTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost, integration integrationReview, assignments []protocol.BoardPost, verifyAnchor func(protocol.CompletionSubmit, protocol.Worker) error) error {
-	var active []string
-	for _, w := range workers {
-		if w.Status.Active() || w.Status.Blocked() {
-			active = append(active, fmt.Sprintf("@%s (%s)", w.Name, w.Status))
-		}
-	}
-	accept := make(map[int64]bool, len(req.AcceptSubmits))
-	for _, seq := range req.AcceptSubmits {
-		if seq <= 0 || accept[seq] {
-			return protocol.Errorf(protocol.ErrInvalidArgument, "accept_submits must contain distinct positive board sequences, got #%d", seq)
-		}
-		accept[seq] = true
-	}
-
-	var accepted, pending []protocol.CompletionSubmit
-	acceptedWorkerIDs := make(map[int64]string)
-	var pendingLabels []string
-	for _, sub := range findReviewSubmits(posts, workers, true) {
-		if !req.Interrupt && integration.resolves(sub) {
-			continue
-		}
-		entry := protocol.CompletionSubmit{
-			Seq: sub.Post.Seq, Author: sub.AuthorName, RefSHA: sub.Post.RefSHA,
-			Verifier: sub.verifierName(), Failed: sub.Failed,
-			LeadCanAccept: sub.verifierName() == "" && !sub.Failed && hasDirectRecipient(sub.Post.Recipients, protocol.MemberLead),
-		}
-		if accept[entry.Seq] && entry.LeadCanAccept {
-			accepted = append(accepted, entry)
-			acceptedWorkerIDs[entry.Seq] = sub.AuthorID
-			delete(accept, entry.Seq)
-			continue
-		}
-		pending = append(pending, entry)
-		pendingLabels = append(pendingLabels, fmt.Sprintf("#%d @%s", entry.Seq, entry.Author))
-	}
-	for _, seq := range req.AcceptSubmits {
-		if accept[seq] {
-			return protocol.Errorf(protocol.ErrInvalidArgument, "#%d is not a pending submission routed to the lead without a dedicated verifier; read the current board before completing", seq)
-		}
-	}
-
-	if !req.Interrupt && (len(active) > 0 || len(pending) > 0 || len(assignments) > 0 || integration.Verdict.Kind == protocol.PostVerifyFail) {
-		var blockers []string
-		if len(active) > 0 {
-			blockers = append(blockers, "members still working or waiting: "+strings.Join(active, ", "))
-		}
-		if len(pending) > 0 {
-			blockers = append(blockers, "unresolved submissions: "+strings.Join(pendingLabels, ", "))
-		}
-		details := map[string]any{"active_workers": active, "pending_submissions": pending}
-		if len(assignments) > 0 {
-			blockers = append(blockers, "outstanding assignments: "+assignmentLabels(assignments)+". Submit the implementation or record a passing review for the indicated assignment")
-			details["pending_assignments"] = assignments
-		}
-		if integration.Verdict.Kind == protocol.PostVerifyFail {
-			blockers = append(blockers, fmt.Sprintf("integration verification failed in #%d; resolve the failure and run integration verification again", integration.Verdict.Seq))
-			details["integration_verify_post_seq"] = integration.Verdict.Seq
-		}
-		return protocol.NewError(protocol.ErrConflict, "cannot complete task: "+strings.Join(blockers, "; ")+". Wait for reports or read the listed submissions and record an explicit decision.").WithDetails(details)
-	}
-
-	idx := indexWorkers(workers)
-	for _, sub := range accepted {
-		if sub.RefSHA == "" || verifyAnchor == nil {
-			continue
-		}
-		var w *protocol.Worker
-		if workerID := acceptedWorkerIDs[sub.Seq]; workerID != "" {
-			w = idx.byID[workerID]
-		} else {
-			w = idx.byName[sub.Author]
-		}
-		if w == nil {
-			return protocol.Errorf(protocol.ErrConflict, "cannot find worker @%s for submission #%d", sub.Author, sub.Seq)
-		}
-		if err := verifyAnchor(sub, *w); err != nil {
-			return err
-		}
-	}
-
-	if len(accepted) > 0 || req.Interrupt {
-		post.Metadata = map[string]any{
-			"accepted_submissions":   accepted,
-			"interrupted":            req.Interrupt,
-			"active_workers":         active,
-			"unresolved_submissions": pending,
-			"reason":                 req.Reason,
-		}
-		if len(accepted) > 0 {
-			seqs := make([]int64, 0, len(accepted))
-			labels := make([]string, 0, len(accepted))
-			for _, entry := range accepted {
-				seqs = append(seqs, entry.Seq)
-				labels = append(labels, fmt.Sprintf("#%d @%s", entry.Seq, entry.Author))
-			}
-			post.Metadata["accepted_submit_seqs"] = seqs
-			post.Body += "\nLead accepted submissions " + strings.Join(labels, ", ") + "."
-		}
+	post, workers, err := c.store.CompleteTask(ctx, p, func(_ *protocol.BoardPost, round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error {
 		if req.Interrupt {
-			post.Body += "\nLead explicitly ended the task with interruption."
-			if len(assignments) > 0 {
-				post.Metadata["pending_assignments"] = assignments
-			}
-			for _, item := range []struct{ label, text string }{
-				{"Outstanding assignments", assignmentLabels(assignments)},
-				{"Members working or waiting", strings.Join(active, ", ")},
-				{"Unresolved submissions", strings.Join(pendingLabels, ", ")},
-			} {
-				if item.text != "" {
-					post.Body += "\n" + item.label + ": " + item.text
-				}
-			}
+			return nil
 		}
-		post.Body += "\nReason: " + req.Reason
+		if t.Round != round || !slices.Equal(checked, deliveries) {
+			return protocol.NewError(protocol.ErrConflict, "deliveries changed during completion; review the current round")
+		}
+		if reason := outstanding(workers, assignments, pendingReviewers(assignments, deliveries)); reason != "" {
+			return protocol.NewError(protocol.ErrConflict, reason)
+		}
+		return nil
+	})
+	if err != nil {
+		return t, err
 	}
-	if !req.Interrupt && integration.Verdict.Kind == protocol.PostVerifyPass {
-		if post.Metadata == nil {
-			post.Metadata = map[string]any{}
+	c.events.PublishStream(protocol.StreamBoardPosted, id, post)
+	return c.finishTask(ctx, id, workers)
+}
+
+func (c *Coordinator) verifyPassed(ctx context.Context, ws protocol.Workspace, deliveries []protocol.Delivery) error {
+	var shared string
+	for _, d := range deliveries {
+		if d.Status != protocol.DeliveryPass {
+			continue
 		}
-		coverage := metaSeqs(integration.Snapshot.Metadata, "covered_submit_seqs")
-		post.Metadata["integration_verify_post_seq"] = integration.Verdict.Seq
-		post.Metadata["covered_submit_seqs"] = coverage
-		if superseded := supersededCoveredSubmits(posts, coverage); len(superseded) > 0 {
-			post.Metadata["superseded_submit_seqs"] = superseded
+		switch d.VersionKind {
+		case protocol.VersionReport, protocol.VersionUnversioned:
+			continue
+		case protocol.VersionTree:
+			if shared != "" {
+				if shared != d.VerifiedRef {
+					return protocol.NewError(protocol.ErrSHADrift, "shared deliveries were checked on different trees; dispatch one combined review")
+				}
+				continue
+			}
+			shared = d.VerifiedRef
 		}
-		post.Body += fmt.Sprintf("\nShared workspace integration verified in #%d.", integration.Verdict.Seq)
+		h := WorktreeHandle{WorkerID: d.AuthorID, WorkerName: d.AuthorName, TaskID: d.TaskID, Path: d.WorktreePath, BranchName: d.BranchName, Shared: d.WorktreeScope == protocol.WorktreeShared}
+		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, h, d.VerifiedRef); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (c *Coordinator) CancelTask(ctx context.Context, id string, req protocol.CancelTaskRequest) (protocol.Task, error) {
+	workers, err := c.store.ListWorkers(ctx, id)
+	if err != nil {
+		return protocol.Task{}, err
+	}
+	if err := c.store.CancelTask(ctx, id, strings.TrimSpace(req.Reason)); err != nil {
+		return protocol.Task{}, err
+	}
+	return c.finishTask(ctx, id, workers)
+}
+
+func (c *Coordinator) finishTask(ctx context.Context, id string, workers []protocol.Worker) (protocol.Task, error) {
+	var errs []error
+	for _, w := range workers {
+		c.stopWorkerRunner(w.ID)
+		if w.VerificationOutputDir != "" {
+			if err := worktree.CleanupVerificationOutput(c.cfg.StateDir, w.WorktreePath, w.VerificationOutputDir); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	c.clearTaskMemory(id)
+	t, err := c.publishTaskUpdated(ctx, id)
+	return t, errors.Join(append(errs, err)...)
+}
+
+func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
+	var out protocol.MergeResponse
+	if !req.UserAuthorized {
+		return out, protocol.NewError(protocol.ErrMergeNotAuthorized, "confirm explicit user authorization for this target and version")
+	}
+	if strings.TrimSpace(req.ExpectedSHA) == "" || strings.TrimSpace(req.TargetBranch) == "" {
+		return out, protocol.NewError(protocol.ErrInvalidArgument, "expected_sha and target_branch are required")
+	}
+	c.mergeMu.Lock()
+	defer c.mergeMu.Unlock()
+	t, ws, err := c.loadTaskWorkspace(ctx, id)
+	if err != nil {
+		return out, err
+	}
+	if t.Status.Terminal() {
+		return out, protocol.NewError(protocol.ErrConflict, "cannot merge a cancelled or failed task")
+	}
+	w, err := c.resolveTargetWorker(ctx, id, req.WorkerID, req.WorkerName)
+	if err != nil {
+		return out, err
+	}
+	if w.WorkspaceScope() != protocol.WorktreeIsolated {
+		return out, protocol.NewError(protocol.ErrInvalidArgument, "only isolated branches can be merged")
+	}
+	if req.ExpectedSHA != w.VerifiedSHA || req.ExpectedSHA != w.HeadSHA {
+		return out, protocol.NewError(protocol.ErrSHADrift, "expected_sha must match the latest verified submission")
+	}
+	res, err := c.worktree.Merge(ctx, ws.RootPath, WorktreeMergeOptions{Handle: worktreeHandleFromWorker(w, ws.RootPath), ExpectedSHA: req.ExpectedSHA, TargetBranch: req.TargetBranch})
+	if err != nil {
+		return out, err
+	}
+	out = protocol.MergeResponse{Merged: res.Merged, BranchName: w.BranchName, MergedSHA: res.MergedSHA, Message: res.Message, ConflictedFiles: res.ConflictedFiles}
+	if res.Conflict != nil {
+		out.WaitingReason = res.Conflict.Reason
+	}
+	post, err := c.store.RecordMergeResult(ctx, w, res.Conflict)
+	if err != nil {
+		return out, err
+	}
+	if post.Seq > 0 {
+		if err := c.notifyBoardPost(ctx, post); err != nil {
+			return out, err
+		}
+	}
+	updated, err := c.publishTaskUpdated(ctx, id)
+	out.TaskStatus = updated.Status
+	return out, err
+}
+
+// In a blind round only an independent worktree or an explicitly assigned
+// submission can be inspected. Never fall back to the aggregate diff.
+func (c *Coordinator) DiffForMember(ctx context.Context, taskID, actor, workerID, workerName string) (protocol.DiffResponse, error) {
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
+	if err != nil {
+		return protocol.DiffResponse{}, err
+	}
+	if actor != "" && task.Isolated {
+		me, err := c.resolveTargetWorker(ctx, taskID, actor, "")
+		if err != nil {
+			return protocol.DiffResponse{}, err
+		}
+		if workerID == "" && workerName == "" {
+			workerID = me.ID
+		}
+		target, err := c.resolveTargetWorker(ctx, taskID, workerID, workerName)
+		if err != nil {
+			return protocol.DiffResponse{}, err
+		}
+		permitted := target.ID == me.ID && target.WorkspaceScope() == protocol.WorktreeIsolated
+		if !permitted && me.Role == protocol.RoleVerifier {
+			deliveries, err := c.store.ListDeliveries(ctx, taskID, task.Round)
+			if err != nil {
+				return protocol.DiffResponse{}, err
+			}
+			for _, d := range deliveries {
+				if d.AuthorID == target.ID && d.VerifierID == me.ID && d.Status == protocol.DeliveryPending {
+					permitted = true
+					break
+				}
+			}
+		}
+		if !permitted {
+			return protocol.DiffResponse{}, protocol.NewError(protocol.ErrForbidden, "independent review cannot inspect other work")
+		}
+	}
+	var workers []protocol.Worker
+	if workerID != "" || workerName != "" {
+		w, err := c.resolveTargetWorker(ctx, taskID, workerID, workerName)
+		if err != nil {
+			return protocol.DiffResponse{}, err
+		}
+		workers = []protocol.Worker{w}
+	} else {
+		workers, err = c.store.ListWorkers(ctx, taskID)
+		if err != nil {
+			return protocol.DiffResponse{}, err
+		}
+	}
+	var diffs []protocol.BranchDiff
+	if len(workers) == 0 {
+		d, err := c.worktree.Diff(ctx, ws.RootPath, WorktreeHandle{
+			TaskID: taskID,
+			Shared: true,
+			Path:   ws.RootPath,
+		})
+		if err != nil {
+			return protocol.DiffResponse{}, err
+		}
+		diffs = append(diffs, d)
+	} else {
+		seenShared := false
+		for _, w := range workers {
+			handle := worktreeHandleFromWorker(w, ws.RootPath)
+			if handle.Shared {
+				if seenShared {
+					continue
+				}
+				seenShared = true
+			}
+			d, err := c.worktree.Diff(ctx, ws.RootPath, handle)
+			if err != nil {
+				return protocol.DiffResponse{}, err
+			}
+			diffs = append(diffs, d)
+		}
+	}
+
+	return protocol.DiffResponse{
+		TaskID: taskID,
+		Diffs:  diffs,
+	}, nil
 }

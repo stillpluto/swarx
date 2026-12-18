@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +39,9 @@ func (a *invocation) parseTaskFlags(ctx context.Context, fs *flag.FlagSet, args 
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code, false
 	}
+	if fs.NArg() > 0 && a.name != "post" && (!allowPositional || *taskID != "" || fs.NArg() > 1) {
+		return a.failArg("unexpected positional argument %q", fs.Arg(0)), false
+	}
 	if allowPositional && *taskID == "" {
 		*taskID = fs.Arg(0)
 	}
@@ -53,18 +55,18 @@ func (a *invocation) parseTaskFlags(ctx context.Context, fs *flag.FlagSet, args 
 
 func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 	var req protocol.CreateTaskRequest
-	var approvalModeStr, worktreeStr string
+	var worktreeStr string
 	fs := a.newFlagSet("create")
 	fs.StringVar(&req.WorkspacePath, "workspace", "", "Workspace root path (defaults to cwd)")
 	fs.StringVar(&req.Title, "title", "", "Task title (required)")
 	fs.StringVar(&req.Goal, "goal", "", "Task goal and acceptance criteria (required)")
-	fs.StringVar(&req.LeadAgent, "lead-agent", "", "Foreground client identifier (required for new tasks, e.g. codex or agy)")
+	fs.StringVar(&req.LeadAgent, "lead-agent", "", "Foreground client for new tasks: agy, codex, claude, pi or opencode")
 	fs.StringVar(&req.LeadProfile, "lead-profile", "", "Optional foreground lead profile ID")
-	fs.StringVar(&approvalModeStr, "approval-mode", "", "Approval mode override: manual | lead_delegated | always_allow (defaults to policy.yaml)")
-	fs.BoolVar(&req.AllowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches (defaults to policy.yaml)")
+	fs.BoolVar(&req.Isolated, "isolated", false, "Limit each member to their own work and direct messages")
+	fs.BoolVar(&req.Reopen, "reopen", false, "Start a new round on the completed --reuse-task-id")
 	fs.StringVar(&worktreeStr, "worktree", string(protocol.WorktreeAuto), "Worktree mode: auto | on | off")
 	fs.IntVar(&req.ReworkLimit, "rework-limit", 0, "Max verification rework rounds before escalation (default 3)")
-	fs.StringVar(&req.ReuseTaskID, "reuse-task", "", "Upgrade an open task with no members in place (defaults to the current task context)")
+	fs.StringVar(&req.ReuseTaskID, "reuse-task-id", "", "Explicit task to reuse or reopen")
 	fs.Var((*repeatStringFlag)(&req.Conventions), "convention", "Task convention/constraint (repeatable)")
 	fs.Var((*stringSliceFlag)(&req.AllowedProfiles), "allow-profile", "Task-scoped allowed profile IDs (repeatable or comma-separated)")
 
@@ -76,21 +78,14 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 	if code, ok := a.requireNonEmpty("title", req.Title, "goal", req.Goal); !ok {
 		return code
 	}
-	if !explicit["reuse-task"] {
-		reuseTaskID, err := a.resolveTaskIDFlag(ctx, "")
-		if err != nil {
-			return a.fail(err)
-		}
-		req.ReuseTaskID = reuseTaskID
+	if fs.NArg() != 0 {
+		return a.failArg("unexpected positional argument %q", fs.Arg(0))
+	}
+	if (explicit["reuse-task-id"] || req.Reopen) && strings.TrimSpace(req.ReuseTaskID) == "" {
+		return a.failArg("--reuse-task-id is required for reuse or reopen")
 	}
 	if strings.TrimSpace(req.ReuseTaskID) == "" && strings.TrimSpace(req.LeadAgent) == "" {
-		return a.failArg("--lead-agent is required for a new task; pass the foreground client identifier (e.g. codex or agy)")
-	}
-	if explicit["approval-mode"] {
-		req.LeadApprovalMode = protocol.ApprovalMode(approvalModeStr)
-		if !req.LeadApprovalMode.Valid() {
-			return a.failArg("invalid --approval-mode %q", approvalModeStr)
-		}
+		return a.failArg("--lead-agent is required for a new task (agy, codex, claude, pi or opencode)")
 	}
 	req.WorktreeMode = protocol.WorktreeMode(worktreeStr)
 	if !req.WorktreeMode.Valid() {
@@ -99,23 +94,13 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 
 	req.WorkspacePath = a.defaultWorkspace(req.WorkspacePath)
 	req.ReuseTaskID = strings.TrimSpace(req.ReuseTaskID)
-	if explicit["allow-lead-merge"] {
-		req.AllowLeadMergeOverride = &req.AllowLeadMerge
-	}
-	// When upgrading an existing task, avoid overwriting
-	// the session's existing policy settings unless explicitly passed.
 	if req.ReuseTaskID != "" && !explicit["worktree"] {
 		req.WorktreeMode = ""
 	}
 
 	resp, err := a.client().CreateTask(ctx, req)
-	if err == nil {
-		resp.View = a.openTaskView(ctx, resp.Task.ID, a.viewMode)
-	}
 	return a.result(resp, err, func(w io.Writer) {
-		fmt.Fprintf(w, "Created task %s: %s (status=%s, approval=%s, allow_lead_merge=%v)\n",
-			resp.Task.ID, resp.Task.Title, resp.Task.Status, resp.Task.LeadApprovalMode, resp.Task.AllowLeadMerge)
-		printView(w, resp.View)
+		fmt.Fprintf(w, "Task %s: %s (status=%s, round=%d, isolated=%v)\n", resp.Task.ID, resp.Task.Title, resp.Task.Status, resp.Task.Round, resp.Task.Isolated)
 	})
 }
 
@@ -179,8 +164,11 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 	fs.StringVar(&req.Agent, "agent", "", "Driver from profiles list; pair with --model")
 	fs.StringVar(&req.Model, "model", "", "Exact catalog model ID for this worker")
 	fs.StringVar(&req.Thinking, "thinking", "", "Optional ACP thinking level for a catalog model")
-	fs.Func("verify-path", "Shared-workspace verification input file or directory, including dependencies (literal, project-relative, repeatable; omit for whole workspace)", func(path string) error {
-		req.VerifyPaths = append(req.VerifyPaths, path)
+	fs.Func("initial-assignment", "Initial assignment type: implementation or review", func(value string) error {
+		req.InitialAssignment = protocol.AssignmentType(value)
+		if !req.InitialAssignment.Valid() {
+			return fmt.Errorf("invalid initial assignment %q", value)
+		}
 		return nil
 	})
 	fs.StringVar(&req.ProfileID, "profile-id", "", "Alias for --profile")
@@ -229,6 +217,9 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 		fmt.Fprintf(w, "Spawned worker %s (%s, role=%s, profile=%s, status=%s)\n",
 			resp.Worker.ID, resp.Worker.Name, resp.Worker.Role, resp.Worker.SelectionLabel(), resp.Worker.Status)
 		printWorkerWorkspace(w, "  ", resp.Worker)
+		if resp.AssignmentPost != nil {
+			writeBoardPost(w, *resp.AssignmentPost)
+		}
 	})
 }
 
@@ -290,13 +281,16 @@ func (a *invocation) cmdWait(ctx context.Context, args []string) int {
 	var req protocol.WaitRequest
 	var taskID string
 	fs := a.taskFlagSet("wait", &taskID)
-	fs.Int64Var(&req.SinceSeq, "since-seq", 0, "Wait for events after this board sequence")
+	since := fs.Int64("since-seq", 0, "Replay after this sequence without advancing the server cursor. Omit to resume.")
 	fs.IntVar(&req.TimeoutSeconds, "timeout", 60, "Timeout in seconds before heartbeat")
 
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 
+	if explicitFlags(fs)["since-seq"] {
+		req.SinceSeq = since
+	}
 	resp, err := a.client().Wait(ctx, taskID, req)
 	return a.result(resp, err, func(w io.Writer) {
 		ev := resp.Event
@@ -304,163 +298,70 @@ func (a *invocation) cmdWait(ctx context.Context, args []string) int {
 	})
 }
 
-func (a *invocation) cmdInbox(ctx context.Context, args []string) int {
-	var (
-		taskID   string
-		memberID = protocol.MemberLead
-	)
-	fs := a.taskFlagSet("inbox", &taskID)
-	fs.StringVar(&memberID, "member", memberID, "Member ID (defaults to lead)")
-
-	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
-		return code
-	}
-
-	resp, err := a.client().Inbox(ctx, taskID, memberID)
-	return a.result(resp, err, func(w io.Writer) {
-		fmt.Fprintf(w, "Inbox for %s on task %s (cursor read=%d processed=%d):\n",
-			resp.MemberID, resp.TaskID, resp.Cursor.LastReadSeq, resp.Cursor.LastProcessedSeq)
-		fmt.Fprintf(w, "  Unread posts: %d | Pending permissions: %d | Waiting merges: %d\n",
-			len(resp.UnreadPosts), len(resp.PendingPermissions), len(resp.WaitingMerge))
-		for _, p := range resp.UnreadPosts {
-			fmt.Fprintf(w, "  #%d [%s] %s: %s\n", p.Seq, p.Kind, p.AuthorID, p.Body)
-		}
-		for _, perm := range resp.PendingPermissions {
-			fmt.Fprintf(w, "  [PERM %s] worker=%s tool=%s target=%q rule=%s\n",
-				perm.ID, perm.WorkerID, perm.ToolName, perm.CommandOrPath, perm.MatchedRule)
-		}
-		for _, m := range resp.WaitingMerge {
-			fmt.Fprintf(w, "  [MERGE %s] branch=%s reason=%s %s\n", m.WorkerName, m.BranchName, m.Reason, m.Message)
-		}
-	})
-}
-
-func (a *invocation) cmdAssign(ctx context.Context, args []string) int {
-	var taskID, member, assignmentType, refSHA, body string
-	fs := a.newFlagSet("assign")
-	fs.StringVar(&taskID, "task", "", "Task ID (defaults to the current task context)")
-	fs.StringVar(&member, "member", "", "One available member name or ID in the current round (required)")
-	fs.StringVar(&assignmentType, "assignment-type", "", "Type of deliverable. Choose implementation or review (required).")
-	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference for implementation. Swarx records the current workspace version for review.")
-	fs.StringVar(&body, "body", "", "Deliverable and acceptance criteria (or positional args)")
-	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
-		return code
-	}
-	body = resolveBodyArg(fs, body)
-	if code, ok := a.requireNonEmpty("member", member); !ok {
-		return code
-	}
-	kind := protocol.AssignmentType(assignmentType)
-	if !kind.Valid() {
-		return a.failArg("--assignment-type must be implementation or review")
-	}
-	if code, ok := a.requireNonEmpty("body", body); !ok {
-		return code
-	}
-	cli := a.client()
-	return a.postBoardMessage(ctx, cli, taskID, protocol.PostMessageRequest{
-		AuthorID:       protocol.MemberLead,
-		Kind:           protocol.PostAssignment,
-		AssignmentType: kind,
-		Recipients:     []string{member},
-		RefSHA:         refSHA,
-		Body:           body,
-	})
-}
-
 func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 	var req protocol.PostMessageRequest
-	var taskID, kindStr, assignmentType, result string
+	var taskID, kind, assignment string
 	fs := a.taskFlagSet("post", &taskID)
-	fs.StringVar(&req.AuthorID, "author", protocol.MemberLead, "Author ID (default lead). For a worker thread post or review verdict, use the worker's name or ID and set SWARX_WORKER_TOKEN.")
-	fs.StringVar(&kindStr, "kind", string(protocol.PostProgress), "Post kind. Use swarx assign to give an existing member a new deliverable.")
-	fs.StringVar(&assignmentType, "assignment-type", "", "Required with --kind assignment (implementation or review)")
-	fs.Var((*stringSliceFlag)(&req.Recipients), "to", "An assignment requires one available current worker name or ID. Review verdicts go to lead automatically. Repeat or comma-separate recipients for direct wakeups in addition to matching thread subscriptions. @names in --body are plain text.")
-	fs.StringVar(&req.RefSHA, "ref-sha", "", "Optional commit SHA reference for ordinary posts. For a review verdict, use --review-seq to identify the version you reviewed.")
-	fs.StringVar(&req.Body, "body", "", "Message body or review summary (or positional args)")
-	fs.StringVar(&req.Thread, "thread", "", "Post to a named communication thread")
-	fs.StringVar(&req.Content, "content", "", "Content type (observation, evidence, hypothesis, conclusion, artifact, or log)")
-	fs.StringVar(&req.Evidence, "evidence", "", "Supporting material that can be shared separately from the message body")
-	fs.Func("cites", "Cited board sequence numbers (repeatable or comma-separated)", func(raw string) error {
+	fs.StringVar(&kind, "kind", "progress", "progress, assignment or reply")
+	fs.StringVar(&assignment, "assignment-type", "", "Required for assignment: implementation or review")
+	fs.Var((*stringSliceFlag)(&req.Recipients), "to", "Direct recipients. Repeat or comma-separate. @names in body are plain text.")
+	fs.StringVar(&req.RefSHA, "ref-sha", "", "Git revision reference")
+	fs.StringVar(&req.Body, "body", "", "Message body (or positional arguments)")
+	fs.Int64Var(&req.ReplyToSeq, "reply-to-seq", 0, "Question sequence to answer with --kind reply")
+	fs.Func("covered-submits", "Comma-separated delivery numbers for combined verification", func(raw string) error {
 		seqs, err := parseBoardSeqs(raw)
-		if err == nil {
-			req.Cites = append(req.Cites, seqs...)
-		}
+		req.CoveredSubmits = append(req.CoveredSubmits, seqs...)
 		return err
 	})
-	fs.Int64Var(&req.AssignmentSeq, "assignment-seq", 0, "Review assignment board sequence (requires --result)")
-	fs.Int64Var(&req.ReviewSeq, "review-seq", 0, "Board sequence of the review assignment or recheck notice you used (required after a recheck is requested)")
-	fs.StringVar(&result, "result", "", "Review outcome: pass or fail (requires --assignment-seq)")
-
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
-	if misplaced := unparsedThreadFlag(fs, args, "thread", "content", "evidence", "cites"); misplaced != "" {
+	if misplaced := unparsedFlag(fs, args); misplaced != "" {
 		return a.failArg("put --%s before the message body (use -- to include literal flags)", misplaced)
 	}
-	if explicitFlags(fs)["thread"] && strings.TrimSpace(req.Thread) == "" {
-		return a.failArg("--thread must not be empty")
-	}
-	review := req.AssignmentSeq != 0 || result != "" || req.ReviewSeq != 0
-	if req.Thread != "" || review {
-		if misplaced := unparsedThreadFlag(fs, args, "author"); misplaced != "" {
-			return a.failArg("put --%s before the message body (use -- to include literal flags)", misplaced)
-		}
+	if req.Body != "" && fs.NArg() != 0 {
+		return a.failArg("provide either --body or positional text")
 	}
 	req.Body = resolveBodyArg(fs, req.Body)
 	if code, ok := a.requireNonEmpty("body", req.Body); !ok {
 		return code
 	}
-	req.Kind = protocol.PostKind(kindStr)
-	req.AssignmentType = protocol.AssignmentType(assignmentType)
-	req.Result = protocol.VerifyResult(result)
-	if !req.Kind.Valid() {
-		return a.failArg("invalid --kind %q", kindStr)
+	req.AuthorID = protocol.MemberLead
+	req.Kind = protocol.PostKind(kind)
+	req.AssignmentType = protocol.AssignmentType(assignment)
+	if req.Kind != protocol.PostProgress && req.Kind != protocol.PostAssignment && req.Kind != protocol.PostReply {
+		return a.failArg("invalid --kind %q", kind)
 	}
-
-	if req.Thread != "" || review {
-		cli, err := a.threadActorClient(req.AuthorID, "author", review || req.AuthorID != protocol.MemberLead)
-		if err != nil {
-			return a.fail(err)
-		}
-		return a.postBoardMessage(ctx, cli, taskID, req)
-	}
-	return a.postBoardMessage(ctx, a.client(), taskID, req)
+	resp, err := a.client().PostMessage(ctx, taskID, req)
+	return a.result(resp, err, func(w io.Writer) { writeBoardPost(w, resp.Post) })
 }
 
-func (a *invocation) postBoardMessage(ctx context.Context, cli *client.Client, taskID string, req protocol.PostMessageRequest) int {
-	resp, err := cli.PostMessage(ctx, taskID, req)
-	return a.result(resp, err, func(w io.Writer) {
-		if resp.Post.Thread != "" {
-			fmt.Fprintf(w, "Posted #%d (%s) to thread %s in task %s\n", resp.Post.Seq, resp.Post.Kind, resp.Post.Thread, resp.Post.TaskID)
-			return
-		}
-		fmt.Fprintf(w, "Posted #%d (%s) to task %s\n", resp.Post.Seq, resp.Post.Kind, resp.Post.TaskID)
+func (a *invocation) cmdVerdict(ctx context.Context, args []string) int {
+	req := protocol.VerdictRequest{ActorID: protocol.MemberLead}
+	var taskID, result string
+	fs := a.taskFlagSet("verdict", &taskID)
+	fs.Int64Var(&req.AssignmentSeq, "assignment-seq", 0, "Discard an unsubmitted isolated candidate by assignment number")
+	fs.Int64Var(&req.DeliverySeq, "delivery-seq", 0, "Delivery number")
+	fs.Func("delivery-seqs", "Comma-separated delivery numbers for a group discard", func(raw string) error {
+		seqs, err := parseBoardSeqs(raw)
+		req.DeliverySeqs = append(req.DeliverySeqs, seqs...)
+		return err
 	})
-}
-
-func (a *invocation) cmdReply(ctx context.Context, args []string) int {
-	var req protocol.ReplyRequest
-	var taskID string
-	fs := a.taskFlagSet("reply", &taskID)
-	fs.StringVar(&req.AuthorID, "author", protocol.MemberLead, "Author ID (lead or user)")
-	fs.StringVar(&req.WorkerID, "worker-id", "", "Target worker ID")
-	fs.StringVar(&req.WorkerName, "worker", "", "Target worker name")
-	fs.Int64Var(&req.ReplyToSeq, "reply-to", 0, "Clarification post sequence number")
-	fs.StringVar(&req.Body, "body", "", "Reply text (or positional args)")
-
+	fs.StringVar(&result, "result", "", "pass, fail or discard")
+	fs.StringVar(&req.Summary, "summary", "", "Evidence or discard reason")
+	fs.StringVar(&req.RefSHA, "ref-sha", "", "Verified version")
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
-	req.Body = resolveBodyArg(fs, req.Body)
-	if code, ok := a.requireNonEmpty("body", req.Body); !ok {
+	if code, ok := a.requireNonEmpty("summary", req.Summary); !ok {
 		return code
 	}
-
-	resp, err := a.client().Reply(ctx, taskID, req)
-	return a.result(resp, err, func(w io.Writer) {
-		fmt.Fprintf(w, "Replied #%d to task %s\n", resp.Post.Seq, taskID)
-	})
+	req.Result = protocol.VerdictResult(result)
+	if !req.Result.Valid() {
+		return a.failArg("invalid --result %q", result)
+	}
+	resp, err := a.client().Verdict(ctx, taskID, req)
+	return a.result(resp, err, func(w io.Writer) { writeBoardPost(w, resp.Post) })
 }
 
 func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
@@ -489,50 +390,7 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 	if taskID != "" {
 		snap, err := cli.GetTask(ctx, taskID)
 		return a.result(snap, err, func(w io.Writer) {
-			fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
-			fmt.Fprintf(w, "  Status: %s | Approval: %s | AllowLeadMerge: %v | BoardSeq: %d\n",
-				snap.Task.Status, snap.Task.LeadApprovalMode, snap.Task.AllowLeadMerge, snap.LatestBoardSeq)
-			if snap.Task.LeadOwner != "" {
-				fmt.Fprintf(w, "  Lead owner: %s\n", snap.Task.LeadOwner)
-			}
-			if len(snap.Workers) > 0 {
-				stateByWorker := make(map[string]protocol.WorkerRuntimeState, len(snap.WorkerStates))
-				for _, st := range snap.WorkerStates {
-					stateByWorker[st.WorkerID] = st
-				}
-				fmt.Fprintln(w, "  Workers:")
-				for _, wk := range snap.Workers {
-					fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
-						wk.Name, wk.ID, wk.Role, wk.SelectionLabel(), wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
-					printWorkerWorkspace(w, "      ", wk)
-					if st, ok := stateByWorker[wk.ID]; ok {
-						lastAct := "-"
-						if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
-							lastAct = st.LastActivityAt.UTC().Format(time.RFC3339)
-						}
-						extras := []string{
-							fmt.Sprintf("last_activity=%s", lastAct),
-							fmt.Sprintf("cursor=(%d/%d)", st.Cursor.LastReadSeq, st.Cursor.LastProcessedSeq),
-						}
-						if st.WaitingOn != "" {
-							extras = append(extras, fmt.Sprintf("waiting_on=%s", st.WaitingOn))
-						}
-						if st.UnverifiedSubmitSeq > 0 {
-							extras = append(extras, fmt.Sprintf("unverified_submit=#%d", st.UnverifiedSubmitSeq))
-						}
-						fmt.Fprintf(w, "      %s\n", strings.Join(extras, " "))
-					}
-				}
-			}
-			for _, p := range snap.PendingAssignments {
-				fmt.Fprintf(w, "  Outstanding assignment #%d (%v) → %s: %s\n", p.Seq, p.Metadata["assignment_type"], strings.Join(p.Recipients, ", "), p.Body)
-			}
-			if len(snap.PendingPermissions) > 0 {
-				fmt.Fprintf(w, "  Pending permissions: %d\n", len(snap.PendingPermissions))
-				for _, p := range snap.PendingPermissions {
-					fmt.Fprintf(w, "    %s worker=%s tool=%s target=%q\n", p.ID, p.WorkerID, p.ToolName, p.CommandOrPath)
-				}
-			}
+			printSnapshot(w, snap)
 		})
 	}
 
@@ -553,7 +411,7 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 			return
 		}
 		for _, t := range list.Tasks {
-			fmt.Fprintf(w, "%-14s %-20s %-14s %s\n", t.ID, t.Status, t.LeadApprovalMode, t.Title)
+			fmt.Fprintf(w, "%-14s %-20s %s\n", t.ID, t.Status, t.Title)
 		}
 	})
 }
@@ -567,18 +425,10 @@ func (a *invocation) cmdBoard(ctx context.Context, args []string) int {
 	fs.StringVar(&req.MemberID, "member", "", "Optional member filter")
 	fs.StringVar(&workerID, "worker-id", "", "Read as this worker using SWARX_WORKER_TOKEN")
 	fs.StringVar(&seqsStr, "seqs", "", "Comma-separated post seqs to fetch (e.g. 1,4)")
-	fs.StringVar(&req.Thread, "thread", "", "Only list posts from this thread without advancing the overall read cursor")
-
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
-	if misplaced := unparsedThreadFlag(fs, args, "thread", "worker-id"); misplaced != "" {
-		return a.failArg("put --%s before the positional task ID", misplaced)
-	}
 	explicit := explicitFlags(fs)
-	if explicit["thread"] && strings.TrimSpace(req.Thread) == "" {
-		return a.failArg("--thread must not be empty")
-	}
 	if explicit["worker-id"] && explicit["member"] {
 		return a.failArg("--member is available for lead reads only")
 	}
@@ -594,7 +444,7 @@ func (a *invocation) cmdBoard(ctx context.Context, args []string) int {
 		req.Seqs = seqs
 	}
 
-	cli, err := a.threadActorClient(workerID, "worker-id", explicit["worker-id"])
+	cli, err := a.boardClient(workerID, explicit["worker-id"])
 	if err != nil {
 		return a.fail(err)
 	}
@@ -606,12 +456,29 @@ func (a *invocation) cmdBoard(ctx context.Context, args []string) int {
 	})
 }
 
-// Go's flag parser stops at the first positional argument. A misplaced thread
-// flag must not turn a scoped operation into an ordinary board operation.
-func unparsedThreadFlag(fs *flag.FlagSet, args []string, names ...string) string {
+func (a *invocation) boardClient(workerID string, workerRequested bool) (*client.Client, error) {
+	token := strings.TrimSpace(os.Getenv(client.EnvWorkerToken))
+	if !workerRequested && token == "" {
+		return a.client(), nil
+	}
+	workerID = strings.TrimSpace(workerID)
+	if workerID == "" || workerID == protocol.MemberLead || workerID == protocol.MemberUser {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "--worker-id must identify the current worker")
+	}
+	if token == "" {
+		return nil, protocol.Errorf(protocol.ErrUnauthorized, "%s is required for worker access", client.EnvWorkerToken)
+	}
+	return a.openClient(a.globalOpts, func(opts *client.Options) {
+		opts.WorkerID = workerID
+		opts.WorkerToken = token
+	}), nil
+}
+
+// A trailing routing option must not silently become part of the post.
+func unparsedFlag(fs *flag.FlagSet, args []string) string {
 	for _, arg := range fs.Args() {
 		name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if !strings.HasPrefix(arg, "-") || !slices.Contains(names, name) {
+		if !strings.HasPrefix(arg, "-") || fs.Lookup(name) == nil {
 			continue
 		}
 		// The parsed prefix can contain "--" as a flag value. Skip values to
@@ -654,22 +521,7 @@ func writeBoardPost(w io.Writer, post protocol.BoardPost) {
 	if post.RefSHA != "" {
 		fmt.Fprintf(w, " [%s]", shortSHA(post.RefSHA))
 	}
-	if post.Thread != "" {
-		fmt.Fprintf(w, " [thread=%s]", post.Thread)
-	}
-	if post.Content != "" {
-		fmt.Fprintf(w, " [%s]", post.Content)
-	}
-	if post.SourceSeq > 0 {
-		fmt.Fprintf(w, " [source=#%d]", post.SourceSeq)
-	}
 	fmt.Fprintf(w, ": %s\n", post.Body)
-	if post.Evidence != "" && post.Evidence != post.Body {
-		fmt.Fprintf(w, "  Evidence: %s\n", post.Evidence)
-	}
-	if len(post.Cites) > 0 {
-		fmt.Fprintf(w, "  Cites: %v\n", post.Cites)
-	}
 }
 
 func (a *invocation) cmdDiff(ctx context.Context, args []string) int {
@@ -703,116 +555,18 @@ func (a *invocation) cmdDiff(ctx context.Context, args []string) int {
 	})
 }
 
-func (a *invocation) cmdApprove(ctx context.Context, args []string) int {
-	var (
-		taskID       string
-		permID       string
-		decisionStr  string
-		allowFlag    bool
-		denyFlag     bool
-		decidedByStr = string(protocol.DecidedByUser)
-		asLead       bool
-		reason       string
-	)
-	fs := a.taskFlagSet("approve", &taskID)
-	fs.StringVar(&permID, "id", "", "Permission request ID (required)")
-	fs.StringVar(&permID, "permission", "", "Alias for --id")
-	fs.StringVar(&decisionStr, "decision", "", "Decision: allow | deny")
-	fs.BoolVar(&allowFlag, "allow", false, "Shortcut for --decision=allow")
-	fs.BoolVar(&denyFlag, "deny", false, "Shortcut for --decision=deny")
-	fs.StringVar(&decidedByStr, "decided-by", decidedByStr, "Audit actor: user | lead_delegated")
-	fs.BoolVar(&asLead, "as-lead", false, "Set --decided-by=lead_delegated")
-	fs.StringVar(&reason, "reason", "", "Optional audit reason")
-
-	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
-		return code
-	}
-	if code, ok := a.requireNonEmpty("id", permID); !ok {
-		return code
-	}
-	if allowFlag && denyFlag {
-		return a.failArg("cannot specify both --allow and --deny")
-	}
-	if decisionStr == "" {
-		switch {
-		case allowFlag:
-			decisionStr = string(protocol.DecisionAllow)
-		case denyFlag:
-			decisionStr = string(protocol.DecisionDeny)
-		}
-	}
-	decision := protocol.Decision(decisionStr)
-	if !decision.Resolved() {
-		return a.failArg("specify --allow, --deny, or --decision=allow|deny")
-	}
-	if asLead {
-		decidedByStr = string(protocol.DecidedByLeadDelegated)
-	}
-	decidedBy := protocol.DecidedBy(decidedByStr)
-	if !decidedBy.Valid() {
-		return a.failArg("invalid --decided-by %q", decidedByStr)
-	}
-
-	resp, err := a.client().ApprovePermission(ctx, taskID, permID, protocol.ApprovePermissionRequest{
-		Decision:  decision,
-		DecidedBy: decidedBy,
-		Reason:    reason,
-	})
-	return a.result(resp, err, func(w io.Writer) {
-		fmt.Fprintf(w, "Permission %s resolved: %s (by %s)\n",
-			resp.Permission.ID, resp.Permission.Decision, resp.Permission.DecidedBy)
-	})
-}
-
-func (a *invocation) cmdApproveMode(ctx context.Context, args []string) int {
-	var (
-		taskID    string
-		modeStr   string
-		updatedBy = protocol.MemberUser
-	)
-	fs := a.taskFlagSet("approve-mode", &taskID)
-	fs.StringVar(&modeStr, "mode", "", "Approval mode: manual | lead_delegated | always_allow")
-	fs.StringVar(&updatedBy, "by", updatedBy, "Actor updating approval mode: user | lead")
-
-	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
-		return code
-	}
-	if modeStr == "" && fs.NArg() > 0 {
-		modeStr = fs.Arg(0)
-	}
-	mode := protocol.ApprovalMode(modeStr)
-	if !mode.Valid() {
-		return a.failArg("invalid --mode %q (want manual, lead_delegated, or always_allow)", modeStr)
-	}
-
-	resp, err := a.client().SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
-		Mode:      mode,
-		UpdatedBy: updatedBy,
-	})
-	return a.result(resp, err, func(w io.Writer) {
-		fmt.Fprintf(w, "Task %s approval mode set to %s (auto-resolved %d pending)\n",
-			resp.Task.ID, resp.Task.LeadApprovalMode, len(resp.AutoResolved))
-	})
-}
-
 func (a *invocation) cmdMerge(ctx context.Context, args []string) int {
 	var req protocol.MergeRequest
 	var taskID string
-	var authorizeLead optionalBoolFlag
+
 	fs := a.taskFlagSet("merge", &taskID)
 	fs.StringVar(&req.WorkerName, "worker", "", "Target worker name")
 	fs.StringVar(&req.WorkerID, "worker-id", "", "Target worker ID")
 	fs.StringVar(&req.ExpectedSHA, "expected-sha", "", "Expected verified commit SHA")
-	fs.StringVar(&req.Actor, "actor", protocol.MemberUser, "Merge actor: user | lead")
-	fs.BoolVar(&req.CleanupAfter, "cleanup", false, "Clean up worktree and branch after successful merge")
-	fs.Var(&authorizeLead, "authorize-lead", "Explicitly update allow_lead_merge authorization (true/false)")
-
+	fs.StringVar(&req.TargetBranch, "target-branch", "", "Required target branch")
+	fs.BoolVar(&req.UserAuthorized, "user-authorized", false, "Confirm explicit user authorization for this merge")
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
-	}
-
-	if authorizeLead.set {
-		req.AllowLeadFlag = &authorizeLead.value
 	}
 
 	resp, err := a.client().Merge(ctx, taskID, req)
@@ -878,18 +632,8 @@ func (a *invocation) cmdComplete(ctx context.Context, args []string) int {
 	var taskID string
 	fs := a.taskFlagSet("complete", &taskID)
 	fs.StringVar(&req.Summary, "summary", "", "Final completion summary")
-	fs.Func("accept-submit", "Accept a pending lead-routed board submission by sequence number (repeatable; requires --reason)", func(raw string) error {
-		seq, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(raw), "#"), 10, 64)
-		if err != nil || seq <= 0 {
-			return fmt.Errorf("expected a positive board sequence number")
-		}
-		req.AcceptSubmits = append(req.AcceptSubmits, seq)
-		return nil
-	})
 	fs.BoolVar(&req.Interrupt, "interrupt", false, "Explicitly interrupt members or leave submissions unresolved (requires --reason)")
-	fs.StringVar(&req.Reason, "reason", "", "Reason for accepting submissions or interrupting completion")
-	fs.BoolVar(&req.CleanupForced, "force-cleanup", false, "Force cleanup of temporary worktrees")
-
+	fs.StringVar(&req.Reason, "reason", "", "Reason for interrupting completion")
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
@@ -904,6 +648,7 @@ func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
 	var req protocol.ReopenTaskRequest
 	var taskID string
 	fs := a.taskFlagSet("reopen", &taskID)
+	isolated := fs.Bool("isolated", false, "Isolate members for the new round")
 	fs.StringVar(&req.Reason, "reason", "", "Reason for reopening the task into a new collaboration round")
 	fs.StringVar(&req.Title, "title", "", "Optional updated task title")
 	fs.StringVar(&req.Goal, "goal", "", "Optional updated task goal")
@@ -913,59 +658,14 @@ func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
 		return code
 	}
 
-	snap, err := a.client().ReopenTask(ctx, taskID, req)
-	if err == nil {
-		snap.View = a.openTaskView(ctx, snap.Task.ID, a.viewMode)
+	if explicitFlags(fs)["isolated"] {
+		req.Isolated = isolated
 	}
+	snap, err := a.client().ReopenTask(ctx, taskID, req)
 	return a.result(snap, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Reopened task %s (status=%s, round=%d)\n", snap.Task.ID, snap.Task.Status, snap.Task.Round)
-		printView(w, snap.View)
+
 	})
-}
-
-func foregroundSessionSource() string {
-	for _, pair := range [][2]string{
-		{"external:", os.Getenv("SWARX_LEAD_SOURCE")},
-		{"agy:", agysession.CurrentConversationID()},
-		// A project plugin identifies the active OpenCode shell even when
-		// the client was launched from a parent with its own thread ID.
-		{"opencode:", os.Getenv("SWARX_OPENCODE_SESSION_ID")},
-		{"pi:", os.Getenv("PI_SESSION_ID")},
-		{"codex:", os.Getenv("CODEX_THREAD_ID")},
-		{"claude:", os.Getenv("CLAUDE_CODE_SESSION_ID")},
-		{"claude:", os.Getenv("CLAUDE_SESSION_ID")},
-	} {
-		if id := strings.TrimSpace(pair[1]); id != "" {
-			return pair[0] + id
-		}
-	}
-	return ""
-}
-
-func currentLeadSource() string {
-	if source := foregroundSessionSource(); source != "" {
-		return source
-	}
-	// A plain CLI invocation inherits its shell's session across commands.
-	return terminalLeadSource()
-}
-
-func (a *invocation) cmdTakeover(ctx context.Context, args []string) int {
-	fs := a.newFlagSet("takeover")
-	task := fs.String("task", "", "Task ID (defaults to the current task context)")
-	from := fs.String("from", "", "Current lead_owner shown by status (required)")
-	if code, ok := a.parseFlags(fs, args); !ok {
-		return code
-	}
-	if strings.TrimSpace(*from) == "" {
-		return a.failArg("--from requires the current lead_owner shown by status")
-	}
-	taskID, err := a.resolveTaskIDFlag(ctx, *task)
-	if err != nil {
-		return a.fail(err)
-	}
-	result, err := a.client().Takeover(ctx, taskID, *from)
-	return a.result(result, err, func(w io.Writer) { fmt.Fprintf(w, "Task %s lead owner: %s\n", result.ID, result.LeadOwner) })
 }
 
 func shortSHA(sha string) string {
@@ -973,4 +673,60 @@ func shortSHA(sha string) string {
 		return sha[:7]
 	}
 	return sha
+}
+
+func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
+	fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
+	fmt.Fprintf(w, "  Status: %s | Round: %d | Isolated: %v | BoardSeq: %d\n", snap.Task.Status, snap.Task.Round, snap.Task.Isolated, snap.LatestBoardSeq)
+	if len(snap.Workers) > 0 {
+		stateByWorker := make(map[string]protocol.WorkerRuntimeState, len(snap.WorkerStates))
+		for _, st := range snap.WorkerStates {
+			stateByWorker[st.WorkerID] = st
+		}
+		fmt.Fprintln(w, "  Workers:")
+		for _, wk := range snap.Workers {
+			fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
+				wk.Name, wk.ID, wk.Role, wk.SelectionLabel(), wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
+			printWorkerWorkspace(w, "      ", wk)
+			if st, ok := stateByWorker[wk.ID]; ok {
+				lastAct := "-"
+				if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
+					lastAct = st.LastActivityAt.UTC().Format(time.RFC3339)
+				}
+				extras := []string{
+					fmt.Sprintf("last_activity=%s", lastAct),
+					fmt.Sprintf("cursor=(%d/%d)", st.Cursor.LastReadSeq, st.Cursor.LastProcessedSeq),
+				}
+				if st.WaitingOn != "" {
+					extras = append(extras, fmt.Sprintf("waiting_on=%s", st.WaitingOn))
+				}
+				if st.UnverifiedSubmitSeq > 0 {
+					extras = append(extras, fmt.Sprintf("unverified_submit=#%d", st.UnverifiedSubmitSeq))
+				}
+				fmt.Fprintf(w, "      %s\n", strings.Join(extras, " "))
+			}
+		}
+	}
+	for _, a := range snap.Assignments {
+		fmt.Fprintf(w, "  Assignment #%d (%s, %s) → %s: %s\n", a.Seq, a.Type, a.Status, fallback(a.WorkerName, a.WorkerID), a.Body)
+	}
+	for _, d := range snap.Deliveries {
+		fmt.Fprintf(w, "  Delivery #%d from %s [%s %s %s]: %s\n", d.Seq, fallback(d.AuthorName, d.AuthorID), d.Status, d.VersionKind, d.VersionRef, d.Summary)
+		if d.VerifiedRef != "" && d.VerifiedRef != d.VersionRef {
+			fmt.Fprintln(w, "    Verified tree:", d.VerifiedRef)
+		}
+		if d.VerdictNote != "" {
+			fmt.Fprintf(w, "    Verdict #%d: %s\n", d.VerdictSeq, d.VerdictNote)
+		}
+	}
+	for _, p := range snap.PendingClarifications {
+		writeBoardPost(w, p)
+	}
+	for _, m := range snap.WaitingMerge {
+		fmt.Fprintf(w, "  Merge paused for %s: %s %s\n", m.WorkerName, m.Reason, m.Message)
+	}
+	if snap.NextAction != "" {
+		fmt.Fprintln(w, "  Next:", snap.NextAction)
+	}
+
 }

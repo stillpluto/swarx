@@ -34,7 +34,7 @@ func startSessionTestDaemon(t *testing.T, options ...func(*daemon.Config)) (stri
 	testutil.NoError(t, srv.Start(context.Background()), "srv.Start")
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 
-	cli := client.New(client.Options{SocketPath: sock, DisableAutoStart: true, LeadSource: currentLeadSource()})
+	cli := client.New(client.Options{SocketPath: sock, DisableAutoStart: true})
 	t.Cleanup(func() { _ = cli.Close() })
 	return sock, cli, repo
 }
@@ -116,10 +116,10 @@ exit 1
 	if code, _, _ := runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx); code == 0 {
 		t.Fatal("expected setup codex to fail on conflicting disabled swarx MCP server")
 	}
-	spec := `{"enabled":true,"disabled_tools":["swarm_assign"],"transport":{"type":"stdio","command":"` + fakeSwarx + `","args":["mcp","--mode=lead","--lead-agent","codex"]}}`
+	spec := `{"enabled":true,"disabled_tools":["swarm_manage"],"transport":{"type":"stdio","command":"` + fakeSwarx + `","args":["mcp","--mode=lead","--lead-agent","codex"]}}`
 	testutil.NoError(t, os.WriteFile(stateFile, []byte(spec), 0o644))
 	code, out, errOut = runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx)
-	if code == 0 || !strings.Contains(out, "missing lead tools: swarm_assign") {
+	if code == 0 || !strings.Contains(out, "missing lead tools: swarm_manage") {
 		t.Fatalf("setup codex missed the disabled lead tool: out=%s err=%s", out, errOut)
 	}
 }
@@ -223,7 +223,8 @@ func TestSwarxSkillExplicitInvocationConfig(t *testing.T) {
 }
 
 func TestForegroundSessionSourceReadsOfficialClaudeEnvVar(t *testing.T) {
-	t.Setenv("SWARX_LEAD_SOURCE", "")
+	t.Setenv("SWARX_OPENCODE_SESSION_ID", "")
+	t.Setenv("PI_SESSION_ID", "")
 	t.Setenv("CODEX_THREAD_ID", "")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "")

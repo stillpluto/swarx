@@ -190,7 +190,7 @@ func TestE2EContextOpenCodeWorkers(t *testing.T) {
 		rig.enable(t, v.cid, v.id)
 		v.marker = rand.Text()
 		rig.ingest(t, v.cid, "same-call", "Command exited with code 1.\n\nCommand output:\n--- FAIL: TestStopBeforeCreate\n"+strings.Repeat("x", 330)+"\nstop then create: "+v.marker)
-		spawn := decodeContextCLI[protocol.SpawnWorkerResponse](t, rig.run(t, contextLeadEnv(v.cid), nil, "--json", "spawn", "--task", v.id, "--name", "investigator", "--profile", profile, "--worktree", "off", "--brief", "Investigate the previous test"))
+		spawn := decodeContextCLI[protocol.SpawnWorkerResponse](t, rig.run(t, contextLeadEnv(v.cid), nil, "--json", "spawn", "--task", v.id, "--name", "investigator", "--profile", profile, "--worktree", "off", "--initial-assignment", "review", "--brief", "Investigate the previous test"))
 		if spawn.Worker.Driver != protocol.AgentOpenCode {
 			t.Fatalf("unexpected driver %s", spawn.Worker.Driver)
 		}
@@ -205,7 +205,7 @@ func TestE2EContextOpenCodeWorkers(t *testing.T) {
 			}
 			s := rig.status(t, v.id)
 			for _, w := range s.Workers {
-				if w.Status == protocol.WorkerFailed || w.Status == protocol.WorkerWaitingPermission {
+				if w.Status == protocol.WorkerFailed {
 					t.Fatalf("OpenCode did not complete the lookup: %s %s", w.Status, w.LastError)
 				}
 			}

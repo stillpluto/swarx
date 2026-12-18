@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"encoding/json"
 	"strings"
 	"time"
 )
@@ -30,12 +29,10 @@ type Task struct {
 	Conventions        []string     `json:"conventions,omitempty"`
 	AllowedProfiles    []string     `json:"allowed_profiles,omitempty"`
 	LeadAgent          string       `json:"lead_agent"`
-	LeadOwner          string       `json:"lead_owner,omitempty"`
 	LeadProfile        string       `json:"lead_profile"`
-	LeadApprovalMode   ApprovalMode `json:"lead_approval_mode"`
-	AllowLeadMerge     bool         `json:"allow_lead_merge"`
 	Status             TaskStatus   `json:"status"`
 	Round              int          `json:"round,omitempty"`
+	Isolated           bool         `json:"isolated,omitempty"`
 	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
 	ReworkLimit        int          `json:"rework_limit"`
 	LeadWaitSeq        int64        `json:"lead_wait_seq,omitempty"`
@@ -52,17 +49,17 @@ type Worker struct {
 	Role                  WorkerRole      `json:"role"`
 	ProfileID             string          `json:"profile_id"`
 	Driver                string          `json:"driver"`
-	Model                 string          `json:"model,omitempty"` // worker-scoped catalog selection
+	Model                 string          `json:"model,omitempty"`
 	Thinking              string          `json:"thinking,omitempty"`
-	ForegroundModel       string          `json:"foreground_model,omitempty"` // model requested for this worker's synthesized self profile
+	ForegroundModel       string          `json:"foreground_model,omitempty"`
 	NativeSessionID       string          `json:"native_session_id,omitempty"`
 	WorktreePath          string          `json:"worktree_path,omitempty"`
-	WorktreeRequested     WorktreeMode    `json:"worktree_requested,omitempty"` // explicit member override, if provided
-	WorktreeMode          WorktreeMode    `json:"worktree_mode,omitempty"`      // requested or inherited at spawn
+	WorktreeRequested     WorktreeMode    `json:"worktree_requested,omitempty"`
+	WorktreeMode          WorktreeMode    `json:"worktree_mode,omitempty"`
 	WorktreeScope         WorktreeScope   `json:"worktree_scope,omitempty"`
 	WorktreeReason        WorktreeReason  `json:"worktree_reason,omitempty"`
 	TaskRootGitKind       TaskRootGitKind `json:"task_root_git_kind,omitempty"`
-	TaskRootBranch        string          `json:"task_root_branch,omitempty"` // empty with known task_root_git_kind for detached HEAD
+	TaskRootBranch        string          `json:"task_root_branch,omitempty"`
 	BranchName            string          `json:"branch_name,omitempty"`
 	BaseSHA               string          `json:"base_sha,omitempty"`
 	HeadSHA               string          `json:"head_sha,omitempty"`
@@ -76,8 +73,7 @@ type Worker struct {
 	UpdatedAt             time.Time       `json:"updated_at"`
 }
 
-// WorkspaceScope also recognizes historical records which have a directory or
-// a dedicated member branch but lack an explicit scope.
+// WorkspaceScope returns the effective working directory scope for a worker.
 func (w Worker) WorkspaceScope() WorktreeScope {
 	if w.WorktreeScope != "" {
 		return w.WorktreeScope
@@ -106,11 +102,11 @@ func (w Worker) SelectionLabel() string {
 // BoardPost is an immutable entry in a task's append-only message board.
 // Seq is strictly monotonically increasing per task starting at 1.
 type BoardPost struct {
-	MessageInfo
-	// Audience is internal. A nil audience is a legacy public post.
+	// Audience is internal. A nil audience is visible to every member in the round.
 	Audience   []string       `json:"-"`
 	ID         string         `json:"id"`
 	TaskID     string         `json:"task_id"`
+	Round      int            `json:"round,omitempty"`
 	Seq        int64          `json:"seq"`
 	AuthorID   string         `json:"author_id"`
 	Kind       PostKind       `json:"kind"`
@@ -159,6 +155,51 @@ func (p *BoardPost) MetaStrings(key string) []string {
 	}
 }
 
+// Delivery is the materialized state of a worker submission and its latest verdict.
+type Delivery struct {
+	VerifiedRef    string         `json:"verified_ref,omitempty"` // combined checks can bind a later shared tree
+	Seq            int64          `json:"seq"`
+	TaskID         string         `json:"task_id"`
+	Round          int            `json:"round"`
+	AssignmentSeq  int64          `json:"assignment_seq"`
+	AssignmentType AssignmentType `json:"assignment_type,omitempty"`
+	AuthorID       string         `json:"author_id"`
+	AuthorName     string         `json:"author_name,omitempty"`
+	VerifierID     string         `json:"verifier_id,omitempty"`
+	VerifierName   string         `json:"verifier_name,omitempty"`
+	WorktreeScope  WorktreeScope  `json:"worktree_scope,omitempty"`
+	WorktreePath   string         `json:"worktree_path,omitempty"`
+	BranchName     string         `json:"branch_name,omitempty"`
+	VersionKind    VersionKind    `json:"version_kind,omitempty"`
+	VersionRef     string         `json:"version_ref,omitempty"`
+	Summary        string         `json:"summary"`
+	Status         DeliveryStatus `json:"status"`
+	VerdictSeq     int64          `json:"verdict_seq,omitempty"`
+	VerdictBy      string         `json:"verdict_by,omitempty"`
+	VerdictNote    string         `json:"verdict_note,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
+// Assignment tracks a formal work item issued to a worker in the current round.
+type Assignment struct {
+	CoveredSubmits []int64        `json:"covered_submits,omitempty"`
+	Seq            int64          `json:"seq"`
+	TaskID         string         `json:"task_id"`
+	Round          int            `json:"round"`
+	WorkerID       string         `json:"worker_id"`
+	WorkerName     string         `json:"worker_name,omitempty"`
+	Type           AssignmentType `json:"type"`
+	VerifierID     string         `json:"verifier_id,omitempty"`
+	VersionKind    VersionKind    `json:"version_kind,omitempty"`
+	VersionRef     string         `json:"version_ref,omitempty"`
+	Body           string         `json:"body"`
+	LatestSubmit   int64          `json:"latest_submit_seq,omitempty"`
+	Status         DeliveryStatus `json:"status"` // pending, pass, fail, discard
+	CreatedAt      time.Time      `json:"created_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
 // MemberCursor tracks per-member read and processed board sequence positions
 // to prevent duplicate wakeup on already-handled messages.
 type MemberCursor struct {
@@ -167,25 +208,6 @@ type MemberCursor struct {
 	LastReadSeq      int64     `json:"last_read_seq"`
 	LastProcessedSeq int64     `json:"last_processed_seq"`
 	UpdatedAt        time.Time `json:"updated_at"`
-}
-
-// PermissionRequest records an ACP tool permission check and its full audit
-// trail (policy auto-decision, user approval, delegated lead approval, or
-// always_allow mode).
-type PermissionRequest struct {
-	ID            string          `json:"id"`
-	TaskID        string          `json:"task_id"`
-	WorkerID      string          `json:"worker_id"`
-	ToolName      string          `json:"tool_name"`
-	CommandOrPath string          `json:"command_or_path"`
-	RawParams     json.RawMessage `json:"raw_params,omitempty"`
-	MatchedRule   string          `json:"matched_rule,omitempty"`
-	Decision      Decision        `json:"decision"`
-	DecidedBy     DecidedBy       `json:"decided_by,omitempty"`
-	NonDelegable  bool            `json:"non_delegable,omitempty"`
-	Reason        string          `json:"reason,omitempty"`
-	CreatedAt     time.Time       `json:"created_at"`
-	ResolvedAt    *time.Time      `json:"resolved_at,omitempty"`
 }
 
 // ProfileView is the wire representation of an authorized member profile
@@ -204,7 +226,7 @@ type ProfileView struct {
 }
 
 // DetectedCLI describes a locally installed official CLI found via PATH lookup
-// without ever executing it.
+// without executing it.
 type DetectedCLI struct {
 	Agent        string `json:"agent"`
 	Binary       string `json:"binary"`

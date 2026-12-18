@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,23 +14,16 @@ import (
 
 const (
 	defaultStreamHistoryCap = 256
-	defaultWaitHistoryCap   = 256
 )
 
 type streamSubscriber struct {
-	id     uint64
-	taskID string // empty subscribes to all tasks
+	kind   protocol.StreamEventType // empty receives all stream events
+	taskID string                   // empty subscribes to all tasks
 	ch     chan protocol.StreamEvent
 }
 
-type taskWaitQueue struct {
-	events  []protocol.WaitEvent
-	lastSeq int64
-	notify  chan struct{}
-}
-
 // EventBus fans out real-time SSE StreamEvents (with Last-Event-ID replay) and
-// maintains ordered per-task WaitEvent streams for blocking swarm_wait calls.
+// wakes blocked waiters. Durable notifications live on the board.
 type EventBus struct {
 	mu           sync.Mutex
 	nextStreamID uint64
@@ -37,7 +31,6 @@ type EventBus struct {
 	history      []protocol.StreamEvent
 	historyCap   int
 	subs         map[uint64]*streamSubscriber
-	waitQueues   map[string]*taskWaitQueue
 	closed       bool
 }
 
@@ -46,7 +39,6 @@ func NewEventBus() *EventBus {
 	return &EventBus{
 		historyCap: defaultStreamHistoryCap,
 		subs:       make(map[uint64]*streamSubscriber),
-		waitQueues: make(map[string]*taskWaitQueue),
 	}
 }
 
@@ -81,7 +73,7 @@ func (b *EventBus) PublishStream(evType protocol.StreamEventType, taskID string,
 	}
 
 	for _, sub := range b.subs {
-		if sub.taskID != "" && sub.taskID != taskID {
+		if sub.taskID != "" && sub.taskID != taskID || sub.kind != "" && sub.kind != evType {
 			continue
 		}
 		select {
@@ -105,6 +97,10 @@ func (b *EventBus) PublishStream(evType protocol.StreamEventType, taskID string,
 // If lastEventID is numeric, any buffered matching events with ID > lastEventID
 // are returned immediately for replay before reading from ch.
 func (b *EventBus) Subscribe(taskID string, lastEventID string, bufSize int) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
+	return b.subscribe(taskID, lastEventID, bufSize, "")
+}
+
+func (b *EventBus) subscribe(taskID, lastEventID string, bufSize int, kind protocol.StreamEventType) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
 	if bufSize <= 0 {
 		bufSize = 64
 	}
@@ -122,7 +118,7 @@ func (b *EventBus) Subscribe(taskID string, lastEventID string, bufSize int) (ch
 			if err != nil || id <= afterID {
 				continue
 			}
-			if taskID != "" && ev.TaskID != taskID {
+			if taskID != "" && ev.TaskID != taskID || kind != "" && ev.Type != kind {
 				continue
 			}
 			replay = append(replay, ev)
@@ -139,7 +135,7 @@ func (b *EventBus) Subscribe(taskID string, lastEventID string, bufSize int) (ch
 	b.nextSubID++
 	subID := b.nextSubID
 	b.subs[subID] = &streamSubscriber{
-		id:     subID,
+		kind:   kind,
 		taskID: taskID,
 		ch:     subCh,
 	}
@@ -159,98 +155,6 @@ func (b *EventBus) Subscribe(taskID string, lastEventID string, bufSize int) (ch
 	return subCh, replay, unsub
 }
 
-// PublishWaitEvent records an actionable WaitEvent for taskID with a strictly
-// monotonic per-task Seq, wakes any blocked Wait() callers, and also publishes
-// a StreamWaitEvent SSE notification.
-func (b *EventBus) PublishWaitEvent(ev protocol.WaitEvent) protocol.WaitEvent {
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
-	}
-
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		return ev
-	}
-	q := b.ensureWaitQueueLocked(ev.TaskID)
-	if ev.Seq <= q.lastSeq {
-		ev.Seq = q.lastSeq + 1
-	}
-	q.lastSeq = ev.Seq
-	q.events = append(q.events, ev)
-	if len(q.events) > defaultWaitHistoryCap {
-		q.events = q.events[len(q.events)-defaultWaitHistoryCap:]
-	}
-	close(q.notify)
-	q.notify = make(chan struct{})
-	b.mu.Unlock()
-
-	b.PublishStream(protocol.StreamWaitEvent, ev.TaskID, ev)
-	return ev
-}
-
-// SetMinSeq advances the per-task wait queue's lastSeq floor without emitting
-// an event (used during daemon restart rehydration so newly published events
-// strictly exceed persisted lead_wait_seq).
-func (b *EventBus) SetMinSeq(taskID string, minSeq int64) {
-	if taskID == "" || minSeq <= 0 {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed {
-		return
-	}
-	q := b.ensureWaitQueueLocked(taskID)
-	if minSeq > q.lastSeq {
-		q.lastSeq = minSeq
-	}
-}
-
-// Wait blocks until an actionable WaitEvent with Seq > sinceSeq exists for
-// taskID, timeout expires (returning EventHeartbeat), ctx is cancelled, or the
-// bus is closed.
-func (b *EventBus) Wait(ctx context.Context, taskID string, sinceSeq int64, timeout time.Duration) (protocol.WaitEvent, error) {
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	for {
-		b.mu.Lock()
-		if b.closed {
-			b.mu.Unlock()
-			return protocol.WaitEvent{}, context.Canceled
-		}
-		q := b.ensureWaitQueueLocked(taskID)
-		for _, ev := range q.events {
-			if ev.Seq > sinceSeq && ev.Type.NeedsLead() {
-				b.mu.Unlock()
-				return ev, nil
-			}
-		}
-		notifyCh := q.notify
-		lastSeq := q.lastSeq
-		b.mu.Unlock()
-
-		select {
-		case <-notifyCh:
-			continue
-		case <-timer.C:
-			return protocol.WaitEvent{
-				Type:      protocol.EventHeartbeat,
-				TaskID:    taskID,
-				Seq:       max(sinceSeq, lastSeq),
-				Timestamp: time.Now().UTC(),
-				Summary:   "heartbeat: no actionable swarm events within timeout",
-			}, nil
-		case <-ctx.Done():
-			return protocol.WaitEvent{}, ctx.Err()
-		}
-	}
-}
-
 // Close closes all active SSE subscriber channels and unblocks waiting callers.
 func (b *EventBus) Close() {
 	b.mu.Lock()
@@ -263,18 +167,6 @@ func (b *EventBus) Close() {
 		delete(b.subs, id)
 		close(sub.ch)
 	}
-	for _, q := range b.waitQueues {
-		close(q.notify)
-	}
-}
-
-func (b *EventBus) ensureWaitQueueLocked(taskID string) *taskWaitQueue {
-	q, ok := b.waitQueues[taskID]
-	if !ok {
-		q = &taskWaitQueue{notify: make(chan struct{})}
-		b.waitQueues[taskID] = q
-	}
-	return q
 }
 
 // Board-backed wait events share their persisted identity and replay timestamp.
@@ -309,7 +201,7 @@ func readyWaitEvent(post protocol.BoardPost, message string, ready protocol.Read
 }
 
 func submissionWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string, changed []string) protocol.WaitEvent {
-	return readyWaitEvent(post, fmt.Sprintf("worker %s submitted changes (no dedicated verifier); ready for lead review", workerName), protocol.ReadyForLeadInfo{
+	return readyWaitEvent(post, fmt.Sprintf("worker %s submitted a delivery for lead review", workerName), protocol.ReadyForLeadInfo{
 		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
 		HeadSHA: post.RefSHA, Merged: branch == "", Summary: summary, Changed: changed,
 	})
@@ -318,22 +210,78 @@ func submissionWaitEvent(post protocol.BoardPost, workerID, workerName, branch, 
 func verifiedWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string) protocol.WaitEvent {
 	return readyWaitEvent(post, fmt.Sprintf("verification passed for %s (%s); ready for lead final review", nonEmpty(workerName, "worker"), nonEmpty(post.RefSHA, "shared workspace")), protocol.ReadyForLeadInfo{
 		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
-		HeadSHA: post.RefSHA, Merged: true, Summary: summary,
+		HeadSHA: post.RefSHA, Merged: branch == "", Summary: summary,
 	})
 }
 
-func permissionWaitEvent(perm protocol.PermissionRequest, workerName string) protocol.WaitEvent {
-	return protocol.WaitEvent{
-		Type: protocol.EventPermissionRequested, TaskID: perm.TaskID, Timestamp: perm.CreatedAt,
-		Summary:  fmt.Sprintf("worker %s requested permission for %s (%s)", workerName, perm.ToolName, perm.CommandOrPath),
-		WorkerID: perm.WorkerID, WorkerName: workerName, Permission: &perm,
+func waitEvent(p protocol.BoardPost) protocol.WaitEvent {
+	id, name := p.MetaString("worker_id"), p.MetaString("worker_name")
+	switch p.Kind {
+	case protocol.PostSubmit:
+		return submissionWaitEvent(p, id, name, p.MetaString("branch_name"), p.Body, p.MetaStrings("changed_files"))
+	case protocol.PostVerdict:
+		if p.MetaString("result") == "pass" {
+			return verifiedWaitEvent(p, id, name, p.MetaString("branch_name"), p.Body)
+		}
+		if escalated, _ := p.Metadata["escalated"].(bool); escalated {
+			return reworkWaitEvent(p, id, name, p.Body, int(p.MetaInt64("rework_count")), int(p.MetaInt64("rework_limit")))
+		}
+	case protocol.PostMergePaused:
+		ev := postWaitEvent(p, protocol.EventMergeConflict, id, name, p.Body)
+		ev.Merge = &protocol.MergeConflictInfo{WorkerID: id, WorkerName: name, BranchName: p.MetaString("branch_name"), BaseSHA: p.MetaString("base_sha"),
+			HeadSHA: p.RefSHA, Reason: p.MetaString("reason"), ConflictedFiles: p.MetaStrings("conflicted_files"), Message: p.Body}
+		return ev
+	case protocol.PostClarification:
+		return clarificationWaitEvent(p, id, name, p.Body)
+	case protocol.PostMonitorPing:
+		return postWaitEvent(p, protocol.EventMonitorPing, id, name, p.Body)
 	}
+	return boardMessageWaitEvent(p, id)
 }
 
-func mergePauseWaitEvent(taskID, workerID, workerName, branch string, conflict *protocol.MergeConflictInfo) protocol.WaitEvent {
-	return protocol.WaitEvent{
-		Type: protocol.EventMergeConflict, TaskID: taskID, Timestamp: time.Now().UTC(),
-		Summary:  fmt.Sprintf("merge paused (%s) for worker %s branch %s", conflict.Reason, workerName, branch),
-		WorkerID: workerID, WorkerName: workerName, Merge: conflict,
+func (c *Coordinator) Wait(ctx context.Context, taskID string, sinceSeq *int64, timeout time.Duration) (protocol.WaitEvent, error) {
+	if sinceSeq != nil && *sinceSeq < 0 || strings.TrimSpace(taskID) == "" {
+		return protocol.WaitEvent{}, protocol.NewError(protocol.ErrInvalidArgument, "expected task_id and nonnegative since_seq")
+	}
+	if timeout <= 0 {
+		timeout = c.waitWindow
+	}
+	// Subscribe before reading SQLite so a concurrent delivery cannot be
+	// missed. Token streams and passive status updates never wake a wait.
+	ch, _, unsubscribe := c.events.subscribe(taskID, "", 1, protocol.StreamWaitEvent)
+	defer unsubscribe()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return protocol.WaitEvent{}, err
+	}
+	since := task.LeadWaitSeq
+	if sinceSeq != nil {
+		since = *sinceSeq
+	}
+	for {
+		post, err := c.store.NextLeadPost(ctx, task.ID, task.Round, since)
+		if err != nil {
+			return protocol.WaitEvent{}, err
+		}
+		if post.Seq > 0 {
+			if sinceSeq == nil {
+				if err := c.store.UpdateTaskLeadWaitSeq(ctx, taskID, post.Seq); err != nil {
+					return protocol.WaitEvent{}, err
+				}
+			}
+			return waitEvent(post), nil
+		}
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return protocol.WaitEvent{}, context.Canceled
+			}
+		case <-ctx.Done():
+			return protocol.WaitEvent{}, ctx.Err()
+		case <-timer.C:
+			return protocol.WaitEvent{Type: protocol.EventHeartbeat, TaskID: taskID, Seq: since, Timestamp: time.Now().UTC(), Summary: "No actionable event within timeout."}, nil
+		}
 	}
 }

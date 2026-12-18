@@ -13,7 +13,7 @@ import (
 	"github.com/stillpluto/swarx/internal/protocol"
 )
 
-// SubscribeOptions configures an SSE subscription to GET /v1/events.
+// SubscribeOptions configures an SSE subscription to GET /v2/events.
 type SubscribeOptions struct {
 	TaskID      string
 	LastEventID string
@@ -53,7 +53,7 @@ func (s *EventStream) Close() error {
 	return nil
 }
 
-// SubscribeEvents opens a Server-Sent Events stream against GET /v1/events.
+// SubscribeEvents opens a Server-Sent Events stream against GET /v2/events.
 func (c *Client) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (*EventStream, error) {
 	q := queryValues("task_id", opts.TaskID, "last_event_id", opts.LastEventID)
 

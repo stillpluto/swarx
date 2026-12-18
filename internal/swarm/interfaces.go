@@ -1,21 +1,13 @@
-// Package swarm implements the Swarx multi-agent coordination engine:
-// workspace/task/profile management, background worker lifecycle & profile
-// switching, append-only message board with explicit recipient routing and anti-duplicate
-// cursors, rework circuit-breaker state machine, @monitor stall detection,
-// deterministic permission blocking & dynamic approval mode switching,
-// clarification routing, authorized worktree merges, and swarm_wait / SSE
-// event delivery.
+// Package swarm coordinates tasks, member sessions, delivery and verification.
 package swarm
 
 import (
 	"context"
-	"encoding/json"
 	"path/filepath"
 	"slices"
 	"time"
 
 	"github.com/stillpluto/swarx/internal/client"
-	"github.com/stillpluto/swarx/internal/policy"
 	"github.com/stillpluto/swarx/internal/profile"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/store"
@@ -42,28 +34,6 @@ func IsScopedWorkerMCP(servers []MCPServerConfig, taskID, workerID string) bool 
 		slices.Equal(server.Args, WorkerMCPArgs(socketPath, taskID, workerID))
 }
 
-// PermissionPrompt carries trusted, normalized tool parameters extracted by
-// the ACP runtime layer before executing a worker tool call.
-type PermissionPrompt struct {
-	ToolName      string            `json:"tool_name"`
-	Action        policy.ActionKind `json:"action"`
-	Command       string            `json:"command,omitempty"`
-	Path          string            `json:"path,omitempty"`
-	Paths         []string          `json:"paths,omitempty"`
-	Cwd           string            `json:"cwd,omitempty"`
-	CommandOrPath string            `json:"command_or_path,omitempty"`
-	RawParams     json.RawMessage   `json:"raw_params,omitempty"`
-	// UserApprovalReason requires the user's own decision after hard-deny checks.
-	UserApprovalReason string `json:"user_approval_reason,omitempty"`
-	// DefaultUserApprovalReason requires the user's own decision if no configured
-	// policy matches and the baseline does not hard-deny the request.
-	DefaultUserApprovalReason string `json:"default_user_approval_reason,omitempty"`
-}
-
-// PermissionHandler blocks a worker's tool call until the coordinator approves
-// or denies it.
-type PermissionHandler func(ctx context.Context, prompt PermissionPrompt) (allowed bool, err error)
-
 // ActivityHandler receives real-time read-only worker activity events for SSE
 // streaming and idle-stall reset.
 type ActivityHandler func(ev protocol.WorkerActivityEvent)
@@ -82,7 +52,6 @@ type SessionConfig struct {
 	MCPServers      []MCPServerConfig
 	Env             map[string]string
 	OnActivity      ActivityHandler
-	OnPermission    PermissionHandler
 }
 
 // TurnResult captures the outcome of a single Prompt turn on a WorkerSession.
@@ -100,8 +69,7 @@ type WorkerSession interface {
 	Close() error
 }
 
-// Runtime opens background worker sessions (wired to internal/acp in Phase 3,
-// or stubbed cleanly in behavioral unit tests).
+// Runtime opens or resumes background worker sessions.
 type Runtime interface {
 	OpenSession(ctx context.Context, cfg SessionConfig) (WorkerSession, error)
 }
@@ -114,15 +82,13 @@ type (
 	WorktreeMergeResult    = worktree.MergeResult
 )
 
-// WorktreeManager abstracts shared-workspace vs isolated git worktree
-// operations (wired to internal/worktree in Phase 3).
+// WorktreeManager exposes only the Git operations available to a coordinator.
 type WorktreeManager interface {
 	Prepare(ctx context.Context, repoRoot string, opts WorktreePrepareOptions) (WorktreeHandle, error)
-	CommitAndAnchor(ctx context.Context, repoRoot string, handle WorktreeHandle, commitMessage string) (WorktreeAnchor, error)
+	Anchor(ctx context.Context, repoRoot string, handle WorktreeHandle) (WorktreeAnchor, error)
 	VerifyAnchor(ctx context.Context, repoRoot string, handle WorktreeHandle, expectedSHA string) error
 	Diff(ctx context.Context, repoRoot string, handle WorktreeHandle) (protocol.BranchDiff, error)
 	Merge(ctx context.Context, repoRoot string, opts WorktreeMergeOptions) (WorktreeMergeResult, error)
-	Cleanup(ctx context.Context, repoRoot string, handle WorktreeHandle, confirmedMerged bool, explicitDiscard bool) error
 }
 
 // WorkerMCPConfigFunc optionally produces MCPServerConfig entries injected into
@@ -132,10 +98,10 @@ type WorkerMCPConfigFunc func(taskID, workerID, workerToken string) []MCPServerC
 // Config configures a swarm Coordinator.
 type Config struct {
 	Store               *store.Store
+	StateDir            string
 	Runtime             Runtime
 	Worktree            WorktreeManager
 	GlobalProfilesPath  string
-	GlobalPolicyPath    string
 	DisableGlobalConfig bool
 	HomeDir             string
 	LookPath            profile.LookPathFunc
@@ -157,6 +123,9 @@ type Config struct {
 type sharedOnlyWorktreeManager struct{}
 
 func (sharedOnlyWorktreeManager) Prepare(_ context.Context, repoRoot string, opts WorktreePrepareOptions) (WorktreeHandle, error) {
+	if worktree.ShouldIsolate(opts.Mode, opts.ExistingActiveWriters) {
+		return WorktreeHandle{}, protocol.NewError(protocol.ErrInvalidArgument, "isolated work requires a Git workspace")
+	}
 	return WorktreeHandle{
 		TaskID:         opts.TaskID,
 		WorkerID:       opts.WorkerID,
@@ -168,12 +137,8 @@ func (sharedOnlyWorktreeManager) Prepare(_ context.Context, repoRoot string, opt
 	}, nil
 }
 
-func (sharedOnlyWorktreeManager) CommitAndAnchor(_ context.Context, _ string, handle WorktreeHandle, _ string) (WorktreeAnchor, error) {
-	return WorktreeAnchor{
-		BranchName: handle.BranchName,
-		BaseSHA:    handle.BaseSHA,
-		HeadSHA:    handle.HeadSHA,
-	}, nil
+func (sharedOnlyWorktreeManager) Anchor(_ context.Context, _ string, handle WorktreeHandle) (WorktreeAnchor, error) {
+	return WorktreeAnchor{VersionKind: protocol.VersionUnversioned}, nil
 }
 
 func (sharedOnlyWorktreeManager) VerifyAnchor(_ context.Context, _ string, handle WorktreeHandle, expectedSHA string) error {
@@ -194,13 +159,5 @@ func (sharedOnlyWorktreeManager) Diff(_ context.Context, _ string, handle Worktr
 }
 
 func (sharedOnlyWorktreeManager) Merge(_ context.Context, _ string, opts WorktreeMergeOptions) (WorktreeMergeResult, error) {
-	return WorktreeMergeResult{
-		Merged:    true,
-		MergedSHA: opts.Handle.HeadSHA,
-		Message:   "shared workspace requires no branch merge",
-	}, nil
-}
-
-func (sharedOnlyWorktreeManager) Cleanup(_ context.Context, _ string, _ WorktreeHandle, _ bool, _ bool) error {
-	return nil
+	return WorktreeMergeResult{}, protocol.NewError(protocol.ErrInvalidArgument, "shared workspaces have no branch to merge")
 }

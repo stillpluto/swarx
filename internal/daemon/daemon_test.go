@@ -66,9 +66,9 @@ func TestDaemonRunLifecycleAndContextCancel(t *testing.T) {
 	defer cli.Close()
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		if h, err := cli.Health(t.Context()); err == nil && h.Status == "ok" {
-			if !h.WorkerMCPOverridesGlobal {
+			if h.APIVersion != protocol.APIVersion {
 				cancel()
-				t.Fatal("expected daemon health to advertise worker MCP overrides")
+				t.Fatal("expected the v2 daemon protocol")
 			}
 			break
 		}
@@ -99,7 +99,7 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 	_, err := h.lead.SetProfile(ctx, protocol.SetProfileRequest{Scope: "global", ID: "codex", Agent: "codex", BestFor: "Verifier"})
 	testutil.NoError(t, err)
 	if profs, err := h.lead.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: h.repo, LeadAgent: "agy", IncludeDetect: true}); err != nil || len(profs.Profiles) != 2 || len(profs.Candidates) == 0 {
-		t.Fatalf("POST /v1/profiles: %+v (%v)", profs, err)
+		t.Fatalf("POST /v2/profiles: %+v (%v)", profs, err)
 	}
 
 	task1 := h.createTask(protocol.CreateTaskRequest{Title: "Task 1", Goal: "REST+SSE"})
@@ -150,8 +150,8 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 	if _, err := goodWorkerCli.CompleteTask(ctx, task1.ID, protocol.CompleteTaskRequest{Summary: "pwn"}); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden on CompleteTask, got %v", err)
 	}
-	if _, err := goodWorkerCli.SetApprovalMode(ctx, task1.ID, protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow}); !protocol.IsCode(err, protocol.ErrForbidden) {
-		t.Fatalf("expected ErrForbidden on SetApprovalMode, got %v", err)
+	if _, err := goodWorkerCli.Merge(ctx, task1.ID, protocol.MergeRequest{WorkerID: w.Worker.ID, ExpectedSHA: "rev", TargetBranch: "main", UserAuthorized: true}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("worker merge should be forbidden: %v", err)
 	}
 	if _, err := goodWorkerCli.RenameTask(ctx, task1.ID, "spoof"); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden on RenameTask, got %v", err)
@@ -171,16 +171,6 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 		t.Fatalf("expected persisted renamed title, got %+v (%v)", snap, err)
 	}
 
-	// SetApprovalMode actor enforcement.
-	for _, actor := range []string{"", protocol.MemberLead} {
-		if _, err := h.lead.SetApprovalMode(ctx, task1.ID, protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: actor}); !protocol.IsCode(err, protocol.ErrForbidden) {
-			t.Fatalf("expected ErrForbidden for UpdatedBy=%q, got %v", actor, err)
-		}
-	}
-	if modeResp, err := h.lead.SetApprovalMode(ctx, task1.ID, protocol.SetApprovalModeRequest{Mode: protocol.ApprovalLeadDelegated, UpdatedBy: protocol.MemberUser}); err != nil || modeResp.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated {
-		t.Fatalf("SetApprovalMode by user: %+v (%v)", modeResp, err)
-	}
-
 	// GET /board?seqs= positive, cursor-neutral, and invalid query handling + 404/405 checks.
 	leadBefore, _ = h.srv.store.GetMemberCursor(ctx, task1.ID, protocol.MemberLead)
 	seqsResp, err := h.lead.ListBoard(ctx, task1.ID, client.ListBoardOptions{Seqs: []int64{3, 1, 3}, MemberID: protocol.MemberLead})
@@ -194,7 +184,7 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 		return (&net.Dialer{}).DialContext(dctx, "unix", h.srv.SocketPath())
 	}}}
 	for _, q := range []string{"seqs=", "seqs=0", "seqs=-1", "seqs=1,abc", "seqs=1,,2", "seqs=1&since_seq=0", "seqs=1&limit=10"} {
-		resp, err := unixHTTP.Get("http://swarxd/v1/tasks/" + task1.ID + "/board?" + q)
+		resp, err := unixHTTP.Get("http://swarxd/v2/tasks/" + task1.ID + "/board?" + q)
 		testutil.NoError(t, err)
 		var env protocol.ErrorEnvelope
 		_ = json.NewDecoder(resp.Body).Decode(&env)
@@ -203,7 +193,7 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 			t.Fatalf("GET board?%s = %d %+v, want 400 ErrInvalidArgument", q, resp.StatusCode, env.Error)
 		}
 	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://swarxd/v1/tasks/"+task1.ID+"/cursor", strings.NewReader(`{}`))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://swarxd/v2/tasks/"+task1.ID+"/cursor", strings.NewReader(`{}`))
 	if resp, err := unixHTTP.Do(req); err != nil || resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("removed route: resp=%v err=%v", resp, err)
 	} else {
@@ -215,64 +205,8 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
-	if waitResp, err := h.lead.Wait(ctx, task1.ID, protocol.WaitRequest{SinceSeq: 100, TimeoutSeconds: 1}); err != nil || waitResp.Event.Type != protocol.EventHeartbeat {
+	if waitResp, err := h.lead.Wait(ctx, task1.ID, protocol.WaitRequest{SinceSeq: new(int64(100)), TimeoutSeconds: 1}); err != nil || waitResp.Event.Type != protocol.EventHeartbeat {
 		t.Fatalf("expected heartbeat from Wait, got %+v (%v)", waitResp, err)
-	}
-}
-
-func TestDaemonACPWorktreeAndPermissionIntegration(t *testing.T) {
-	ctx := t.Context()
-	reg := acp.NewRegistry()
-	testutil.NoError(t, reg.Register(acp.NewACPDriver(
-		acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
-		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
-			return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
-				Dialect: fakeacp.DialectAntigravity, Scenario: fakeacp.ScenarioPermissionBlock,
-				PermissionToolName: "run_command", PermissionCommand: "git push origin feature-branch",
-			})), nil
-		}),
-	)))
-	h := newHarness(t, func(cfg *Config) {
-		cfg.Runtime = nil
-		cfg.ACPPool = acp.NewClientPool(reg)
-		cfg.WorkerMCPConfig = func(string, string, string) []swarm.MCPServerConfig { return nil }
-	})
-	h.initGit()
-
-	task := h.createTask(protocol.CreateTaskRequest{
-		Title: "ACP + Worktree", Goal: "Verify ACP permission and worktree merge",
-		LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true, WorktreeMode: protocol.WorktreeOn,
-	})
-	spawnResp, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{
-		Name: "fixer", Role: protocol.RoleFixer, Brief: "Test permission", Worktree: protocol.WorktreeOn, ForegroundModel: "gemini-flash",
-	})
-	if spawnResp.Worker.ForegroundModel != "gemini-flash" || spawnResp.Worker.BranchName == "" || spawnResp.Worker.WorktreePath == "" {
-		t.Fatalf("unexpected worker: %+v", spawnResp.Worker)
-	}
-
-	waitResp, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 5})
-	if err != nil || waitResp.Event.Type != protocol.EventPermissionRequested || waitResp.Event.Permission == nil {
-		t.Fatalf("expected permission_requested, got %+v (%v)", waitResp, err)
-	}
-	if app, err := h.lead.ApprovePermission(ctx, task.ID, waitResp.Event.Permission.ID, protocol.ApprovePermissionRequest{
-		Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByLeadDelegated, Reason: "approved",
-	}); err != nil || app.Permission.Decision != protocol.DecisionAllow || app.Permission.DecidedBy != protocol.DecidedByLeadDelegated {
-		t.Fatalf("ApprovePermission: %+v (%v)", app, err)
-	}
-
-	h.writeFile(filepath.Join(spawnResp.Worker.WorktreePath, "fixed.txt"), "fixed!\n")
-	sub, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: spawnResp.Worker.ID, Summary: "added fixed.txt"})
-	if err != nil || sub.RefSHA == "" {
-		t.Fatalf("SubmitVerify: %+v (%v)", sub, err)
-	}
-	rep, err := h.lead.ReportVerify(ctx, task.ID, protocol.ReportVerifyRequest{
-		VerifierID: "verifier", TargetID: spawnResp.Worker.ID, RefSHA: sub.RefSHA, Result: protocol.VerifyPass, Summary: "ok",
-	})
-	if err != nil || rep.TaskStatus == protocol.TaskWaitingMerge {
-		t.Fatalf("expected auto-merge to succeed: %+v (%v)", rep, err)
-	}
-	if data, err := os.ReadFile(filepath.Join(h.repo, "fixed.txt")); err != nil || strings.TrimSpace(string(data)) != "fixed!" {
-		t.Fatalf("expected fixed.txt merged into main repo, got %q (%v)", data, err)
 	}
 }
 
@@ -467,132 +401,5 @@ func TestACPRuntimeScopesCodexWorkerMCPOverride(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestDaemonRealWorktreeSafePausesUnauthorizedDirtyAndConflict(t *testing.T) {
-	ctx := t.Context()
-	h := newHarness(t, nil)
-	h.initGit()
-
-	task := h.createTask(protocol.CreateTaskRequest{Title: "Safe pauses", WorktreeMode: protocol.WorktreeOn})
-	fixer, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, Brief: "edit README", Worktree: protocol.WorktreeOn})
-	verifier, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, Brief: "verify", Worktree: protocol.WorktreeOff})
-
-	h.writeFile(filepath.Join(fixer.Worker.WorktreePath, "README.md"), "# worker change\n")
-	sub, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "update README"})
-	if err != nil || sub.RefSHA == "" {
-		t.Fatalf("SubmitVerify: %+v (%v)", sub, err)
-	}
-
-	// 1) Unauthorized (AllowLeadMerge=false) -> TaskWaitingMerge + EventMergeConflict.
-	rep, err := h.lead.ReportVerify(ctx, task.ID, protocol.ReportVerifyRequest{
-		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA, Result: protocol.VerifyPass, Summary: "ok",
-	})
-	if err != nil || rep.TaskStatus != protocol.TaskWaitingMerge {
-		t.Fatalf("expected TaskWaitingMerge, got %+v (%v)", rep, err)
-	}
-	if inbox, err := h.lead.Inbox(ctx, task.ID, protocol.MemberLead); err != nil || len(inbox.WaitingMerge) != 1 || inbox.WaitingMerge[0].Reason != "unauthorized" {
-		t.Fatalf("Inbox.WaitingMerge: %+v (%v)", inbox, err)
-	}
-	if w1, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{SinceSeq: rep.Post.Seq, TimeoutSeconds: 2}); err != nil || w1.Event.Type != protocol.EventMergeConflict || w1.Event.Merge == nil || w1.Event.Merge.Reason != "unauthorized" {
-		t.Fatalf("expected EventMergeConflict(unauthorized), got %+v (%v)", w1, err)
-	}
-
-	// 2) Dirty main worktree -> pauses safely and preserves user's uncommitted file.
-	dirtyFile := filepath.Join(h.repo, "user_uncommitted.txt")
-	h.writeFile(dirtyFile, "precious user work\n")
-	allowTrue := true
-	if res, err := h.lead.Merge(ctx, task.ID, protocol.MergeRequest{
-		WorkerID: fixer.Worker.ID, ExpectedSHA: sub.RefSHA, Actor: protocol.MemberUser, AllowLeadFlag: &allowTrue,
-	}); err != nil || res.Merged || res.TaskStatus != protocol.TaskWaitingMerge || res.WaitingReason != "dirty_worktree" {
-		t.Fatalf("expected waiting_merge(dirty_worktree), got %+v (%v)", res, err)
-	}
-	if preserved, err := os.ReadFile(dirtyFile); err != nil || string(preserved) != "precious user work\n" {
-		t.Fatalf("user uncommitted file lost: %q (%v)", preserved, err)
-	}
-	_ = os.Remove(dirtyFile)
-
-	// 3) Real merge conflict -> aborts cleanly with ConflictedFiles=["README.md"].
-	h.writeFile("README.md", "# conflicting main change\n")
-	runGitInDir(t, h.repo, "add", "README.md")
-	runGitInDir(t, h.repo, "commit", "-m", "main conflicting edit")
-	if res, err := h.lead.Merge(ctx, task.ID, protocol.MergeRequest{
-		WorkerID: fixer.Worker.ID, ExpectedSHA: sub.RefSHA, Actor: protocol.MemberLead,
-	}); err != nil || res.Merged || res.TaskStatus != protocol.TaskWaitingMerge || res.WaitingReason != "merge_conflict" || len(res.ConflictedFiles) == 0 || res.ConflictedFiles[0] != "README.md" {
-		t.Fatalf("expected waiting_merge(merge_conflict) on README.md, got %+v (%v)", res, err)
-	}
-}
-
-func TestDaemonRestartRecoveryPersistsMergePauseVerifiedSHAAndWaitCursor(t *testing.T) {
-	ctx := t.Context()
-	h := newHarness(t, nil)
-	h.initGit()
-
-	task := h.createTask(protocol.CreateTaskRequest{Title: "Restart recovery", WorktreeMode: protocol.WorktreeOn})
-	fixer, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, Brief: "edit", Worktree: protocol.WorktreeOn})
-	verifier, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, Brief: "verify", Worktree: protocol.WorktreeOff})
-
-	_, err := h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
-		AuthorID: fixer.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "early note @lead",
-	})
-	testutil.NoError(t, err)
-	if wEarly, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 2}); err != nil || wEarly.Event.Type != protocol.EventBoardMessage {
-		t.Fatalf("expected early EventBoardMessage, got %+v (%v)", wEarly, err)
-	}
-
-	h.writeFile(filepath.Join(fixer.Worker.WorktreePath, "recovered.txt"), "ok\n")
-	sub, err := h.lead.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "added recovered.txt"})
-	if err != nil || sub.RefSHA == "" {
-		t.Fatalf("SubmitVerify: %+v (%v)", sub, err)
-	}
-	if rep, err := h.lead.ReportVerify(ctx, task.ID, protocol.ReportVerifyRequest{
-		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA, Result: protocol.VerifyPass, Summary: "ok",
-	}); err != nil || rep.TaskStatus != protocol.TaskWaitingMerge {
-		t.Fatalf("ReportVerify: %+v (%v)", rep, err)
-	}
-
-	// Restart daemon on the same StateDir / SQLite DB.
-	revived := make(chan string, 4)
-	h.restart(func(cfg *Config) {
-		cfg.Runtime = &callbackRuntime{onOpen: func(sc swarm.SessionConfig) swarm.WorkerSession {
-			return &callbackSession{
-				id:       defaultStr(sc.ResumeSessionID, "re-"+sc.WorkerName),
-				onPrompt: func(text string) { revived <- sc.WorkerName + ":" + text },
-			}
-		}}
-	})
-
-	if inbox, err := h.lead.Inbox(ctx, task.ID, protocol.MemberLead); err != nil || len(inbox.WaitingMerge) != 1 || inbox.WaitingMerge[0].Reason != "unauthorized" {
-		t.Fatalf("expected persisted waiting_merge after restart, got %+v (%v)", inbox, err)
-	}
-	if wAfter, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 2}); err != nil || wAfter.Event.Type != protocol.EventMergeConflict || wAfter.Event.Merge == nil || wAfter.Event.Merge.Reason != "unauthorized" {
-		t.Fatalf("expected EventMergeConflict(unauthorized) after restart, got %+v (%v)", wAfter, err)
-	}
-	if wSecond, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1}); err != nil || wSecond.Event.Type != protocol.EventHeartbeat {
-		t.Fatalf("expected heartbeat on second Wait(0), got %+v (%v)", wSecond, err)
-	}
-
-	_, err = h.lead.PostMessage(ctx, task.ID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"fixer"}, Body: "@fixer confirm post-restart",
-	})
-	testutil.NoError(t, err)
-	select {
-	case msg := <-revived:
-		if !strings.HasPrefix(msg, "fixer:") || !strings.Contains(msg, "confirm post-restart") {
-			t.Fatalf("unexpected revived prompt: %q", msg)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stopped fixer did not revive on @mention after restart")
-	}
-
-	allowTrue := true
-	if merged, err := h.lead.Merge(ctx, task.ID, protocol.MergeRequest{
-		WorkerID: fixer.Worker.ID, Actor: protocol.MemberUser, AllowLeadFlag: &allowTrue,
-	}); err != nil || !merged.Merged {
-		t.Fatalf("expected post-restart merge to succeed, got %+v (%v)", merged, err)
-	}
-	if data, err := os.ReadFile(filepath.Join(h.repo, "recovered.txt")); err != nil || strings.TrimSpace(string(data)) != "ok" {
-		t.Fatalf("expected recovered.txt merged, got %q (%v)", data, err)
 	}
 }

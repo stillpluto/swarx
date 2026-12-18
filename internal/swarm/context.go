@@ -42,7 +42,7 @@ func (c *Coordinator) hasWorkerContext(ctx context.Context, task protocol.Task) 
 	if !evidence.KnownHost(task.LeadAgent) || task.Status.Closed() {
 		return false, nil
 	}
-	if c.binding(task.LeadOwner).matches(task) {
+	if c.taskBinding(task).matches(task) {
 		return true, nil
 	}
 	stats, err := c.store.ContextStats(ctx, task.ID, task.Round)
@@ -50,7 +50,7 @@ func (c *Coordinator) hasWorkerContext(ctx context.Context, task protocol.Task) 
 }
 
 // A binding is short lived. Only the observations survive a daemon restart.
-// All operations affecting a task's collection run under its ownership lock.
+// All operations affecting a task's collection are serialized independently of task management.
 type contextBinding struct {
 	taskID, root, host, scope, generation string
 	round, after                          int
@@ -64,6 +64,17 @@ func (c *Coordinator) binding(owner string) contextBinding {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.contextBindings[owner]
+}
+
+func (c *Coordinator) taskBinding(task protocol.Task) contextBinding {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, b := range c.contextBindings {
+		if b.matches(task) {
+			return b
+		}
+	}
+	return contextBinding{}
 }
 
 func (c *Coordinator) UnbindContext(taskID string) {
@@ -83,7 +94,7 @@ func (b contextBinding) matches(t protocol.Task) bool {
 func (c *Coordinator) enableContext(ctx context.Context, task protocol.Task, owner string, req protocol.ContextControlRequest) error {
 	host, id, _ := strings.Cut(owner, ":")
 	if task.Status.Closed() || !evidence.KnownHost(host) || host != task.LeadAgent || !evidence.ValidID(id) {
-		return protocol.NewError(protocol.ErrConflict, "enable sharing from the foreground session that owns this task")
+		return protocol.NewError(protocol.ErrConflict, "enable sharing from a matching foreground conversation")
 	}
 	scope := req.Scope
 	if scope == "" {
@@ -118,6 +129,11 @@ func (c *Coordinator) enableContext(ctx context.Context, task protocol.Task, own
 	if prev.taskID != "" && prev.taskID != task.ID {
 		return protocol.NewError(protocol.ErrConflict, "disable sharing for the other task in this conversation first")
 	}
+	for source, b := range c.contextBindings {
+		if b.taskID == task.ID {
+			delete(c.contextBindings, source)
+		}
+	}
 	c.contextBindings[owner] = contextBinding{
 		taskID: task.ID, host: host, root: root, scope: scope, round: task.Round,
 		after: max(prev.after, after), generation: rand.Text(), servers: req.MCPServers,
@@ -128,13 +144,12 @@ func (c *Coordinator) enableContext(ctx context.Context, task protocol.Task, own
 }
 
 func (c *Coordinator) ControlContext(ctx context.Context, taskID, owner string, req protocol.ContextControlRequest) (protocol.ContextStatus, error) {
+	c.contextMu.Lock()
+	defer c.contextMu.Unlock()
 	var status protocol.ContextStatus
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return status, err
-	}
-	if req.Action != "status" && (owner == "" || owner != task.LeadOwner) {
-		return status, protocol.NewError(protocol.ErrForbidden, "only the current lead can change context sharing")
 	}
 	switch req.Action {
 	case "enable":
@@ -160,7 +175,7 @@ func (c *Coordinator) ControlContext(ctx context.Context, taskID, owner string, 
 	default:
 		return status, protocol.NewError(protocol.ErrInvalidArgument, "context action must be enable, status, import, disable or clear")
 	}
-	b := c.binding(task.LeadOwner)
+	b := c.taskBinding(task)
 	status.TaskID, status.Round = task.ID, task.Round
 	if b.matches(task) {
 		status.Enabled, status.Scope, status.LastSkip, status.MCPServers = true, b.scope, b.lastSkip, b.servers
@@ -197,6 +212,8 @@ func (c *Coordinator) ContextTask(event protocol.ContextIngestRequest) (id, gene
 }
 
 func (c *Coordinator) IngestContext(ctx context.Context, taskID, generation string, event protocol.ContextIngestRequest) (protocol.ContextIngestResponse, error) {
+	c.contextMu.Lock()
+	defer c.contextMu.Unlock()
 	var res protocol.ContextIngestResponse
 	if taskID == "" || !evidence.Normalize(&event) || evidence.Feedback(event) {
 		return res, nil
@@ -210,7 +227,7 @@ func (c *Coordinator) IngestContext(ctx context.Context, taskID, generation stri
 	if err != nil {
 		return res, err
 	}
-	if task.LeadOwner != owner || !b.matches(task) {
+	if !b.matches(task) {
 		return res, nil
 	}
 	if b.host == protocol.AgentAntigravity && b.scope == evidence.ScopeTools {
@@ -294,4 +311,14 @@ func (c *Coordinator) importContext(ctx context.Context, b contextBinding, owner
 		return visit(label, req.Text, "")
 	}
 	return protocol.NewError(protocol.ErrInvalidArgument, "provide one project path or non-empty stdin with a safe source")
+}
+func canonicalWorkspacePath(path string) string {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return clean
 }

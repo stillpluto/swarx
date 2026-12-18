@@ -2,9 +2,7 @@ package swarm
 
 import (
 	"context"
-	"errors"
-	"path/filepath"
-	"reflect"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +17,8 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	releaseReport := make(chan struct{})
 	reportResult := make(chan error, 1)
 	var coord *Coordinator
-	var submission protocol.SubmitVerifyResponse
-	runtime := newScriptedRuntime(func(_ context.Context, cfg SessionConfig) (WorkerSession, error) {
+	var submission protocol.SubmitResponse
+	runtime := scriptedRuntime(func(_ context.Context, cfg SessionConfig) (WorkerSession, error) {
 		session := &scriptedSession{id: "session-" + cfg.WorkerID}
 		if cfg.WorkerName == "qa" {
 			session.onPrompt = func(ctx context.Context, text string, _ *scriptedSession) (TurnResult, error) {
@@ -33,9 +31,9 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 				case <-ctx.Done():
 					return TurnResult{}, ctx.Err()
 				}
-				_, err := coord.ReportVerify(ctx, cfg.TaskID, protocol.ReportVerifyRequest{
-					VerifierID: cfg.WorkerID, TargetID: submission.Worker.ID, RefSHA: submission.RefSHA,
-					SubmitPostSeq: submission.Post.Seq, Result: protocol.VerifyPass, Summary: "reproduced and checked",
+				_, err := coord.Verdict(ctx, cfg.TaskID, protocol.VerdictRequest{
+					ActorID: cfg.WorkerID, RefSHA: submission.RefSHA,
+					DeliverySeq: submission.Post.Seq, Result: protocol.VerdictPass, Summary: "reproduced and checked",
 				})
 				reportResult <- err
 				return TurnResult{StopReason: "end_turn"}, err
@@ -62,22 +60,20 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "initial turns returned to idle", workersIdle)
 
-	submission = mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.ID, Summary: "send for review after initial turn"})
+	submission = mustSubmit(t, ctx, coord, taskID, protocol.SubmitRequest{WorkerID: fixer.ID, Verifiers: []string{qa.ID}, Summary: "send for review after initial turn"})
 	select {
 	case <-promptStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("QA did not start reviewing the submission")
 	}
 
-	_, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{CleanupForced: true})
-	var blocked *protocol.Error
-	if !errors.As(err, &blocked) || blocked.Code != protocol.ErrConflict ||
-		!reflect.DeepEqual(blocked.Details["active_workers"], []string{"@qa (running)"}) {
-		t.Fatalf("expected QA to block completion even when cleanup was forced, got %v", err)
+	_, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{})
+	if !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("completion should wait for verifier: %v", err)
 	}
-	pending, _ := blocked.Details["pending_submissions"].([]protocol.CompletionSubmit)
-	if len(pending) != 1 || pending[0].Seq != submission.Post.Seq || pending[0].Verifier != qa.Name {
-		t.Fatalf("wrong unresolved submissions: %+v", pending)
+	snap := mustGetTaskSnapshot(t, ctx, coord, taskID)
+	if len(snap.Deliveries) != 1 || snap.Deliveries[0].VerifierID != qa.ID || snap.Deliveries[0].Seq != submission.Post.Seq || snap.Deliveries[0].Status != protocol.DeliveryPending {
+		t.Fatalf("wrong pending delivery: %+v", snap.Deliveries)
 	}
 	close(releaseReport)
 	select {
@@ -91,8 +87,9 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	if err != nil || completed.Status != protocol.TaskCompleted {
 		t.Fatalf("complete after report: %+v (%v)", completed, err)
 	}
-	posts, err := coord.Store().ListBoardPosts(ctx, taskID, submission.Post.Seq, 0)
-	if err != nil || len(posts) != 2 || posts[0].Kind != protocol.PostVerifyPass || posts[1].Kind != protocol.PostTaskCompleted {
+	board, err := coord.ReadBoard(ctx, taskID, "", submission.Post.Seq, 0, nil)
+	posts := board.Posts
+	if err != nil || len(posts) != 2 || posts[0].Kind != protocol.PostVerdict || posts[1].Kind != protocol.PostTaskCompleted {
 		t.Fatalf("expected the persisted verdict to precede completion, got %+v (%v)", posts, err)
 	}
 	workers, err := coord.Store().ListWorkers(ctx, taskID)
@@ -106,221 +103,166 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	}
 }
 
-func TestCompleteTaskRecordsLeadAcceptanceOfActualSubmission(t *testing.T) {
-	ctx := context.Background()
-	coord, repoDir, _ := newTestCoordinator(t, nil, nil, -1)
-	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
-		WorkspacePath: repoDir, Title: "Lead review", Goal: "Record explicit acceptance", LeadAgent: protocol.AgentAntigravity,
-	})
-	taskID := created.Task.ID
-	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", ProfileID: "self", Brief: "deliver changes"})
-	sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "proposed changes"})
-	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: "lead", Kind: protocol.PostVerifyPass, Body: "invented verdict",
-	}); !protocol.IsCode(err, protocol.ErrForbidden) {
-		t.Fatalf("ordinary board message bypassed verdict provenance: %v", err)
+func TestEachAssignmentBlocksUntilExplicitVerdict(t *testing.T) {
+	ctx := t.Context()
+	c, repo, _ := newTestCoordinator(t, nil, nil, -1)
+	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "review", LeadAgent: "agy"}).Task.ID
+	worker := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "reviewer", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
+	first := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, Summary: "first"})
+	second := postHandoffAssignment(t, c, worker.Worker, protocol.AssignmentReview, "check another module")
+	if _, err := c.Submit(ctx, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, Summary: "ambiguous"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("ambiguous delivery: %v", err)
 	}
-	misleading := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
-		AuthorID: "lead", Body: "claimed a verification result in progress text",
-	})
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("normal completion accepted a text claim: %v", err)
+	next := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, AssignmentSeq: second.Seq, Summary: "second"})
+	_, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: next.Post.Seq, Result: protocol.VerdictPass, Summary: "reviewed second"})
+	testutil.NoError(t, err)
+	if _, err := c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), fmt.Sprintf("#%d", first.Post.Seq)) {
+		t.Fatalf("missing unresolved first report: %v", err)
 	}
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{AcceptSubmits: []int64{misleading.Post.Seq}, Reason: "reviewed"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("accepted a post that was not a submission: %v", err)
-	}
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{AcceptSubmits: []int64{sub.Post.Seq}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("accepted without a reason: %v", err)
-	}
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{
-		AcceptSubmits: []int64{sub.Post.Seq}, Reason: "Lead ran the reported checks and inspected the diff",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	snap, err := coord.GetTaskSnapshot(ctx, taskID)
-	if err != nil || snap.Task.Status != protocol.TaskCompleted || snap.WorkerStates[0].UnverifiedSubmitSeq != 0 || snap.Workers[0].VerifiedSHA != "" {
-		t.Fatalf("lead acceptance should clear the pending state without claiming independent verification: %+v (%v)", snap, err)
-	}
-	board, err := coord.ListBoardBySeqs(ctx, taskID, []int64{sub.Post.Seq, snap.LatestBoardSeq}, "")
-	if err != nil || len(board.Posts) != 2 || board.Posts[0].Kind != protocol.PostSubmitVerify ||
-		board.Posts[1].Kind != protocol.PostTaskCompleted || board.Posts[1].AuthorID != protocol.MemberLead ||
-		!strings.Contains(board.Posts[1].Body, "Lead ran the reported checks") {
-		t.Fatalf("expected the original post and auditable completion: %+v (%v)", board, err)
-	}
+	_, err = c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: first.Post.Seq, Result: protocol.VerdictDiscard, Summary: "no longer needed"})
+	testutil.NoError(t, err)
+	_, err = c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
 }
 
-func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *testing.T) {
-	ctx := context.Background()
-	woke := make(chan string, 8)
-	runtime := newScriptedRuntime(func(_ context.Context, cfg SessionConfig) (WorkerSession, error) {
-		return &scriptedSession{
-			id: "sess-" + cfg.WorkerID,
-			onPrompt: func(_ context.Context, text string, _ *scriptedSession) (TurnResult, error) {
-				woke <- cfg.WorkerID + ":" + cfg.WorkerName + ":" + text
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
-	})
-	wt := newStubWorktree()
-	coord, repoDir, homeDir := newTestCoordinator(t, runtime, wt, -1)
-	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
-		WorkspacePath: repoDir, Title: "Multi-round work", Goal: "Round 1 goal", LeadAgent: protocol.AgentAntigravity,
-	})
-	taskID := created.Task.ID
-
-	// Round 1: fixer + verifier complete and close the task.
-	f1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 1 fix", Verifier: "verifier"})
-	v1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 1 verify"})
-	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, f1.Worker.ID, v1.Worker.ID)
-	for len(woke) > 0 {
-		<-woke
+func TestReopenIsolatesSameNameAcrossRestart(t *testing.T) {
+	ctx := t.Context()
+	c, repo, _ := newTestCoordinator(t, nil, nil, -1)
+	req := protocol.CreateTaskRequest{WorkspacePath: repo, Title: "review", LeadAgent: "agy", Isolated: true}
+	id := mustCreateTask(t, ctx, c, req).Task.ID
+	worker := protocol.SpawnWorkerRequest{Name: "reviewer", ProfileID: "self", InitialAssignment: protocol.AssignmentReview, Brief: "round one"}
+	old := mustSpawnWorker(t, ctx, c, id, worker)
+	token, ok := c.WorkerToken(old.Worker.ID)
+	if !ok || !c.ValidateWorkerToken(old.Worker.ID, token) {
+		t.Fatal("worker grant missing before close")
 	}
-
-	sub1 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: f1.Worker.ID, Summary: "round 1 submit"})
-	// Wait for the async @verifier wake triggered by SubmitVerify (with Verifier:"verifier")
-	// to complete so @verifier does not enter a turn concurrently with CompleteTask.
-	select {
-	case msg := <-woke:
-		if !strings.HasPrefix(msg, v1.Worker.ID+":") {
-			// Drain any initial turn if buffered, then wait for v1 submit notification.
-			select {
-			case <-woke:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for verifier wake after SubmitVerify")
+	first := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: old.Worker.ID, Summary: "private report"})
+	_, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: first.Post.Seq, Result: protocol.VerdictPass, Summary: "checked"})
+	testutil.NoError(t, err)
+	_, err = c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+	req.ReuseTaskID = id
+	if _, err := c.CreateTask(ctx, req); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("implicit reopen: %v", err)
+	}
+	req.Reopen = true
+	round := mustCreateTask(t, ctx, c, req).Task
+	if round.ID != id || round.Round != 2 || !round.Isolated {
+		t.Fatalf("bad round: %+v", round)
+	}
+	worker.Brief = "round two"
+	fresh := mustSpawnWorker(t, ctx, c, id, worker)
+	if fresh.Worker.ID == old.Worker.ID || c.ValidateWorkerToken(fresh.Worker.ID, token) {
+		t.Fatal("old grant transferred to a new worker")
+	}
+	if _, err := c.RetryWorker(ctx, id, old.Worker.ID, protocol.RetryWorkerRequest{}); !protocol.IsCode(err, protocol.ErrNotFound) {
+		t.Fatalf("stale retry: %v", err)
+	}
+	db := c.Store().Path()
+	freshToken, ok := c.WorkerToken(fresh.Worker.ID)
+	if !ok || !c.ValidateWorkerToken(fresh.Worker.ID, freshToken) {
+		t.Fatal("expected a valid grant before daemon restart")
+	}
+	testutil.NoError(t, c.Close())
+	c = openStoredTestCoordinator(t, ctx, db, Config{MonitorInterval: -1})
+	if c.ValidateWorkerToken(fresh.Worker.ID, freshToken) {
+		t.Fatal("restart retained stale credentials")
+	}
+	snap := mustGetTaskSnapshot(t, ctx, c, id)
+	if len(snap.Workers) != 1 || snap.Workers[0].ID != fresh.Worker.ID || snap.Workers[0].Status != protocol.WorkerStopped || len(snap.Deliveries) != 0 || len(snap.Assignments) != 1 || snap.Assignments[0].Body != "round two" {
+		t.Fatalf("wrong round snapshot: %+v", snap)
+	}
+	for _, seqs := range [][]int64{nil, {first.Post.Seq, fresh.AssignmentPost.Seq}} {
+		board, err := c.ReadBoard(ctx, id, fresh.Worker.ID, 0, 0, seqs)
+		testutil.NoError(t, err)
+		for _, p := range board.Posts {
+			if p.Round != 2 {
+				t.Fatalf("leaked historic post: %+v", p)
 			}
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for verifier wake after SubmitVerify")
-	}
-	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
-		VerifierID: v1.Worker.ID, TargetID: f1.Worker.ID, RefSHA: sub1.RefSHA,
-		SubmitPostSeq: sub1.Post.Seq, Result: protocol.VerifyPass, Summary: "round 1 verified",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, v1.Worker.ID)
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Summary: "round 1 done"}); err != nil {
-		t.Fatalf("complete round 1: %v", err)
-	}
-
-	before := mustGetTaskSnapshot(t, ctx, coord, taskID)
-	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "follow up", Recipients: []string{"fixer"}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("automatic reopen addressed to prior-round worker: %v", err)
-	}
-	after, err := coord.GetTaskSnapshot(ctx, taskID)
-	if err != nil || after.Task.Status != protocol.TaskCompleted || after.Task.Round != 1 || after.LatestBoardSeq != before.LatestBoardSeq {
-		t.Fatalf("invalid post reopened task: %+v (%v)", after, err)
-	}
-
-	// Reopen in-place for Round 2 with a new goal.
-	snap2, err := coord.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "follow-up polish", Goal: "Round 2 goal"})
-	testutil.NoError(t, err, "ReopenTask")
-	if snap2.Task.Status != protocol.TaskActive || snap2.Task.Round != 2 || snap2.Task.Goal != "Round 2 goal" {
-		t.Fatalf("unexpected reopened snapshot: %+v", snap2.Task)
-	}
-
-	// Drain round 1 wakeup tokens before Round 2 actions.
-	for len(woke) > 0 {
-		<-woke
-	}
-
-	// Spawn fresh @fixer and @verifier with the exact same names in Round 2.
-	f2 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 2 fix", Verifier: "verifier"})
-	v2 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 2 verify"})
-	if f2.Worker.Round != 2 || v2.Worker.Round != 2 || f2.Worker.ID == f1.Worker.ID {
-		t.Fatalf("expected distinct round 2 workers, f1=%+v f2=%+v", f1.Worker, f2.Worker)
-	}
-	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, f2.Worker.ID, v2.Worker.ID)
-
-	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Recipients: []string{f1.Worker.ID}, Body: "stale ID"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("stale worker ID routed to same-name worker: %v", err)
-	}
-	// @all broadcast in Round 2 must never wake Round 1 stopped workers.
-	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"all"}, Body: "round 2 check-in",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(150 * time.Millisecond)
-	for len(woke) > 0 {
-		msg := <-woke
-		if strings.HasPrefix(msg, f1.Worker.ID+":") || strings.HasPrefix(msg, v1.Worker.ID+":") {
-			t.Fatalf("@all woke prior-round worker: %s", msg)
+		if len(board.Posts) == 0 || board.Posts[len(board.Posts)-1].Body != "round two" {
+			t.Fatal("lost new assignment")
 		}
 	}
-
-	// Round 2 submission cannot be satisfied by Round 1 pass, and must verify cleanly in Round 2.
-	sub2 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: f2.Worker.ID, Summary: "round 2 submit"})
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("expected unverified Round 2 submit to block CompleteTask, got %v", err)
-	}
-	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
-		VerifierID: v2.Worker.ID, TargetID: f2.Worker.ID, RefSHA: sub2.RefSHA,
-		SubmitPostSeq: sub2.Post.Seq, Result: protocol.VerifyPass, Summary: "round 2 verified",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, v2.Worker.ID)
-
-	// Cold daemon restart before final CompleteTask: prior-round workers must remain stopped, round=2 preserved.
-	coord.Close()
-	coord2, err := New(Config{
-		Store:              coord.Store(),
-		Runtime:            runtime,
-		Worktree:           wt,
-		GlobalProfilesPath: filepath.Join(filepath.Dir(homeDir), "config", "profiles.yaml"),
-		GlobalPolicyPath:   filepath.Join(filepath.Dir(homeDir), "config", "policy.yaml"),
-		HomeDir:            homeDir,
-		LookPath: fakeLookPath(map[string]string{
-			"agy":       "/opt/homebrew/bin/agy",
-			"codex":     "/opt/homebrew/bin/codex",
-			"codex-acp": "/opt/homebrew/bin/codex-acp",
-		}),
-		MonitorInterval: -1,
-	})
-	testutil.NoError(t, err, "rehydrate coordinator")
-	defer coord2.Close()
-	rehydratedSnap, err := coord2.GetTaskSnapshot(ctx, taskID)
-	if err != nil || rehydratedSnap.Task.Round != 2 || rehydratedSnap.Task.Status != protocol.TaskActive {
-		t.Fatalf("unexpected post-restart snapshot: %+v (%v)", rehydratedSnap, err)
-	}
-	r1Fix, _ := coord2.Store().GetWorker(ctx, f1.Worker.ID)
-	if r1Fix.Status != protocol.WorkerStopped || r1Fix.Round != 1 {
-		t.Fatalf("expected Round 1 fixer to remain stopped at round 1 after restart, got %+v", r1Fix)
-	}
-	if _, err := coord2.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Summary: "round 2 done"}); err != nil {
-		t.Fatalf("complete round 2 after restart: %v", err)
-	}
-
-	// Terminal tasks (cancelled/failed) must still reject ReopenTask with ErrConflict.
-	cancelled := mustCreateTask(t, ctx, coord2, protocol.CreateTaskRequest{
-		WorkspacePath: repoDir, Title: "Cancelled work", Goal: "cancel me", LeadAgent: protocol.AgentAntigravity,
-	})
-	if _, err := coord2.CancelTask(ctx, cancelled.Task.ID, protocol.CancelTaskRequest{Reason: "abort"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := coord2.ReopenTask(ctx, cancelled.Task.ID, protocol.ReopenTaskRequest{Reason: "should fail"}); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("expected ErrConflict reopening cancelled task, got %v", err)
+	history, err := c.ReadBoard(ctx, id, protocol.MemberLead, 0, 0, []int64{first.Post.Seq})
+	testutil.NoError(t, err)
+	if len(history.Posts) != 1 || history.Posts[0].Body != "private report" {
+		t.Fatal("missing explicit lead history")
 	}
 }
 
-func TestNewAssignmentCannotSupersedeAnotherAssignmentsSubmission(t *testing.T) {
-	worker := protocol.Worker{ID: "member1", Name: "sol"}
-	assignment := func(seq int64) protocol.BoardPost {
-		return protocol.BoardPost{Seq: seq, Kind: protocol.PostAssignment, AuthorID: protocol.MemberLead, Recipients: []string{worker.Name}, Metadata: map[string]any{"assignment_type": "implementation", "target_worker_id": worker.ID, "target_worker_name": worker.Name}}
+func TestSnapshotAndWaitLeaveVersionChecksToMutations(t *testing.T) {
+	ctx := t.Context()
+	wt := newStubWorktree()
+	c, repo, _ := newTestCoordinator(t, nil, wt, -1)
+	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "verify", LeadAgent: "codex", WorktreeMode: protocol.WorktreeOn}).Task.ID
+	worker := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self"})
+	sub := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, Summary: "first candidate"})
+	seq := sub.Post.Seq
+	for range 2 {
+		board, err := c.ReadBoard(ctx, id, "", 0, 0, []int64{seq})
+		if err != nil || len(board.Posts) != 1 || board.Posts[0].Body != "first candidate" {
+			t.Fatalf("board: %+v %v", board, err)
+		}
+		s := mustGetTaskSnapshot(t, ctx, c, id)
+		if s.UnreadLeadCount != 1 || s.Task.LeadWaitSeq != 0 || s.WorkerStates[0].UnverifiedSubmitSeq != seq || s.WorkerStates[0].WaitingOn != protocol.MemberLead {
+			t.Fatalf("passive read changed state: %+v", s)
+		}
 	}
-	submit := func(seq, assignmentSeq int64) protocol.BoardPost {
-		return protocol.BoardPost{Seq: seq, Kind: protocol.PostSubmitVerify, AuthorID: worker.Name, Recipients: []string{protocol.MemberLead}, Metadata: map[string]any{"assignment_seq": assignmentSeq, "author_worker_id": worker.ID}}
+	for _, since := range []*int64{&worker.AssignmentPost.Seq, nil} {
+		ev, err := c.Wait(ctx, id, since, time.Second)
+		if err != nil || ev.Type != protocol.EventReadyForLead || ev.Seq != seq {
+			t.Fatalf("delivery not received: %+v %v", ev, err)
+		}
 	}
-	history := []protocol.BoardPost{assignment(1), submit(2, 1), assignment(3)}
-	if err := checkSubmissionAssignment(history, worker.ID, 1); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("late retry from first assignment could deliver the second: %v", err)
+	if wt.anchorSeq != 1 || wt.verifyCalls != 0 {
+		t.Fatal("passive read invoked Git")
 	}
-	history = append(history, submit(4, 3), submit(5, 3))
-	req := protocol.CompleteTaskRequest{AcceptSubmits: []int64{5}, Reason: "Reviewed latest output"}
-	if err := evaluateTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, pendingAssignments(history), nil); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "#2 @sol") {
-		t.Fatalf("the first assignment should still need acceptance: %v", err)
+	if s := mustGetTaskSnapshot(t, ctx, c, id); s.UnreadLeadCount != 0 || s.Task.LeadWaitSeq != seq || s.Deliveries[0].Status != protocol.DeliveryPending {
+		t.Fatalf("wait must only advance its cursor: %+v", s)
 	}
-	req.AcceptSubmits = []int64{2, 5}
-	testutil.NoError(t, evaluateTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, pendingAssignments(history), nil))
+	req := protocol.MergeRequest{WorkerID: worker.Worker.ID, UserAuthorized: true, TargetBranch: "main", ExpectedSHA: sub.RefSHA}
+	if _, err := c.MergeWorker(ctx, id, req); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("unverified merge: %v", err)
+	}
+	_, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: seq, Result: protocol.VerdictPass, Summary: "verified"})
+	testutil.NoError(t, err)
+	req.UserAuthorized = false
+	if _, err := c.MergeWorker(ctx, id, req); !protocol.IsCode(err, protocol.ErrMergeNotAuthorized) {
+		t.Fatalf("unauthorized merge: %v", err)
+	}
+	req.UserAuthorized = true
+	wt.mergeErr = "non_fast_forward"
+	merged, err := c.MergeWorker(ctx, id, req)
+	if err != nil || merged.Merged || merged.TaskStatus != protocol.TaskWaitingMerge {
+		t.Fatalf("failed to preserve branch: %+v %v", merged, err)
+	}
+	db := c.Store().Path()
+	testutil.NoError(t, c.Close())
+	c = openStoredTestCoordinator(t, ctx, db, Config{MonitorInterval: -1, Worktree: wt, LookPath: fakeLookPath(map[string]string{"codex": "/fake/codex", "codex-acp": "/fake/codex-acp"}), DisableGlobalConfig: true})
+	snap := mustGetTaskSnapshot(t, ctx, c, id)
+	if len(snap.WaitingMerge) != 1 || snap.WaitingMerge[0].HeadSHA != sub.RefSHA || snap.Task.LeadWaitSeq != seq || !strings.Contains(snap.NextAction, wt.mergeErr) {
+		t.Fatalf("missing durable pending merge: %+v", snap)
+	}
+	event, err := c.Wait(ctx, id, nil, time.Second)
+	if err != nil || event.Type != protocol.EventMergeConflict || event.Merge == nil || event.Merge.Reason != wt.mergeErr {
+		t.Fatalf("missing merge pause: %+v %v", event, err)
+	}
+	event, err = c.Wait(ctx, id, nil, 20*time.Millisecond)
+	if err != nil || event.Type != protocol.EventHeartbeat {
+		t.Fatalf("duplicate event: %+v %v", event, err)
+	}
+	wt.headByWorker[worker.Worker.Name] = "another-version"
+	if _, err := c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("completion ignored drift: %v", err)
+	}
+	_, err = c.RetryWorker(ctx, id, worker.Worker.ID, protocol.RetryWorkerRequest{})
+	testutil.NoError(t, err)
+	next := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, AssignmentSeq: worker.AssignmentPost.Seq, Summary: "next candidate"})
+	if next.RefSHA == sub.RefSHA || next.Worker.VerifiedSHA != "" || len(mustGetTaskSnapshot(t, ctx, c, id).WaitingMerge) != 0 {
+		t.Fatal("replacement inherited verification or merge pause")
+	}
+	if _, err := c.MergeWorker(ctx, id, req); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("merged stale version: %v", err)
+	}
 }

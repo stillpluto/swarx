@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"net/http"
+	"strings"
 
+	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/evidence"
 	"github.com/stillpluto/swarx/internal/protocol"
 )
@@ -12,9 +14,7 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request, id string
 	if err := decodeJSONBody(r, &req, false); err != nil {
 		return err
 	}
-	unlock := s.lockLead(id)
-	defer unlock()
-	status, err := s.coord.ControlContext(r.Context(), id, leadSource(r), req)
+	status, err := s.coord.ControlContext(r.Context(), id, strings.TrimSpace(r.Header.Get(client.HeaderContextSource)), req)
 	if err != nil {
 		return err
 	}
@@ -33,8 +33,6 @@ func (s *Server) handleContextIngest(w http.ResponseWriter, r *http.Request) err
 		writeJSON(w, http.StatusOK, protocol.ContextIngestResponse{})
 		return nil
 	}
-	unlock := s.lockLead(taskID)
-	defer unlock()
 	result, err := s.coord.IngestContext(r.Context(), taskID, generation, req)
 	if err != nil {
 		return err

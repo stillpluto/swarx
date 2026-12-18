@@ -30,8 +30,7 @@ export default function (pi) {
     pi.registerMcpServer(srv.name, mcpCfg);
   }
 
-  // Always install the permission gate unconditionally in worker mode so no
-  // tool can execute without explicit Go-side approval (fail closed).
+  // The worker guard answers each tool call immediately in Go.
   pi.on("tool_call", async (event, ctx) => {
     try {
       const payload = JSON.stringify({
@@ -50,7 +49,7 @@ export default function (pi) {
       }
       return {
         block: true,
-        reason: "Blocked by Swarx permission policy",
+        reason: "Blocked by Swarx worker guard; see the worker warning for the reason.",
       };
     } catch (err) {
       return {

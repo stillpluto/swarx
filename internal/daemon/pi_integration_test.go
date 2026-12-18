@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -15,22 +14,19 @@ import (
 )
 
 type piTurnObserved struct {
-	Model          string
-	Thinking       string
-	ResumeID       string
-	SSHReadAllowed *bool
+	Model                                         string
+	Thinking                                      string
+	ResumeID                                      string
+	GuardChecked                                  bool
+	GuardAllowed, GuardRejected, UnknownCancelled bool
 }
 
-func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
+func TestPiNativeDriverSelfCatalogGuardAndSwitch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
 	var opens atomic.Int32
 	turnsCh := make(chan piTurnObserved, 8)
-	fakeHome := t.TempDir()
-	sshKey := filepath.Join(fakeHome, ".ssh", "id_rsa")
-	testutil.NoError(t, os.MkdirAll(filepath.Dir(sshKey), 0o700))
-	testutil.NoError(t, os.WriteFile(sshKey, []byte("PRIVATE"), 0o600))
 
 	piDrv := acp.NewPiDriver(acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
 		sessID := "pi-sess-" + string(rune('0'+opens.Add(1)))
@@ -51,10 +47,14 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 					ResumeID: spec.ResumeSessionID,
 				}
 				if turn.Nonce != "" && turn.Model.Provider == "relay" {
-					// Trigger a hard-deny read of ~/.ssh/id_rsa through the permission bridge.
-					turn.BridgePermission("perm-ssh", "tc-ssh", "read", spec.Cwd, map[string]any{"path": sshKey})
-					allowed, _ := turn.ReceiveUI()["confirmed"].(bool)
-					obs.SSHReadAllowed = &allowed
+					obs.GuardChecked = true
+					turn.BridgePermission("perm-safe", "tc-safe", "bash", spec.Cwd, map[string]any{"command": "git status"})
+					obs.GuardAllowed, _ = turn.ReceiveUI()["confirmed"].(bool)
+					turn.BridgePermission("perm-destructive", "tc-destructive", "bash", spec.Cwd, map[string]any{"command": "git push --force"})
+					rejected, present := turn.ReceiveUI()["confirmed"].(bool)
+					obs.GuardRejected = present && !rejected
+					turn.Send(map[string]any{"type": "extension_ui_request", "id": "unknown", "method": "confirm", "title": "Unknown prompt", "message": "Continue?"})
+					obs.UnknownCancelled, _ = turn.ReceiveUI()["cancelled"].(bool)
 				}
 				turnsCh <- obs
 				turn.Complete("done")
@@ -68,88 +68,46 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 	_, cli, repo := startTestDaemon(t, func(cfg *Config) {
 		cfg.Runtime = nil
 		cfg.ACPPool = acp.NewClientPool(reg)
-		cfg.HomeDir = fakeHome
 		cfg.LookPath = fakeLookPath(map[string]string{"pi": "/Users/example/.local/bin/pi"})
 	})
 
-	// 1. Before authorization: passive list, model discovery, ad-hoc spawn, and synthesized self MUST invoke pi 0 times.
-	listResp, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{
-		WorkspacePath: repo,
-		LeadAgent:     "pi",
-		IncludeDetect: true,
-		IncludeModels: true,
-	})
-	testutil.NoError(t, err, "ListProfiles unauthorized")
+	listReq := protocol.ListProfilesRequest{WorkspacePath: repo, LeadAgent: "pi", IncludeDetect: true}
+	passive, err := cli.ListProfiles(ctx, listReq)
+	testutil.NoError(t, err, "passive ListProfiles")
 	if opens.Load() != 0 {
-		t.Fatalf("unauthorized pi was executed %d times during ListProfiles", opens.Load())
+		t.Fatalf("passive Pi discovery started %d drivers", opens.Load())
 	}
-	for _, c := range listResp.Candidates {
-		if c.Agent == protocol.AgentPi && c.Authorized {
-			t.Fatalf("expected pi candidate authorized=false before explicit profile, got %+v", c)
+	if len(passive.Profiles) != 1 || passive.Profiles[0].ID != "self" || passive.Profiles[0].Agent != "pi" {
+		t.Fatalf("expected synthesized Pi self: %+v", passive.Profiles)
+	}
+	listReq.IncludeModels = true
+	list, err := cli.ListProfiles(ctx, listReq)
+	testutil.NoError(t, err, "explicit model scan")
+	var piCat *protocol.ModelCatalog
+	for i := range list.Catalogs {
+		if list.Catalogs[i].Agent == protocol.AgentPi {
+			piCat = &list.Catalogs[i]
 		}
 	}
-	for _, p := range listResp.Profiles {
-		if p.ID == "self" && p.Agent == protocol.AgentPi {
-			t.Fatalf("expected unauthorized pi self NOT to be exposed in Profiles, got %+v", listResp.Profiles)
-		}
+	if opens.Load() != 1 || piCat == nil || len(piCat.Models) != 2 || piCat.DefaultModel != "ollama/default-a" {
+		t.Fatalf("unexpected direct Pi catalog: %+v (opens=%d)", list.Catalogs, opens.Load())
 	}
-
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
-		WorkspacePath: repo,
-		Title:         "Pi driver integration",
-		Goal:          "Verify native pi driver lifecycle",
-		LeadAgent:     "pi",
+		WorkspacePath: repo, Title: "Pi driver integration", LeadAgent: "pi", WorktreeMode: protocol.WorktreeOff,
 	})
 	testutil.NoError(t, err, "CreateTask")
-	if _, err := cli.SetApprovalMode(ctx, task.Task.ID, protocol.SetApprovalModeRequest{
-		Mode:      protocol.ApprovalAlwaysAllow,
-		UpdatedBy: protocol.MemberUser,
-	}); err != nil {
-		t.Fatalf("SetApprovalMode: %v", err)
-	}
 	if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
-		Name:      "unauth-self",
-		ProfileID: "self",
-		Brief:     "should fail without explicit pi authorization",
-	}); !protocol.IsCode(err, protocol.ErrProfileNotFound) && !protocol.IsCode(err, protocol.ErrProfileNotAllowed) {
-		t.Fatalf("expected ErrProfileNotFound/ErrProfileNotAllowed for unauthorized pi self, got %v", err)
-	}
-	if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
-		Name:  "unauth-adhoc",
-		Agent: "pi",
-		Model: "relay/example-fast",
-		Brief: "should fail without explicit pi authorization",
-	}); !protocol.IsCode(err, protocol.ErrProfileNotAllowed) {
-		t.Fatalf("expected ErrProfileNotAllowed for unauthorized ad-hoc pi, got %v", err)
-	}
-	if opens.Load() != 0 {
-		t.Fatalf("unauthorized pi was executed %d times", opens.Load())
-	}
-
-	// 2. Explicitly authorize pi via profiles.yaml (default preset + explicit preset).
-	if _, err := cli.SetProfile(ctx, protocol.SetProfileRequest{
-		Scope: "global",
-		ID:    "pi-default",
-		Agent: "pi",
+		Name: "native-self", ProfileID: "self", InitialAssignment: protocol.AssignmentReview, Brief: "inspect", Worktree: protocol.WorktreeOff,
 	}); err != nil {
-		t.Fatalf("SetProfile pi-default: %v", err)
+		t.Fatal(err)
 	}
-
-	authList, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{
-		WorkspacePath: repo,
-		LeadAgent:     "agy",
-		IncludeDetect: true,
-		IncludeModels: true,
-	})
-	testutil.NoError(t, err, "ListProfiles authorized")
-	var piCat *protocol.ModelCatalog
-	for i := range authList.Catalogs {
-		if authList.Catalogs[i].Agent == protocol.AgentPi {
-			piCat = &authList.Catalogs[i]
+	select {
+	case own := <-turnsCh:
+		if own.Model != "ollama/default-a" || own.Thinking != "medium" {
+			t.Fatalf("self lost inherited defaults: %+v", own)
 		}
-	}
-	if piCat == nil || len(piCat.Models) != 2 || piCat.DefaultModel != "ollama/default-a" {
-		t.Fatalf("unexpected pi catalog: %+v", authList.Catalogs)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 
 	// 3. Per-model thinking validation rejects unsupported xhigh for relay/example-fast.
@@ -163,47 +121,46 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		t.Fatalf("expected invalid_argument for unsupported thinking xhigh, got %v", err)
 	}
 
-	// 4. Spawn ad-hoc relay/example-fast + high thinking; verify hard-deny ~/.ssh read under always_allow.
+	// Spawn the direct model and check both sides of the synchronous worker guard.
 	spawned, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 		Name:     "pi-bee",
 		Agent:    "pi",
 		Model:    "relay/example-fast",
 		Thinking: "high",
 		Brief:    "do work",
+		Worktree: protocol.WorktreeOff,
 	})
 	testutil.NoError(t, err, "SpawnWorker pi-bee")
-	obs1 := <-turnsCh
+	var obs1 piTurnObserved
+	select {
+	case obs1 = <-turnsCh:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	if obs1.Model != "relay/example-fast" || obs1.Thinking != "high" {
 		t.Fatalf("expected relay/example-fast high, got %+v", obs1)
 	}
-	if obs1.SSHReadAllowed == nil || *obs1.SSHReadAllowed {
-		t.Fatalf("expected ~/.ssh/id_rsa read to be hard-denied under always_allow, got %+v", obs1)
-	}
-	// Verify permission audit recorded policy_auto deny.
-	permsResp, err := cli.ListPermissions(ctx, task.Task.ID, false)
-	testutil.NoError(t, err, "ListPermissions")
-	foundDenyAudit := false
-	for _, perm := range permsResp.Permissions {
-		if perm.WorkerID == spawned.Worker.ID && perm.Decision == protocol.DecisionDeny && perm.DecidedBy == protocol.DecidedByPolicyAuto {
-			foundDenyAudit = true
-		}
-	}
-	if !foundDenyAudit {
-		t.Fatalf("expected policy_auto deny audit entry for ~/.ssh read, got %+v", permsResp.Permissions)
+	if !obs1.GuardChecked || !obs1.GuardAllowed || !obs1.GuardRejected || !obs1.UnknownCancelled {
+		t.Fatalf("unexpected guard decisions: %+v", obs1)
 	}
 
-	// 5. Switch from explicit relay/example-fast to pi-default (omitted model/thinking):
+	// 5. Switch from explicit relay/example-fast to self (omitted model/thinking):
 	// must NOT resume stale session carrying relay/example-fast (C05).
 	switched, err := cli.SwitchProfile(ctx, task.Task.ID, spawned.Worker.ID, protocol.SwitchProfileRequest{
-		ProfileID: "pi-default",
+		ProfileID: "self",
 		Reason:    "revert to pi default",
 	})
-	testutil.NoError(t, err, "SwitchWorkerProfile pi-default")
+	testutil.NoError(t, err, "SwitchWorkerProfile self")
 	if switched.Handoff != "context_injection" {
 		t.Fatalf("expected fresh context_injection handoff when reverting to default, got %q", switched.Handoff)
 	}
-	obs2 := <-turnsCh
+	var obs2 piTurnObserved
+	select {
+	case obs2 = <-turnsCh:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	if obs2.ResumeID != "" || obs2.Model != "ollama/default-a" || obs2.Thinking != "medium" {
-		t.Fatalf("expected reverted pi-default to run fresh with driver defaults, got %+v", obs2)
+		t.Fatalf("expected reverted self to run fresh with driver defaults, got %+v", obs2)
 	}
 }

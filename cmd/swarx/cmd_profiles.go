@@ -67,7 +67,7 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
 	fs.Var(&allowlist, "allow", "Task-level allowlist profile IDs (repeatable or comma-separated)")
 	fs.BoolVar(&refresh, "refresh", false, "Force authorized drivers to refresh their model choices")
-	fs.BoolVar(&includeDetect, "detect", false, "Include locally installed unauthorized CLI candidates")
+	fs.BoolVar(&includeDetect, "detect", false, "Include detected drivers and their authorization status")
 
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
@@ -128,7 +128,7 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 			}
 		}
 		if len(resp.Candidates) > 0 {
-			fmt.Fprintln(w, "\nDetected CLI candidates (not automatically authorized):")
+			fmt.Fprintln(w, "\nDetected CLI candidates:")
 			for _, c := range resp.Candidates {
 				fmt.Fprintf(w, "  %-10s binary=%-8s status=%-13s driver=%s authorized=%v\n",
 					c.Agent, c.Binary, labelIf(c.Installed, "installed", "not installed"), detectedDriverLabel(c), c.Authorized)
@@ -141,7 +141,7 @@ func (a *invocation) cmdProfilesSet(ctx context.Context, args []string) int {
 	var req protocol.SetProfileRequest
 	fs := a.newFlagSet("profiles set")
 	fs.StringVar(&req.ID, "id", "", "Profile ID (required)")
-	fs.StringVar(&req.Agent, "agent", "", "Official agent CLI identifier, e.g. agy or codex (required)")
+	fs.StringVar(&req.Agent, "agent", "", "Driver: agy, codex, claude, pi or opencode (required)")
 	fs.StringVar(&req.Model, "model", "", "Optional model override (leave empty to inherit official CLI default)")
 	fs.StringVar(&req.Thinking, "thinking", "", "Optional thinking level (leave empty to inherit official CLI default)")
 	fs.StringVar(&req.BestFor, "best-for", "", "Natural-language description of what this profile excels at")
@@ -240,40 +240,4 @@ func (a *invocation) cmdProfilesValidate(ctx context.Context, args []string) int
 		return 1
 	}
 	return code
-}
-
-func (a *invocation) cmdPolicy(ctx context.Context, args []string) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprint(a.Stdout, `Usage:
-  swarx policy <subcommand> [flags]
-
-Subcommands:
-  show    Show effective default approval and merge policy for a workspace (repo > global > baseline)
-
-Config files (precedence: repo > global > baseline):
-  Global: ~/.config/swarx/policy.yaml (or $SWARX_CONFIG_DIR/policy.yaml)
-  Repo:   <repo>/.swarx/policy.yaml
-
-Keys:
-  default_approval_mode:    always_allow (default) | lead_delegated | manual
-  default_allow_lead_merge: false (default) | true
-  rules:                    custom allow / ask / deny rules after built-in denials (see docs/policy.md)
-`)
-		return 0
-	}
-	if args[0] != "show" {
-		return a.failArg("unknown policy subcommand %q (expected show)", args[0])
-	}
-	var workspace string
-	fs := a.newFlagSet("policy show")
-	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
-	if code, ok := a.parseFlags(fs, args[1:]); !ok {
-		return code
-	}
-	resp, err := a.client().GetPolicyDefaults(ctx, a.defaultWorkspace(workspace))
-	return a.result(resp, err, func(w io.Writer) {
-		fmt.Fprintf(w, "Workspace: %s\n", resp.WorkspacePath)
-		fmt.Fprintf(w, "Default approval mode: %s (source=%s)\n", resp.ApprovalMode, resp.ApprovalModeSource)
-		fmt.Fprintf(w, "Default allow_lead_merge: %v (source=%s)\n", resp.AllowLeadMerge, resp.AllowLeadMergeSource)
-	})
 }

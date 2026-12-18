@@ -1198,6 +1198,9 @@ func (s *PiSession) handlePermissionRequest(req piExtensionUIRequest) {
 		return
 	}
 	s.sendExtensionUIResponse(req.ID, res.Outcome)
+	if res.Reason != "" {
+		s.recordWarning(s.NativeSessionID(), res.Reason)
+	}
 }
 
 func (s *PiSession) currentTurn() *piTurnState {

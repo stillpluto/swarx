@@ -33,63 +33,28 @@ func searchTestContext(t *testing.T, s *Store, task protocol.Task, q protocol.Se
 	return result.Results
 }
 
-func TestContextMigrationPreservesExistingTask(t *testing.T) {
+func TestContextReopenDatabasePreservesObservations(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 	workspace := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, workspace.ID, "Task on schema v2", "Keep existing state")
-	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; ALTER TABLE workers DROP COLUMN context_hint_delivered;
-		DELETE FROM schema_migrations WHERE version >= 3`)
-	testutil.NoError(t, err, "prepare v2 database")
+	task := createTestTask(t, ctx, s, workspace.ID, "Task on v2 schema", "Keep captured context")
+	observation := testContextObservation(task)
+	appendTestObservation(t, s, observation)
 	testutil.NoError(t, s.Close())
-	s, err = Open(ctx, s.Path())
-	testutil.NoError(t, err, "upgrade existing database")
+
+	s, err := Open(ctx, s.Path())
+	testutil.NoError(t, err, "reopen v2 database")
 	t.Cleanup(func() { _ = s.Close() })
 	assertSchemaVersionAndFKs(t, s)
 
 	stored, err := s.GetTask(ctx, task.ID)
 	testutil.NoError(t, err, "load preexisting task")
-	if stored.Title != task.Title || stored.Round != task.Round {
-		t.Fatalf("migration changed existing task: %+v", stored)
-	}
-	observation := testContextObservation(stored)
-	appendTestObservation(t, s, observation)
 	if results := searchTestContext(t, s, stored, protocol.SearchContextRequest{Query: observation.Body}); len(results) != 1 {
-		t.Fatalf("migration did not enable context lookup: %+v", results)
+		t.Fatalf("context lookup failed after reopen: %+v", results)
 	}
 }
 
-func TestContextMigrationPreservesV3Observation(t *testing.T) {
-	ctx := t.Context()
-	s := openTestStore(t)
-	workspace := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, workspace.ID, "Task on schema v3", "Preserve captured context")
-	_, err := s.DB().ExecContext(ctx, `DROP TABLE context_observations; ALTER TABLE workers DROP COLUMN context_hint_delivered;
-		DELETE FROM schema_migrations WHERE version >= 4`)
-	testutil.NoError(t, err, "remove current context schema")
-	_, err = s.DB().ExecContext(ctx, migrations[2].sql)
-	testutil.NoError(t, err, "restore context schema v3")
-	_, err = s.DB().ExecContext(ctx, `INSERT INTO context_observations (
-		id, task_id, round, source_conversation_id, tool_call_id, tool_name,
-		observed_at, revision, version_status, body, truncated
-	) VALUES ('obs_v3', ?, ?, 'old-conversation', 'call-v3', 'run_command',
-		'2026-12-14T07:33:00.000000000Z', '', 'unknown', '旧输出', 1)`, task.ID, task.Round)
-	testutil.NoError(t, err, "insert v3 observation")
-	testutil.NoError(t, s.Close())
-	s, err = Open(ctx, s.Path())
-	testutil.NoError(t, err, "upgrade v3 database")
-	t.Cleanup(func() { _ = s.Close() })
-	assertSchemaVersionAndFKs(t, s)
-
-	results := searchTestContext(t, s, task, protocol.SearchContextRequest{Query: "旧输出"})
-	if len(results) != 1 || results[0].ID != "obs_v3" || results[0].Text != "旧输出" || !results[0].Truncated ||
-		results[0].Source != "" || results[0].ExitCode != nil || results[0].Completeness != "" || results[0].Range != "" || results[0].Host != "" ||
-		results[0].Missing != "unknown" || results[0].RecoveredFrom != "" {
-		t.Fatalf("v3 observation changed on upgrade: %+v", results)
-	}
-}
-
-func TestContextSearchLiteralOrderAndUnicodePages(t *testing.T) {
+func TestContextSearchRankAndUnicodePages(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 	workspace := createTestWorkspace(t, ctx, s)
@@ -116,12 +81,20 @@ func TestContextSearchLiteralOrderAndUnicodePages(t *testing.T) {
 		appendTestObservation(t, s, entry)
 	}
 
-	entries := searchTestContext(t, s, task, protocol.SearchContextRequest{Query: needle})
-	if len(entries) != 3 || entries[0].ID <= entries[1].ID || entries[2].ToolCallID != "fraction" ||
-		!entries[0].ObservedAt.Equal(observation.ObservedAt.Add(2*time.Nanosecond)) || !entries[0].ObservedAt.Equal(entries[1].ObservedAt) {
-		t.Fatalf("expected the two newest entries in ID order, then the fractional-second entry: %+v", entries)
+	first, err := s.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Query: needle})
+	testutil.NoError(t, err)
+	entries := first.Results
+	if len(entries) != 3 || entries[0].ToolCallID != "fraction" || entries[1].ToolCallID != "whole-second" ||
+		!entries[0].ObservedAt.Equal(observation.ObservedAt.Add(time.Nanosecond)) ||
+		!entries[2].ObservedAt.Equal(observation.ObservedAt.Add(2*time.Nanosecond)) || first.NextSkip == nil {
+		t.Fatalf("expected the two more relevant short entries, with timestamp breaking ties: %+v", entries)
 	}
-	best := entries[0]
+	best := entries[2]
+	rest, err := s.SearchContext(ctx, task.ID, task.Round, protocol.SearchContextRequest{Query: needle, Skip: first.NextSkip})
+	testutil.NoError(t, err)
+	if len(rest.Results) != 1 || rest.Results[0].ID >= best.ID || rest.NextSkip != nil {
+		t.Fatalf("rank pagination lost or duplicated a same-time match: %+v", rest)
+	}
 	characters := []rune(fullBody)
 	if best.Offset <= 0 || !strings.Contains(best.Text, needle) || utf8.RuneCountInString(best.Text) != 300 ||
 		best.Text != string(characters[best.Offset:best.Offset+300]) || !strings.HasPrefix(best.ID, "obs_") ||
@@ -172,10 +145,15 @@ func TestContextSearchExpandsLargeUnicodeBody(t *testing.T) {
 		hit.Completeness != "full" || hit.Truncated {
 		t.Fatalf("incorrect large body hit: %+v", hit)
 	}
-	page := searchTestContext(t, s, task, protocol.SearchContextRequest{ID: hit.ID, Offset: &hit.Offset})
-	if len(page) != 1 || page[0].Offset != wantOffset || page[0].NextOffset == nil ||
-		*page[0].NextOffset != wantOffset+2048 || !strings.HasPrefix(page[0].Text, hit.Text) {
-		t.Fatal("reported match offset did not expand to a page around the same match")
+	full := []rune(observation.Body)
+	offset := hit.Offset
+	for range 3 {
+		page := searchTestContext(t, s, task, protocol.SearchContextRequest{ID: hit.ID, Offset: &offset})
+		if len(page) != 1 || page[0].Offset != offset || page[0].NextOffset == nil ||
+			*page[0].NextOffset != offset+2048 || page[0].Text != string(full[offset:offset+2048]) {
+			t.Fatal("reported match offset did not expand byte-exactly to original Unicode pages")
+		}
+		offset = *page[0].NextOffset
 	}
 }
 
@@ -264,7 +242,8 @@ func TestContextScopeSurvivesRestartAndRoundChange(t *testing.T) {
 		t.Fatalf("retry after restart = %t, %v", inserted, err)
 	}
 
-	testutil.NoError(t, s.UpdateTaskStatus(ctx, task.ID, protocol.TaskCompleted))
+	_, _, err = s.CompleteTask(ctx, protocol.BoardPost{TaskID: task.ID, Round: task.Round, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted, Body: "done"}, nil)
+	testutil.NoError(t, err)
 	late := observation
 	late.ToolCallID = "late-tool-call"
 	if inserted, err := s.AppendObservation(ctx, late); inserted || !protocol.IsCode(err, protocol.ErrConflict) {

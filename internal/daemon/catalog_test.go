@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/coder/acp-go-sdk"
 	"github.com/stillpluto/swarx/internal/acp"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
 	"github.com/stillpluto/swarx/tests/fakeacp"
-	sdk "github.com/coder/acp-go-sdk"
 )
 
 func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
@@ -57,7 +57,7 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if len(result.Catalogs) != 2 || result.Catalogs[1].DefaultModel != "gpt-5-codex" || len(result.Catalogs[1].Models) != 3 || result.Catalogs[1].DefaultThinking != "medium" {
+			if len(result.Catalogs) != 5 || result.Catalogs[1].DefaultModel != "gpt-5-codex" || len(result.Catalogs[1].Models) != 3 || result.Catalogs[1].DefaultThinking != "medium" {
 				t.Errorf("unexpected discovery %+v", result.Catalogs)
 			}
 		})
@@ -72,7 +72,7 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 	}
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "catalog", LeadAgent: "agy", WorktreeMode: protocol.WorktreeOff})
 	testutil.NoError(t, err)
-	req := protocol.SpawnWorkerRequest{Name: "direct", Agent: "codex", Model: "o4-mini", Thinking: "high", Brief: "inspect"}
+	req := protocol.SpawnWorkerRequest{Name: "direct", InitialAssignment: protocol.AssignmentReview, Agent: "codex", Model: "o4-mini", Thinking: "high", Brief: "inspect"}
 	w, err := cli.SpawnWorker(ctx, task.Task.ID, req)
 	testutil.NoError(t, err)
 	wantTurn := func(model, effort string) {
@@ -131,4 +131,92 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 		t.Fatalf("expected authorized preset: %+v %v", allowed, err)
 	}
 	wantTurn("gpt-5.4-codex", "medium")
+}
+
+func TestACPFiveDriverParityForSelfAndDirectModels(t *testing.T) {
+	// Native Pi covers the same paths in TestPiNativeDriverSelfCatalogGuardAndSwitch.
+	for _, trial := range []struct {
+		agent, binary, model, defaultModel string
+		dialect                            fakeacp.Dialect
+	}{
+		{protocol.AgentAntigravity, "agy", "gemini-flash", "gemini-pro", fakeacp.DialectAntigravity},
+		{protocol.AgentCodex, "codex-acp", "o4-mini", "gpt-5-codex", fakeacp.DialectCodex},
+		{protocol.AgentOpenCode, "opencode", fakeacp.OpenCodeFixtureModel, "opencode/fixture-default", fakeacp.DialectOpenCode},
+		{protocol.AgentClaude, "claude-code-acp", "fast-model", "basic-model", fakeacp.DialectNoThinking},
+	} {
+		t.Run(trial.agent, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var probes atomic.Int32
+			turns := make(chan string, 4)
+			reg := acp.NewDefaultRegistry(acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+				if spec.WorkerID == "" {
+					probes.Add(1)
+				}
+				return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
+					Dialect: trial.dialect, OpenCodeMode: spec.Mode,
+					OnTurn: func(_ context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+						turns <- turn.Config["model"]
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					},
+				})), nil
+			}))
+			_, cli, cwd := startTestDaemon(t, func(cfg *Config) {
+				cfg.Runtime = nil
+				cfg.ACPPool = acp.NewClientPool(reg)
+				cfg.LookPath = fakeLookPath(map[string]string{trial.binary: "/fixture/" + trial.binary, trial.agent: "/fixture/" + trial.agent})
+			})
+			list := protocol.ListProfilesRequest{WorkspacePath: cwd, LeadAgent: trial.agent, IncludeDetect: true, IncludeModels: true}
+			profiles, err := cli.ListProfiles(ctx, list)
+			testutil.NoError(t, err)
+			var found bool
+			for _, cat := range profiles.Catalogs {
+				if cat.Agent == trial.agent && cat.Error == "" && cat.DefaultModel == trial.defaultModel {
+					for _, choice := range cat.Models {
+						found = found || choice.ID == trial.model
+					}
+				}
+			}
+			if !found || probes.Load() != 1 {
+				t.Fatalf("expected direct model scan: %+v (probes=%d)", profiles.Catalogs, probes.Load())
+			}
+			task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: cwd, Title: "Five driver parity", LeadAgent: trial.agent, WorktreeMode: protocol.WorktreeOff})
+			testutil.NoError(t, err)
+			for _, req := range []protocol.SpawnWorkerRequest{
+				{Name: "self", ProfileID: "self", Role: protocol.RoleGeneral, InitialAssignment: protocol.AssignmentReview, Brief: "Inspect directly"},
+				{Name: "direct", Agent: trial.agent, Model: trial.model, Role: protocol.RoleGeneral, InitialAssignment: protocol.AssignmentReview, Brief: "Inspect directly"},
+			} {
+				res, err := cli.SpawnWorker(ctx, task.Task.ID, req)
+				testutil.NoError(t, err)
+				if req.ProfileID == "" && res.Worker.ProfileID != "" {
+					t.Fatalf("direct selection acquired a synthetic preset: %+v", res.Worker)
+				}
+				want := trial.model
+				if req.ProfileID == "self" {
+					want = trial.defaultModel
+				}
+				select {
+				case got := <-turns:
+					if got != want {
+						t.Fatalf("selected %q, want %q", got, want)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			// A self-only allowlist preserves self but disables direct scan/spawn.
+			if _, err := cli.AllowProfiles(ctx, protocol.AllowProfilesRequest{WorkspacePath: cwd, AllowProfiles: []string{"self"}}); err != nil {
+				t.Fatal(err)
+			}
+			list.Refresh = true
+			narrowed, err := cli.ListProfiles(ctx, list)
+			testutil.NoError(t, err)
+			if len(narrowed.Catalogs) != 0 || probes.Load() != 1 {
+				t.Fatalf("model discovery escaped self-only scope: %+v (probes=%d)", narrowed.Catalogs, probes.Load())
+			}
+			if _, err = cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "blocked", Agent: trial.agent, Model: trial.model, Role: protocol.RoleGeneral, Brief: "Must be narrowed"}); !protocol.IsCode(err, protocol.ErrProfileNotAllowed) {
+				t.Fatalf("direct spawn escaped self-only scope: %v", err)
+			}
+		})
+	}
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,9 +43,6 @@ type ContextObservation struct {
 
 const currentContextScope = `task_id = ? AND round = ?
 	AND round = (SELECT round FROM tasks WHERE id = context_observations.task_id)`
-
-const contextStatsSQL = `SELECT count(*), coalesce(sum(length(CAST(body AS BLOB))), 0)
-	FROM context_observations WHERE ` + currentContextScope
 
 // AppendObservation returns false with no error for an already recorded call
 // in the current round, even when that round has reached its storage limit.
@@ -101,7 +99,8 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 			return protocol.NewError(protocol.ErrInvalidArgument, "context observation requires short UTF-8 range and host labels")
 		}
 		var count, bytes int
-		if err := conn.QueryRowContext(ctx, contextStatsSQL, observation.TaskID, round).Scan(&count, &bytes); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT observation_count, body_bytes FROM context_round_usage
+            WHERE task_id = ? AND round = ?`, observation.TaskID, round).Scan(&count, &bytes); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if count >= ContextRoundMaxCount || bytes+len(observation.Body) > ContextRoundMaxBytes {
@@ -111,15 +110,22 @@ func (s *Store) AppendObservation(ctx context.Context, observation ContextObserv
 		// Keep a fixed fractional width so textual order is chronological even
 		// when one observation falls exactly on a whole second.
 		observedAt := observation.ObservedAt.UTC().Format("2006-01-02T15:04:05.000000000Z07:00")
+		id := generateID("obs")
 		_, err = conn.ExecContext(ctx, `INSERT INTO context_observations (
 			id, task_id, round, source_conversation_id, tool_call_id, tool_name,
-			observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host, missing, recovered_from
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, generateID("obs"), observation.TaskID, round,
+			observed_at, revision, version_status, body, truncated, source, exit_code, completeness, source_range, host, missing, recovered_from, body_bytes
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, observation.TaskID, round,
 			observation.SourceConversationID, observation.ToolCallID, observation.ToolName, observedAt,
 			observation.Revision, observation.VersionStatus, observation.Body, observation.Truncated,
-			observation.Source, observation.ExitCode, observation.Completeness, observation.Range, observation.Host, observation.Missing, observation.RecoveredFrom)
-		inserted = err == nil
-		return err
+			observation.Source, observation.ExitCode, observation.Completeness, observation.Range, observation.Host, observation.Missing, observation.RecoveredFrom, len(observation.Body))
+		if err != nil {
+			return err
+		}
+		if err := indexContextObservation(ctx, conn, id, observation.Body, observation.ToolName, observation.Source); err != nil {
+			return err
+		}
+		inserted = true
+		return nil
 	})
 	return inserted && err == nil, err
 }
@@ -136,7 +142,15 @@ func (s *Store) SearchContext(ctx context.Context, taskID string, round int, q p
 	if q.ID != "" {
 		return s.readContextByID(ctx, taskID, round, q)
 	}
+	if q.Recent == nil && utf8.RuneCountInString(q.Query) >= 3 {
+		return s.searchIndexedContext(ctx, taskID, round, q)
+	}
 
+	return s.searchLiteralContext(ctx, taskID, round, q)
+}
+
+// searchLiteralContext handles recent records and queries too short for trigrams.
+func (s *Store) searchLiteralContext(ctx context.Context, taskID string, round int, q protocol.SearchContextRequest) (protocol.SearchContextResponse, error) {
 	query := contextResultSQL
 	args := []any{taskID, round}
 	limit, skip := contextSearchResultLimit, 0
@@ -163,20 +177,29 @@ func (s *Store) SearchContext(ctx context.Context, taskID string, round int, q p
 		results = results[:limit]
 	}
 	for i := range results {
-		result := &results[i]
-		text := []rune(result.Text)
-		if match := strings.Index(result.Text, q.Query); q.Query != "" && match >= 0 {
-			matchOffset := utf8.RuneCountInString(result.Text[:match])
-			before := (contextSearchResultRunes - utf8.RuneCountInString(q.Query)) / 2
-			result.Offset = min(max(0, matchOffset-before), max(0, len(text)-contextSearchResultRunes))
-		}
-		result.Text = string(text[result.Offset:min(len(text), result.Offset+contextSearchResultRunes)])
+		previewContextResult(&results[i], q.Query, 0)
 	}
 	if results == nil {
 		results = []protocol.ContextResult{}
 	}
 	response.Results = results
 	return response, nil
+}
+
+// previewContextResult preserves the original body offset for expansion by ID.
+// A literal match takes precedence; a stemmed hit uses its matched chunk offset.
+func previewContextResult(result *protocol.ContextResult, query string, matchedOffset int) {
+	text := []rune(result.Text)
+	if query != "" {
+		matchRunes := 1
+		if match := strings.Index(result.Text, query); match >= 0 {
+			matchedOffset = utf8.RuneCountInString(result.Text[:match])
+			matchRunes = utf8.RuneCountInString(query)
+		}
+		before := (contextSearchResultRunes - matchRunes) / 2
+		result.Offset = min(max(0, matchedOffset-before), max(0, len(text)-contextSearchResultRunes))
+	}
+	result.Text = string(text[result.Offset:min(len(text), result.Offset+contextSearchResultRunes)])
 }
 
 func (s *Store) readContextByID(ctx context.Context, taskID string, round int, q protocol.SearchContextRequest) (protocol.SearchContextResponse, error) {
@@ -225,7 +248,7 @@ func (s *Store) ContextStats(ctx context.Context, taskID string, round int) (Con
 	var stats ContextStats
 	// Count incomplete evidence separately so a host preview cannot be
 	// mistaken for complete data by a lead inspecting only the status.
-	row := s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(length(CAST(body AS BLOB))), 0),
+	row := s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(body_bytes), 0),
   count(*) FILTER (WHERE completeness='preview'),
   count(*) FILTER (WHERE truncated AND completeness!='preview')
   FROM context_observations WHERE `+currentContextScope, taskID, round)

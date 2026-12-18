@@ -29,11 +29,6 @@ import (
 )
 
 const (
-	// EnvSocketPath overrides the default Unix domain socket path.
-	EnvSocketPath = client.EnvSocketPath
-	// EnvStateDir overrides the default state directory (~/.local/state/swarx).
-	EnvStateDir = "SWARX_STATE_DIR"
-
 	defaultVersion      = "dev"
 	defaultSSEKeepalive = 15 * time.Second
 )
@@ -58,7 +53,6 @@ type Config struct {
 
 	// Optional coordinator tuning.
 	GlobalProfilesPath  string
-	GlobalPolicyPath    string
 	DisableGlobalConfig bool
 	HomeDir             string
 	LookPath            profile.LookPathFunc
@@ -70,28 +64,6 @@ type Config struct {
 
 	// OnShutdown is invoked during graceful shutdown before closing the store.
 	OnShutdown func(context.Context)
-}
-
-// DefaultStateDir returns SWARX_STATE_DIR if set, otherwise
-// ~/.local/state/swarx.
-func DefaultStateDir() string {
-	if v := strings.TrimSpace(os.Getenv(EnvStateDir)); v != "" {
-		return filepath.Clean(v)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "swarx")
-	}
-	return filepath.Join(home, ".local", "state", "swarx")
-}
-
-// DefaultSocketPath returns SWARX_SOCKET if set, otherwise
-// ~/.local/state/swarx/swarxd.sock.
-func DefaultSocketPath() string {
-	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
-		return filepath.Clean(v)
-	}
-	return filepath.Join(DefaultStateDir(), "swarxd.sock")
 }
 
 // Server is a running or ready-to-start swarxd instance.
@@ -106,19 +78,17 @@ type Server struct {
 	sseKeepalive time.Duration
 	startedAt    time.Time
 
-	store          *store.Store
-	ownsStore      bool
-	coord          *swarm.Coordinator
-	ownsCoord      bool
-	acpPool    *acp.ClientPool
-	ownsPool   bool
-	handler    http.Handler
+	store     *store.Store
+	ownsStore bool
+	coord     *swarm.Coordinator
+	ownsCoord bool
+	acpPool   *acp.ClientPool
+	ownsPool  bool
+	handler   http.Handler
 
-	leadLocks    sync.Map // task ID -> *sync.Mutex; serializes handoff with admitted writes
 	mu           sync.Mutex
 	listener     net.Listener
 	httpServer   *http.Server
-	views        *taskViews
 	lockFile     *os.File
 	shutdownCh   chan struct{}
 	serveDone    chan struct{}
@@ -137,7 +107,7 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	dbPath := defaultStr(cfg.DBPath, filepath.Join(stateDir, "state.db"))
+	dbPath := defaultStr(cfg.DBPath, filepath.Join(stateDir, store.DefaultDBName))
 	pidPath := defaultStr(cfg.PIDPath, socketPath+".pid")
 	version := defaultStr(cfg.Version, defaultVersion)
 	buildID := defaultStr(cfg.BuildID, buildinfo.Current())
@@ -147,11 +117,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	globalProfiles := strings.TrimSpace(cfg.GlobalProfilesPath)
-	globalPolicy := strings.TrimSpace(cfg.GlobalPolicyPath)
 	var workerCodexHomeConfig string
 	if cfg.ConfigDir != "" {
 		globalProfiles = defaultStr(globalProfiles, filepath.Join(cfg.ConfigDir, "profiles.yaml"))
-		globalPolicy = defaultStr(globalPolicy, filepath.Join(cfg.ConfigDir, "policy.yaml"))
 		if !cfg.DisableGlobalConfig {
 			workerCodexHomeConfig = filepath.Join(cfg.ConfigDir, "worker-codex-home")
 		}
@@ -209,10 +177,10 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 		createdCoord, err := swarm.New(swarm.Config{
 			Store:               st,
+			StateDir:            stateDir,
 			Runtime:             rt,
 			Worktree:            wt,
 			GlobalProfilesPath:  globalProfiles,
-			GlobalPolicyPath:    globalPolicy,
 			DisableGlobalConfig: cfg.DisableGlobalConfig,
 			HomeDir:             cfg.HomeDir,
 			LookPath:            cfg.LookPath,
@@ -235,21 +203,15 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the HTTP handler serving all /v1 endpoints.
-func (s *Server) Handler() http.Handler { return s.handler }
-
 // Coordinator returns the server's swarm Coordinator.
 func (s *Server) Coordinator() *swarm.Coordinator { return s.coord }
 
 // SocketPath returns the Unix domain socket path.
 func (s *Server) SocketPath() string { return s.socketPath }
 
-// DBPath returns the SQLite database file path.
-func (s *Server) DBPath() string { return s.dbPath }
-
 // Start acquires the daemon lock file, cleans up any stale Unix socket file,
 // binds the Unix domain socket listener, writes the PID file, and begins
-// serving HTTP/SSE/PTY requests in the background.
+// serving HTTP/SSE requests in the background.
 func (s *Server) Start(ctx context.Context) error {
 	return s.start(ctx, nil)
 }
@@ -262,7 +224,7 @@ func defaultStr(val, fallback string) string {
 }
 
 func daemonEndpoint(cfg Config) (socket, lock string) {
-	socket = filepath.Clean(defaultStr(cfg.SocketPath, DefaultSocketPath()))
+	socket = filepath.Clean(defaultStr(cfg.SocketPath, client.DefaultSocketPath()))
 	lock = defaultStr(cfg.LockPath, socket+".lock")
 	return socket, lock
 }
@@ -270,7 +232,7 @@ func daemonEndpoint(cfg Config) (socket, lock string) {
 func daemonStateDir(cfg Config, socket string) (string, error) {
 	dir := strings.TrimSpace(cfg.StateDir)
 	if dir == "" {
-		dir = DefaultStateDir()
+		dir = client.DefaultStateDir()
 		if cfg.SocketPath != "" {
 			dir = filepath.Dir(socket)
 		}
@@ -366,7 +328,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.shuttingDown = true
 	wasStarted := s.started
 	httpSrv := s.httpServer
-	views := s.views
 	ln := s.listener
 	lockFile := s.lockFile
 	s.lockFile = nil
@@ -376,12 +337,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	close(s.shutdownCh)
 
 	var errs []error
-	if views != nil {
-		if err := views.server.Close(); err != nil {
-			errs = append(errs, err)
-		}
-		_ = views.client.Close()
-	}
 	if s.cfg.OnShutdown != nil {
 		s.cfg.OnShutdown(ctx)
 	}

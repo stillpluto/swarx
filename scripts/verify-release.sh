@@ -36,8 +36,9 @@ trap 'exit 1' INT TERM
 mkdir -p "$scratch/work/skills/swarx" "$scratch/cli-home" "$scratch/downloads" "$scratch/tools"
 cd "$scratch/work"
 printf 'Unrelated workspace skill\n' > skills/swarx/SKILL.md
-socket="$scratch/daemon.sock"
-clean=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SWARX_SOCKET="$socket")
+# Omitting SWARX_SOCKET must direct both processes to this state directory.
+socket="$scratch/state/swarxd.sock"
+clean=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SWARX_STATE_DIR="$scratch/state")
 
 # Simulate GitHub’s latest release redirect and serve the unpublished archives locally.
 # Installation, digest checks, filesystem updates and CLI execution are all real.
@@ -100,11 +101,14 @@ for ((attempt = 0; attempt < 100; attempt++)); do
   sleep 0.1
 done
 "${clean[@]}" HOME="$scratch/cli-home" "$cli" doctor --json |
-  jq -e --arg id "$revision" '.ok and .data.daemon_running and .data.daemon_health.build_id == $id' >/dev/null
+  jq -e --arg id "$revision" --arg state "$scratch/state" '
+    .ok and .data.daemon_running and .data.daemon_health.build_id == $id and
+    .data.daemon_health.api_version == 2 and .data.socket_path == ($state + "/swarxd.sock") and
+    .data.daemon_health.db_path == ($state + "/state-v2.db")' >/dev/null
 
 # Exercise a real task lifecycle against the packaged daemon.
-lead=("${clean[@]}" HOME="$scratch/cli-home" SWARX_LEAD_SOURCE="verify:smoke" SWARX_VIEW=off "$cli" --json)
-task_id=$("${lead[@]}" create-task --workspace "$PWD" --lead-agent agy --title "Release smoke" --goal "Verify packaged runtime" |
+lead=("${clean[@]}" HOME="$scratch/cli-home" "$cli" --json)
+task_id=$("${lead[@]}" create --workspace "$PWD" --lead-agent agy --title "Release smoke" --goal "Verify packaged runtime" |
   jq -er 'select(.ok) | .data.task.id')
 "${lead[@]}" status --task "$task_id" | jq -e --arg id "$task_id" '.ok and .data.task.id == $id and .data.task.status == "active"' >/dev/null
 "${lead[@]}" complete --task "$task_id" --summary "Smoke verified" | jq -e '.ok and .data.status == "completed"' >/dev/null

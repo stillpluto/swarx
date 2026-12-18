@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -149,7 +148,7 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 		t.Fatalf("unexpected DaemonConfig: %+v", gotCfg)
 	}
 
-	// When --db is omitted, cfg.DBPath stays empty so daemon.NewServer derives <stateDir>/state.db.
+	// When --db is omitted, cfg.DBPath stays empty so daemon.NewServer derives <stateDir>/state-v2.db.
 	t.Setenv("SWARX_STATE_DIR", "/tmp/env-state")
 	t.Setenv("SWARX_CONFIG_DIR", "/tmp/env-cfg")
 	gotCfg = DaemonConfig{}
@@ -177,7 +176,6 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 }
 
 func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
-	t.Setenv("SWARX_VIEW", "off") // This fake daemon records only task/profile requests.
 	routes := map[string]struct {
 		status int
 		body   any
@@ -192,24 +190,20 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 			Valid: true, Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
 			Issues: []protocol.ProfileIssue{{ProfileID: "codex-v", Severity: "warning", Code: "thinking_unsupported", Message: "ignored"}},
 		}},
-		"POST " + protocol.PathTasks: {http.StatusCreated, protocol.CreateTaskResponse{Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true}}},
-		"GET " + protocol.PathTasks:  {http.StatusOK, protocol.ListTasksResponse{Tasks: []protocol.Task{{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalManual}}}},
-		"GET /v1/tasks/t-1": {http.StatusOK, protocol.TaskSnapshot{
+		"POST " + protocol.PathTasks: {http.StatusCreated, protocol.CreateTaskResponse{Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive}}},
+		"GET " + protocol.PathTasks:  {http.StatusOK, protocol.ListTasksResponse{Tasks: []protocol.Task{{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive}}}},
+		"GET /v2/tasks/t-1": {http.StatusOK, protocol.TaskSnapshot{
 			Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive}, LatestBoardSeq: 3,
 			Workers: []protocol.Worker{{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"}},
 		}},
-		"POST /v1/tasks/t-1/workers":                    {http.StatusCreated, protocol.SpawnWorkerResponse{Worker: protocol.Worker{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning}}},
-		"POST /v1/tasks/t-1/wait":                       {http.StatusOK, protocol.WaitResponse{Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1", Seq: 4, WorkerName: "fixer", Summary: "ready"}}},
-		"GET /v1/tasks/t-1/inbox":                       {http.StatusOK, protocol.InboxResponse{TaskID: "t-1", MemberID: "lead", UnreadPosts: []protocol.BoardPost{{Seq: 4, AuthorID: "w-1", Kind: protocol.PostClarification, Body: "quote empty?"}}}},
-		"POST /v1/tasks/t-1/board":                      {http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 5, TaskID: "t-1", Kind: protocol.PostProgress, Body: "yes"}}},
-		"GET /v1/tasks/t-1/board":                       {http.StatusOK, protocol.ListBoardResponse{TaskID: "t-1", Posts: []protocol.BoardPost{{Seq: 5, AuthorID: "lead", Recipients: []string{"fixer"}, Kind: protocol.PostProgress, Body: "yes"}}}},
-		"POST /v1/tasks/t-1/reply":                      {http.StatusOK, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 6, TaskID: "t-1", Kind: protocol.PostReply, Body: "use RFC 4180"}}},
-		"GET /v1/tasks/t-1/diff":                        {http.StatusOK, protocol.DiffResponse{TaskID: "t-1", Diffs: []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}}}},
-		"POST /v1/tasks/t-1/permissions/perm-1/approve": {http.StatusOK, protocol.ApprovePermissionResponse{Permission: protocol.PermissionRequest{ID: "perm-1", Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByUser}}},
-		"POST /v1/tasks/t-1/approval-mode":              {http.StatusOK, protocol.SetApprovalModeResponse{Task: protocol.Task{ID: "t-1", LeadApprovalMode: protocol.ApprovalAlwaysAllow}}},
-		"POST /v1/tasks/t-1/merge":                      {http.StatusOK, protocol.MergeResponse{Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999"}},
-		"POST /v1/tasks/t-1/workers/w-1/switch-profile": {http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection"}},
-		"POST /v1/tasks/t-1/complete":                   {http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted}},
+		"POST /v2/tasks/t-1/workers":                    {http.StatusCreated, protocol.SpawnWorkerResponse{Worker: protocol.Worker{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning}}},
+		"POST /v2/tasks/t-1/wait":                       {http.StatusOK, protocol.WaitResponse{Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1", Seq: 4, WorkerName: "fixer", Summary: "ready"}}},
+		"POST /v2/tasks/t-1/board":                      {http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 5, TaskID: "t-1", Kind: protocol.PostProgress, Body: "yes"}}},
+		"GET /v2/tasks/t-1/board":                       {http.StatusOK, protocol.ListBoardResponse{TaskID: "t-1", Posts: []protocol.BoardPost{{Seq: 5, AuthorID: "lead", Recipients: []string{"fixer"}, Kind: protocol.PostProgress, Body: "yes"}}}},
+		"GET /v2/tasks/t-1/diff":                        {http.StatusOK, protocol.DiffResponse{TaskID: "t-1", Diffs: []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}}}},
+		"POST /v2/tasks/t-1/merge":                      {http.StatusOK, protocol.MergeResponse{Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999"}},
+		"POST /v2/tasks/t-1/workers/w-1/switch-profile": {http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection"}},
+		"POST /v2/tasks/t-1/complete":                   {http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted}},
 	}
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		if resp, ok := routes[r.Method+" "+r.URL.Path]; ok {
@@ -231,24 +225,14 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	runJSON("--json", "profiles", "allow", "self", "codex-v")
 	runJSON("--json", "profiles", "validate")
 
-	// Both `create` and `create-task` (from SKILL.md) work.
-	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--approval-mode", "lead_delegated", "--allow-lead-merge")
-	explicitCreateBody := md.Last().Body
-	if explicitCreateBody["lead_approval_mode"] != "lead_delegated" || explicitCreateBody["allow_lead_merge"] != true || explicitCreateBody["allow_lead_merge_override"] != true {
-		t.Fatalf("expected explicit flags forwarded in create body, got %+v", explicitCreateBody)
+	before := md.Count()
+	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--isolated")
+	if md.Last().Body["isolated"] != true || md.Count() != before+1 {
+		t.Fatal("create must send isolation in one request")
 	}
-	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--allow-lead-merge=false")
-	explicitFalseBody := md.Last().Body
-	if explicitFalseBody["allow_lead_merge_override"] != false {
-		t.Fatalf("expected explicit --allow-lead-merge=false override in create body, got %+v", explicitFalseBody)
-	}
-	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex")
-	omittedCreateBody := md.Last().Body
-	if _, hasMode := omittedCreateBody["lead_approval_mode"]; hasMode {
-		t.Fatalf("expected omitted --approval-mode to stay unset so policy.yaml governs, got %+v", omittedCreateBody)
-	}
-	if _, hasOverride := omittedCreateBody["allow_lead_merge_override"]; hasOverride {
-		t.Fatalf("expected omitted --allow-lead-merge to stay unset, got %+v", omittedCreateBody)
+	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex")
+	if md.Last().Body["isolated"] != nil || md.Count() != before+2 {
+		t.Fatal("unexpected task defaults or extra requests")
 	}
 
 	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--verifier", "verifier-1", "--brief", "fix exporter.go")
@@ -257,19 +241,17 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 		t.Fatalf("expected --verifier verifier-1 in spawn request, got %+v", spawnBody)
 	}
 	runJSON("--json", "wait", "--task", "t-1", "--since-seq", "1", "--timeout", "5")
-	runJSON("--json", "inbox", "--task", "t-1")
 	runJSON("--json", "post", "--task", "t-1", "--to", "fixer", "--body", "check empty rows")
-	runJSON("--json", "reply", "--task", "t-1", "--worker", "fixer", "--reply-to", "4", "--body", "use RFC 4180")
+	runJSON("--json", "post", "--kind", "reply", "--task", "t-1", "--reply-to-seq", "4", "--body", "use RFC 4180")
 	runJSON("--json", "status", "--task", "t-1")
 	runJSON("--json", "status")
 	runJSON("--json", "board", "--task", "t-1")
 	runJSON("--json", "diff", "--task", "t-1", "--worker", "fixer")
-	runJSON("--json", "approve", "--task", "t-1", "--id", "perm-1", "--allow", "--reason", "approved")
-	runJSON("--json", "approve-mode", "--task", "t-1", "always_allow")
-	runJSON("--json", "merge", "--task", "t-1", "--worker", "fixer", "--cleanup", "--authorize-lead=true")
-	mergeBody := md.Last().Body
-	if mergeBody["allow_lead_merge"] != true {
-		t.Fatalf("expected --authorize-lead=true to set allow_lead_merge, got %+v", mergeBody)
+	runAppErr(t, md.sock, protocol.ErrMergeNotAuthorized, "--json", "merge", "--task", "t-1", "--worker", "fixer", "--target-branch", "main", "--expected-sha", "9999999")
+	runJSON("--json", "merge", "--task", "t-1", "--worker", "fixer", "--target-branch", "main", "--expected-sha", "9999999", "--user-authorized")
+	merge := md.Last().Body
+	if merge["target_branch"] != "main" || merge["expected_sha"] != "9999999" || merge["user_authorized"] != true {
+		t.Fatalf("merge mismatch: %+v", merge)
 	}
 	runJSON("--json", "switch", "--task", "t-1", "--worker", "w-1", "--profile", "codex-v", "--reason", "quota")
 	runJSON("--json", "complete", "--task", "t-1", "--summary", "done")
@@ -283,7 +265,7 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 
 func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		if r.URL.Path == "/v1/tasks/t-5/board" {
+		if r.URL.Path == "/v2/tasks/t-5/board" {
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-5", LatestSeq: 1})
 			return
 		}
@@ -300,9 +282,9 @@ func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
 	}
 
 	// Worker mode via `swarx mcp --mode=worker --task t-5 --worker w-5`:
-	// rejects swarm_complete and permits worker_read_board over stdio.
+	// rejects swarm_manage and permits worker_read_board over stdio.
 	input := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_complete","arguments":{"task_id":"t-5"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_manage","arguments":{"task_id":"t-5"}}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worker_read_board","arguments":{}}}`,
 	}, "\n") + "\n"
 
@@ -326,7 +308,7 @@ func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
 		byID[string(r.ID)] = r
 	}
 	if r1 := byID["1"]; r1.Error == nil || r1.Error.Code != mcp.CodeForbidden {
-		t.Fatalf("expected swarm_complete forbidden in worker mcp, got %+v", r1)
+		t.Fatalf("expected swarm_manage forbidden in worker mcp, got %+v", r1)
 	}
 	if r2 := byID["2"]; r2.Error != nil {
 		t.Fatalf("expected worker_read_board success, got %+v", r2)
@@ -337,7 +319,7 @@ func TestNativeDriverInDoctorAndProfiles(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.URL.Path {
 		case protocol.PathHealth:
-			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", APIVersion: protocol.APIVersion})
 		case protocol.PathProfiles:
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{Candidates: []protocol.DetectedCLI{{
 				Agent: protocol.AgentPi, Binary: "pi", Installed: true, ACPBinary: "pi", ACPAvailable: true,
@@ -369,7 +351,7 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	var codexFound, openCodeFound bool
 	for _, c := range rep.DetectedCLIs {
 		if c.Agent == protocol.AgentOpenCode {
-			openCodeFound = c.ACPBinary == "opencode" && !c.Authorized
+			openCodeFound = c.ACPBinary == "opencode" && c.Authorized
 		}
 		if c.Agent == protocol.AgentCodex {
 			codexFound = true
@@ -379,7 +361,7 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 		}
 	}
 	if !codexFound || !openCodeFound {
-		t.Fatal("expected codex and opt-in opencode entries in doctor DetectedCLIs")
+		t.Fatal("expected codex and opencode entries in doctor DetectedCLIs")
 	}
 
 	// 2. Running daemon: includes daemon health & profile validation.
@@ -392,7 +374,7 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 		switch r.URL.Path {
 		case protocol.PathHealth:
 			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{
-				Status: "ok", PID: 777, BuildID: daemonBuild, ForegroundProviderSupported: true,
+				Status: "ok", PID: 777, BuildID: daemonBuild, APIVersion: protocol.APIVersion,
 			})
 		case protocol.PathProfilesValidate:
 			testutil.WriteJSON(w, http.StatusOK, protocol.ValidateProfilesResponse{Valid: true, Profiles: []protocol.ProfileView{{ID: "self"}}})
@@ -401,7 +383,7 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 		}
 	})
 	repUp := runAppJSON[DoctorReport](t, md.sock, "--json", "doctor")
-	if !repUp.DaemonRunning || !repUp.DaemonStale || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || !repUp.DaemonHealth.ForegroundProviderSupported || repUp.Validation == nil || !repUp.Validation.Valid {
+	if !repUp.DaemonRunning || !repUp.DaemonStale || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || repUp.DaemonHealth.APIVersion != protocol.APIVersion || repUp.Validation == nil || !repUp.Validation.Valid {
 		t.Fatalf("unexpected stale running doctor report: %+v", repUp)
 	}
 
@@ -413,15 +395,10 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 }
 
 func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
-	t.Setenv("SWARX_VIEW", "off") // This fake daemon records only task/profile requests.
 	var seenPaths []string
 	var createBody map[string]any
 	var postBody protocol.PostMessageRequest
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
-		if r.URL.Path == protocol.PathHealth {
-			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{LeadOwnershipSupported: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
-			return
-		}
 		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
@@ -429,22 +406,22 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 			testutil.WriteJSON(w, http.StatusCreated, protocol.CreateTaskResponse{
 				Task: protocol.Task{ID: "t-env-9", Title: "Upgraded"},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/spawn":
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/tasks/t-env-9/spawn":
 			w.WriteHeader(http.StatusNotFound)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/workers":
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/tasks/t-env-9/workers":
 			testutil.WriteJSON(w, http.StatusCreated, protocol.SpawnWorkerResponse{
 				Worker: protocol.Worker{ID: "w-9", Name: "alice", Status: protocol.WorkerRunning},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/board":
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/tasks/t-env-9/board":
 			_ = json.Unmarshal(body, &postBody)
 			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{
 				Post: protocol.BoardPost{Seq: 2, TaskID: "t-env-9", Kind: protocol.PostProgress, Body: "ping"},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-env-9":
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/tasks/t-env-9":
 			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
 				Task: protocol.Task{ID: "t-env-9", Title: "Upgraded", Status: protocol.TaskActive},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/complete":
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/tasks/t-env-9/complete":
 			testutil.WriteJSON(w, http.StatusOK, protocol.Task{ID: "t-env-9", Status: protocol.TaskCompleted})
 		default:
 			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
@@ -455,18 +432,14 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 
 	runJSON := func(args ...string) { runAppOK(t, md.sock, args...) }
 
-	// create-task omits --lead-agent and --approval-mode -> preserves hosted defaults via reuse_task_id.
-	runJSON("--json", "create-task", "--title", "Upgraded", "--goal", "Test reuse")
+	// Reuse is explicit even with a task in the environment.
+	runJSON("--json", "create", "--reuse-task-id", "t-env-9", "--title", "Upgraded", "--goal", "Test reuse")
 	if createBody["reuse_task_id"] != "t-env-9" {
-		t.Fatalf("expected reuse_task_id=t-env-9 in create-task body, got %+v", createBody)
+		t.Fatalf("expected reuse_task_id=t-env-9 in create body, got %+v", createBody)
 	}
 	if lead, _ := createBody["lead_agent"].(string); lead != "" {
-		t.Fatalf("expected unpassed lead_agent to stay empty during auto-reuse, got %+v", createBody)
+		t.Fatalf("expected unpassed lead_agent to stay empty during reuse, got %+v", createBody)
 	}
-	if _, hasMode := createBody["lead_approval_mode"]; hasMode {
-		t.Fatalf("expected unpassed lead_approval_mode to be omitted during auto-reuse, got %+v", createBody)
-	}
-
 	// Subsequent task-scoped commands work seamlessly without --task.
 	runJSON("--json", "spawn", "--name", "alice", "--role", "general", "--profile", "self", "--brief", "hi")
 	runJSON("--json", "post", "--body", "ping")
@@ -478,7 +451,7 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 		len(postBody.Recipients) != 1 || postBody.Recipients[0] != "alice" {
 		t.Fatalf("post did not send the assignment fields: %+v", postBody)
 	}
-	runJSON("--json", "assign", "--assignment-type", "implementation", "--member", "w-9", "--body", "Fix the export")
+	runJSON("--json", "post", "--kind", "assignment", "--assignment-type", "implementation", "--to", "w-9", "--body", "Fix the export")
 	if postBody.Kind != protocol.PostAssignment || postBody.AssignmentType != protocol.AssignmentImplementation ||
 		len(postBody.Recipients) != 1 || postBody.Recipients[0] != "w-9" {
 		t.Fatalf("assign did not send the assignment fields: %+v", postBody)
@@ -493,9 +466,9 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 func TestStopAndRetryCLI(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/stop":
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/tasks/t-1/workers/w-1/stop":
 			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerStopped}})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/retry":
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/tasks/t-1/workers/w-1/retry":
 			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerRunning}, Resumed: true})
 		default:
 			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
@@ -512,14 +485,14 @@ func TestStopAndRetryCLI(t *testing.T) {
 	}
 
 	runAppJSON[any](t, md.sock, "--json", "stop", "--task", "t-1", "--worker", "w-1", "--reason", "stuck")
-	if req := md.Last(); req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/stop" || req.Body["reason"] != "stuck" {
+	if req := md.Last(); req.Method != http.MethodPost || req.Path != "/v2/tasks/t-1/workers/w-1/stop" || req.Body["reason"] != "stuck" {
 		t.Fatalf("unexpected stop request: %+v", req)
 	}
 	if out := runAppOK(t, md.sock, "stop", "--task", "t-1", "--worker", "w-1"); !strings.Contains(out, "Stopped worker w-1 (status=stopped)") {
 		t.Fatalf("unexpected stop text output: %q", out)
 	}
 	runAppJSON[any](t, md.sock, "--json", "retry", "--task", "t-1", "--worker", "w-1", "--prompt", "continue")
-	if req := md.Last(); req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/retry" || req.Body["prompt"] != "continue" {
+	if req := md.Last(); req.Method != http.MethodPost || req.Path != "/v2/tasks/t-1/workers/w-1/retry" || req.Body["prompt"] != "continue" {
 		t.Fatalf("unexpected retry request: %+v", req)
 	}
 	if out := runAppOK(t, md.sock, "retry", "--task", "t-1", "--worker", "w-1"); !strings.Contains(out, "Retried worker w-1 (resumed=true, status=running)") {
@@ -533,17 +506,17 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/tasks/t-1/board":
 			gotSeqsQuery = r.URL.Query().Get("seqs")
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
 				TaskID:    "t-1",
 				LatestSeq: 4,
 				Posts: []protocol.BoardPost{
 					{Seq: 1, AuthorID: "lead", Kind: protocol.PostProgress, Body: "first"},
-					{Seq: 4, AuthorID: "w-1", Kind: protocol.PostSubmitVerify, Body: "ready"},
+					{Seq: 4, AuthorID: "w-1", Kind: protocol.PostSubmit, Body: "ready"},
 				},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/tasks/t-1":
 			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
 				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
 				LatestBoardSeq: 7,
@@ -574,7 +547,7 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 	})
 
 	// 1. board --seqs 1,4
-	if out := runAppOK(t, md.sock, "board", "--task", "t-1", "--seqs", "1, 4"); gotSeqsQuery != "1,4" || !strings.Contains(out, "#1 (progress)") || !strings.Contains(out, "#4 (submit_verify)") {
+	if out := runAppOK(t, md.sock, "board", "--task", "t-1", "--seqs", "1, 4"); gotSeqsQuery != "1,4" || !strings.Contains(out, "#1 (progress)") || !strings.Contains(out, "#4 (submit)") {
 		t.Fatalf("unexpected board --seqs: query=%q out=%q", gotSeqsQuery, out)
 	}
 	// 2. Invalid --seqs flags
@@ -623,125 +596,26 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 	}
 }
 
-func TestCLIThreadCommands(t *testing.T) {
-	const taskPath = "/v1/tasks/t-1"
-	post := protocol.BoardPost{TaskID: "t-1", Seq: 6, Kind: protocol.PostProgress, Body: "diagnosis",
-		MessageInfo: protocol.MessageInfo{Thread: "investigation", Content: "hypothesis", Evidence: "reproduce with fixture", Cites: []int64{2, 4, 5}}}
+func TestExplicitScopeAndVerdict(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		switch r.Method + " " + r.URL.Path {
-		case "GET " + protocol.PathHealth:
-			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{ThreadsSupported: true})
-		case "POST " + taskPath + "/threads":
-			testutil.WriteJSON(w, http.StatusOK, protocol.ThreadResponse{Threads: []protocol.Thread{{
-				Name: "investigation", Topology: "peer", Mode: "barrier", Subscribers: []string{"w-1"},
-				Since: map[string]int64{"w-1": 3}, Events: map[string][]string{"w-1": {"observation"}},
-			}}})
-		case "POST " + taskPath + "/board":
-			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: post})
-		case "GET " + taskPath + "/board":
-			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{Posts: []protocol.BoardPost{post}})
-		default:
-			http.NotFound(w, r)
+		if r.Method != "POST" || r.URL.Path != "/v2/tasks/t/verdict" {
+			t.Errorf("unexpected request: %s", r.URL)
 		}
+		testutil.WriteJSON(w, 200, protocol.VerdictResponse{Post: protocol.BoardPost{Seq: 8, Kind: protocol.PostVerdict}})
 	})
-	t.Setenv("SWARX_TASK_ID", "t-1")
-	t.Setenv(client.EnvWorkerToken, "")
-	if out, last := runAppOK(t, md.sock, "thread"), md.Last(); last.Path != taskPath+"/threads" || len(last.Body) != 0 || !strings.Contains(out, "investigation (peer, barrier, open)") {
-		t.Fatalf("default thread requests a list: request=%+v output=%s", last, out)
-	}
-	runAppOK(t, md.sock, "thread", "create", "--name", "investigation", "--topology", "peer", "--mode", "barrier", "--members", "alice,bob")
-	if last := md.Last(); last.Body["action"] != "create" || last.Body["name"] != "investigation" || last.Body["topology"] != "peer" || last.Body["mode"] != "barrier" || fmt.Sprint(last.Body["members"]) != "[alice bob]" {
-		t.Fatalf("unexpected thread create request: %+v", last)
-	}
-	runAppOK(t, md.sock, "post", "--thread", "investigation", "--content", "hypothesis", "--evidence", "reproduce with fixture", "--cites", "2,4", "--cites", "5", "--body", "diagnosis")
-	if last := md.Last(); last.Body["author_id"] != "lead" || last.Body["thread"] != "investigation" || last.Body["content"] != "hypothesis" || last.Body["evidence"] != "reproduce with fixture" || fmt.Sprint(last.Body["cites"]) != "[2 4 5]" {
-		t.Fatalf("unexpected thread post: %+v", last)
-	}
-	if out, last := runAppOK(t, md.sock, "board", "--thread", "investigation", "--seqs", "6"), md.Last(); last.Query != "seqs=6&thread=investigation" || !strings.Contains(out, "[thread=investigation] [hypothesis]") || !strings.Contains(out, "reproduce with fixture") {
-		t.Fatalf("unexpected thread board: request=%+v output=%s", last, out)
-	}
-	before := md.Count()
+	t.Setenv("SWARX_TASK_ID", "t")
 	for _, args := range [][]string{
-		{"post", "--thread", "", "--body", "unrouted diagnosis"},
-		{"post", "diagnosis", "--thread", "investigation"},
-		{"post", "diagnosis", "--content=hypothesis"},
-		{"post", "--body", "--", "diagnosis", "--evidence", "sensitive reproduction"},
-		{"post", "diagnosis", "--cites", "4"},
-		{"board", "t-1", "--thread", "investigation"},
+		{"--json", "view"},
+		{"--json", "post", "progress", "--to", "one"},
+		{"--json", "board", "t", "--worker-id", "w"},
+		{"--json", "create", "--title", "title", "--goal", "goal", "--reopen"},
+		{"--json", "verdict", "--result", "discard", "--summary", "unused"},
 	} {
-		runAppErr(t, md.sock, protocol.ErrInvalidArgument, append([]string{"--json"}, args...)...)
+		runAppErr(t, md.sock, protocol.ErrInvalidArgument, args...)
 	}
-	if md.Count() != before {
-		t.Fatal("unparsed thread flags must never send ordinary board requests")
-	}
-	runAppOK(t, md.sock, "post", "--", "document the", "--thread", "flag")
-	if last := md.Last(); last.Body["thread"] != nil || last.Body["body"] != "document the --thread flag" {
-		t.Fatalf("explicit delimiter did not preserve literal message: %+v", last)
-	}
-	before = md.Count()
-	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "thread", "forward", "--name", "gossip", "--source-seq", "6")
-	runAppErr(t, md.sock, protocol.ErrUnauthorized, "--json", "thread", "subscribe", "--name", "investigation", "--worker-id", "w-1")
-	runAppErr(t, md.sock, protocol.ErrUnauthorized, "--json", "board", "--worker-id", "w-1")
-	runAppErr(t, md.sock, protocol.ErrUnauthorized, "--json", "post", "--thread", "investigation", "--author", "w-1", "--body", "worker diagnosis")
-
-	const token = "fake-worker-thread-token"
-	t.Setenv(client.EnvWorkerToken, token)
-	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "thread")
-	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "board")
-	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "post", "--thread", "investigation", "--body", "worker diagnosis")
-	if md.Count() != before {
-		t.Fatal("missing worker credentials must never send a lead request")
-	}
-	checkWorker := func() testutil.RecordedRequest {
-		t.Helper()
-		last := md.Last()
-		if last.Headers.Get(client.HeaderWorkerID) != "w-1" || last.Headers.Get(client.HeaderWorkerToken) != token || last.Headers.Get(protocol.HeaderLeadSource) != "" {
-			t.Fatalf("request %s used the wrong scope", last.Path)
-		}
-		return last
-	}
-	if out := runAppOK(t, md.sock, "thread", "--worker-id", "w-1"); !strings.Contains(out, "subscription w-1 since=#3 events=observation") {
-		t.Fatalf("worker list omitted subscription status: %s", out)
-	}
-	if last := checkWorker(); last.Path != taskPath+"/threads" || len(last.Body) != 0 {
-		t.Fatalf("default worker thread action is list: path=%s request=%+v", last.Path, last.Body)
-	}
-	for _, action := range []string{"subscribe", "unsubscribe"} {
-		runAppOK(t, md.sock, "thread", action, "--name", "investigation", "--worker-id", "w-1")
-		if last := checkWorker(); last.Body["action"] != action || last.Body["member"] != nil {
-			t.Fatalf("unexpected worker subscription request: %+v", last.Body)
-		}
-	}
-	runAppOK(t, md.sock, "post", "--thread", "investigation", "--author", "w-1", "--body", "worker diagnosis")
-	if last := checkWorker(); last.Body["author_id"] != "w-1" || last.Body["thread"] != "investigation" {
-		t.Fatalf("unexpected worker post request: %+v", last.Body)
-	}
-	runAppOK(t, md.sock, "board", "--worker-id", "w-1", "--thread", "investigation")
-	if last := checkWorker(); last.Method != http.MethodGet || last.Query != "thread=investigation" {
-		t.Fatalf("unexpected worker board request: method=%s query=%s", last.Method, last.Query)
-	}
-}
-
-func TestPolicyShowSubcommand(t *testing.T) {
-	var seenWorkspace string
-	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		if r.Method == http.MethodGet && r.URL.Path == protocol.PathPolicyDefaults {
-			seenWorkspace = r.URL.Query().Get("workspace_path")
-			testutil.WriteJSON(w, http.StatusOK, protocol.PolicyDefaultsResponse{
-				WorkspacePath: seenWorkspace, ApprovalMode: protocol.ApprovalLeadDelegated,
-				ApprovalModeSource: "repo", AllowLeadMerge: true, AllowLeadMergeSource: "global",
-			})
-			return
-		}
-		testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
-	})
-
-	runAppJSON[any](t, md.sock, "--json", "policy", "show", "--workspace", "/tmp/ws-x")
-	if seenWorkspace != "/tmp/ws-x" {
-		t.Fatalf("expected workspace_path=/tmp/ws-x, got %q", seenWorkspace)
-	}
-	if out := runAppOK(t, md.sock, "policy", "show"); !strings.Contains(out, "lead_delegated (source=repo)") || !strings.Contains(out, "true (source=global)") {
-		t.Fatalf("unexpected policy show human output:\n%s", out)
+	runAppOK(t, md.sock, "verdict", "--delivery-seq", "5", "--result", "discard", "--summary", "unused")
+	if md.Count() != 1 || md.Last().Body["delivery_seq"] != float64(5) || md.Last().Body["result"] != "discard" {
+		t.Fatalf("incorrect verdict: %+v", md.Last())
 	}
 }
 
@@ -749,7 +623,7 @@ func TestPostRoutesOnlyExplicitCLIRecipients(t *testing.T) {
 	ctx := context.Background()
 	sock, cli, repo := startSessionTestDaemon(t)
 	t.Setenv("SWARX_SOCKET", sock)
-	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "CLI routing", LeadAgent: "shell"})
+	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "CLI routing", Goal: "Exercise explicit routing", LeadAgent: "codex"})
 	testutil.NoError(t, err)
 	body := "@oai/sky @codex @lead @all"
 	post := func(to ...string) (int, string, string) {
