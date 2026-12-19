@@ -20,7 +20,8 @@ Swarx is a Go CLI, MCP server and local daemon. Consult the [design](DESIGN.md),
 ## Linear Git history
 
 - Require explicit authorization for commits, pushes, history rewrites, merges, branch deletion and worktree removal. Keep `merge.ff` and `pull.ff` set to `only` locally. Expect `git rev-list --count --merges main` to return zero.
-- Require an explicit target branch and exact verified SHA for any fast-forward merge. For an authorized merge into `main`, rebase divergent work only with rewrite authorization. Record and verify `verified_sha=$(git rev-parse HEAD)` in the task worktree. From clean `main`, confirm the branch still points to that SHA and `git rev-list --count --merges "main..$verified_sha"` is zero. Run `git merge --ff-only "$verified_sha"`. On drift, conflicts, dirty state or failure, stop and preserve the worktree and branch.
+- When the user requests a merge without specifying a target branch, use local `main` without asking for confirmation.
+- Require an exact verified SHA for every fast-forward merge. For an authorized merge into `main`, rebase divergent work only with rewrite authorization. Record and verify `verified_sha=$(git rev-parse HEAD)` in the task worktree. From clean `main`, confirm the branch still points to that SHA and `git rev-list --count --merges "main..$verified_sha"` is zero. Run `git merge --ff-only "$verified_sha"`. On drift, conflicts, dirty state or failure, stop and preserve the worktree and branch.
 
 ## Local delivery during development
 
