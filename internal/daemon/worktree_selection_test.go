@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,4 +158,167 @@ func TestNonGitRejectsParallelWritersBeforeRegistration(t *testing.T) {
 	testutil.NoError(t, err)
 	_, err = cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self"})
 	testutil.NoError(t, err, "serial work remains available")
+}
+
+func TestCrossTaskGitWriterSelection(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	firstTask := h.createTask(protocol.CreateTaskRequest{Title: "First task"})
+	first, _, _ := h.spawnWorker(firstTask.ID, protocol.SpawnWorkerRequest{Name: "writer"})
+	h.waitAllIdle(firstTask.ID)
+	if first.Worker.WorkspaceScope() != protocol.WorktreeShared {
+		t.Fatal("expected the first writer to share its task checkout")
+	}
+
+	alias := filepath.Join(filepath.Dir(h.repo), "alias")
+	testutil.NoError(t, os.Mkdir(filepath.Join(h.repo, "subdir"), 0755))
+	testutil.NoError(t, os.Symlink(h.repo, alias))
+	secondTask := h.createTask(protocol.CreateTaskRequest{Title: "Second task", WorkspacePath: filepath.Join(alias, "subdir")})
+	reader, _, _ := h.spawnWorker(secondTask.ID, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(secondTask.ID)
+	if reader.Worker.WorktreePath != first.Worker.WorktreePath || reader.Worker.WorkspaceScope() != protocol.WorktreeShared {
+		t.Fatalf("review should share the actual checkout: %+v", reader.Worker)
+	}
+	_, err := h.lead.SpawnWorker(ctx, secondTask.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff})
+	if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) {
+		t.Fatalf("explicit off should report the task occupying the actual checkout: %v", err)
+	}
+	assign := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{reader.Worker.ID}, Body: "implement"}
+	if _, err := h.lead.PostMessage(ctx, secondTask.ID, assign); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) {
+		t.Fatalf("reviewer must not become a shared writer: %v", err)
+	}
+	snap, err := h.lead.GetTask(ctx, secondTask.ID)
+	testutil.NoError(t, err)
+	if len(snap.Workers) != 1 || len(snap.Assignments) != 1 {
+		t.Fatalf("rejected writers left durable records: %+v", snap)
+	}
+	second, _, _ := h.spawnWorker(secondTask.ID, protocol.SpawnWorkerRequest{Name: "writer"})
+	if second.Worker.WorkspaceScope() != protocol.WorktreeIsolated || second.Worker.WorktreePath == first.Worker.WorktreePath || second.Worker.WorktreeReason != protocol.WorktreeReasonAutoOtherWriter {
+		t.Fatalf("other task's writer should make auto isolate: %+v", second.Worker)
+	}
+	linked := filepath.Join(filepath.Dir(h.repo), "linked")
+	runGitInDir(t, h.repo, "worktree", "add", "-b", "linked-task", linked)
+	thirdTask := h.createTask(protocol.CreateTaskRequest{Title: "Linked checkout", WorkspacePath: linked})
+	third, _, _ := h.spawnWorker(thirdTask.ID, protocol.SpawnWorkerRequest{Name: "writer"})
+	if third.Worker.WorkspaceScope() != protocol.WorktreeShared || third.Worker.WorktreePath == first.Worker.WorktreePath {
+		t.Fatalf("linked checkouts should be independent: %+v", third.Worker)
+	}
+	// An isolated worker's actual checkout can itself be used as a task root.
+	fourthTask := h.createTask(protocol.CreateTaskRequest{Title: "Same isolated checkout", WorkspacePath: second.Worker.WorktreePath})
+	if _, err := h.lead.SpawnWorker(ctx, fourthTask.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), secondTask.ID) {
+		t.Fatalf("actual checkout occupation was missed: %v", err)
+	}
+	_, err = h.lead.CancelTask(ctx, firstTask.ID, protocol.CancelTaskRequest{})
+	testutil.NoError(t, err)
+	_, err = h.lead.PostMessage(ctx, secondTask.ID, assign)
+	testutil.NoError(t, err, "cancelling the other task releases the shared checkout")
+}
+
+func TestCrossTaskPlainWriterLifecycle(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	firstTask := h.createTask(protocol.CreateTaskRequest{Title: "First task"})
+	first, _, _ := h.spawnWorker(firstTask.ID, protocol.SpawnWorkerRequest{Name: "writer", Worktree: protocol.WorktreeOff})
+	h.waitAllIdle(firstTask.ID)
+	alias := filepath.Join(filepath.Dir(h.repo), "alias")
+	testutil.NoError(t, os.Symlink(h.repo, alias))
+	secondTask := h.createTask(protocol.CreateTaskRequest{Title: "Second task", WorkspacePath: alias})
+	reader, _, _ := h.spawnWorker(secondTask.ID, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(secondTask.ID)
+	for _, mode := range []protocol.WorktreeMode{protocol.WorktreeAuto, protocol.WorktreeOff} {
+		if _, err := h.lead.SpawnWorker(ctx, secondTask.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: mode}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) {
+			t.Fatalf("ordinary directories must serialize writers (%s): %v", mode, err)
+		}
+	}
+	_, err := h.lead.StopWorker(ctx, firstTask.ID, first.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	assign := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{reader.Worker.ID}, Body: "implement"}
+	p, err := h.lead.PostMessage(ctx, secondTask.ID, assign)
+	testutil.NoError(t, err)
+	h.waitIdle(secondTask.ID, reader.Worker.Name, p.Post.Seq)
+	if _, err := h.lead.RetryWorker(ctx, firstTask.ID, first.Worker.ID, protocol.RetryWorkerRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), secondTask.ID) {
+		t.Fatalf("retry bypassed the other task's reservation: %v", err)
+	}
+	if _, err := h.lead.SwitchProfile(ctx, firstTask.ID, first.Worker.ID, protocol.SwitchProfileRequest{ProfileID: "self"}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), secondTask.ID) {
+		t.Fatalf("switch bypassed the other task's reservation: %v", err)
+	}
+	_, err = h.lead.CancelTask(ctx, secondTask.ID, protocol.CancelTaskRequest{})
+	testutil.NoError(t, err)
+	_, err = h.lead.RetryWorker(ctx, firstTask.ID, first.Worker.ID, protocol.RetryWorkerRequest{})
+	testutil.NoError(t, err, "retry should acquire the released writer slot")
+}
+
+func TestCrossTaskStoppedWriterRetainsSubmittedCheckout(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	firstTask := h.createTask(protocol.CreateTaskRequest{Title: "Awaiting acceptance"})
+	first, author, _ := h.spawnWorker(firstTask.ID, protocol.SpawnWorkerRequest{Name: "writer"})
+	h.waitAllIdle(firstTask.ID)
+	h.writeFile("result.txt", "completed work")
+	d, err := author.Submit(ctx, firstTask.ID, protocol.SubmitRequest{AssignmentSeq: first.AssignmentPost.Seq, Summary: "ready"})
+	testutil.NoError(t, err)
+	_, err = h.lead.StopWorker(ctx, firstTask.ID, first.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	secondTask := h.createTask(protocol.CreateTaskRequest{Title: "New work"})
+	req := protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff}
+	checkReserved := func() {
+		t.Helper()
+		if _, err := h.lead.SpawnWorker(ctx, secondTask.ID, req); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) {
+			t.Fatalf("stopped author has an outstanding delivery: %v", err)
+		}
+	}
+	checkReserved()
+	_, err = h.lead.Verdict(ctx, firstTask.ID, protocol.VerdictRequest{DeliverySeq: d.Post.Seq, Result: protocol.VerdictPass, Summary: "accepted"})
+	testutil.NoError(t, err)
+	checkReserved()
+	_, err = h.lead.CompleteTask(ctx, firstTask.ID, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+	_, err = h.lead.SpawnWorker(ctx, secondTask.ID, req)
+	testutil.NoError(t, err, "completion should release the checkout")
+}
+
+func TestCrossTaskConcurrentWriterAssignments(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	tasks := []string{
+		h.createTask(protocol.CreateTaskRequest{Title: "First reviewer"}).ID,
+		h.createTask(protocol.CreateTaskRequest{Title: "Second reviewer"}).ID,
+	}
+	for _, id := range tasks {
+		h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+		h.waitAllIdle(id)
+	}
+	start := make(chan struct{})
+	errs := make(chan error, len(tasks))
+	for _, id := range tasks {
+		go func() {
+			<-start
+			_, err := h.lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation,
+				Recipients: []string{"reader"}, Body: "implement"})
+			errs <- err
+		}()
+	}
+	close(start)
+	accepted := 0
+	for range tasks {
+		if err := <-errs; err == nil {
+			accepted++
+		} else if !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("unexpected assignment error: %v", err)
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("exactly one task should acquire the writer slot, got %d", accepted)
+	}
+	assignments := 0
+	for _, id := range tasks {
+		snap, err := h.lead.GetTask(ctx, id)
+		testutil.NoError(t, err)
+		assignments += len(snap.Assignments)
+	}
+	if assignments != 3 {
+		t.Fatalf("only one implementation assignment should have been recorded, got %d total", assignments)
+	}
 }

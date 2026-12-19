@@ -25,7 +25,7 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker) 
 	}
 	b.WriteString("Use worker_post for progress. Use to for explicit recipients. Mentions in text do not wake anyone. Read evidence with worker_read_board by seq or cursor, and inspect changes with worker_diff. Do not poll. End your turn when waiting.\n")
 	if w.Role == protocol.RoleVerifier {
-		b.WriteString("Wait for an assigned delivery. Independently check its exact version in the submitted worktree_path. Use worker_verdict with delivery_seq, result pass or fail, and a summary of evidence. For a combined check send review_assignment_seq equal to the review post number and delivery_seqs from covered_submits. The server captured the shared tree before dispatch. If inputs changed, ask lead to reassign. A verdict completes your paired check.\n")
+		b.WriteString("Wait for an assigned delivery. Independently check its exact version in the submitted worktree_path. Use worker_verdict with delivery_seq, result pass or fail, and a summary of evidence. For a combined check, test all covered requirements at the review post's worktree_path and ref_sha (shared tree or isolated commit). Send review_assignment_seq equal to the review post number and delivery_seqs from covered_submits. If inputs changed, ask lead to reassign. A verdict completes your paired check.\n")
 	} else {
 		b.WriteString("For review or investigation, stay read-only. Deliver reports and implementations with worker_submit using assignment_seq and a summary of evidence. On fail, repair and submit again under the same assignment. Each submission gets a new delivery number.\n")
 		if w.BranchName != "" {

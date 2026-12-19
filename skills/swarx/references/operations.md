@@ -35,9 +35,9 @@ Project and task allowlists restrict both discovery and dispatch. A restricted p
 
 | Workspace mode | Meaning |
 | --- | --- |
-| `auto` (default) | First writer shares the current checkout; concurrent subsequent writers get isolated worktrees. |
+| `auto` (default) | The first writer shares an available checkout. If another task already holds it for writing, or this task has another writer, use an isolated worktree. |
 | `on` | Dedicated Git worktree and branch. In an isolated candidate comparison, every candidate starts from the same pinned base SHA. |
-| `off` | Shared directory; useful for one writer paired with a verifier. |
+| `off` | Share the directory within one task, e.g. a writer and its verifier. If another task holds it, continue that task or choose a different checkout. |
 
 Read-only review members can use the shared directory without a writer slot. A non-Git directory cannot be isolated into branches. Serialize its write assignments.
 
@@ -88,7 +88,9 @@ Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member op
 
 A shared Git delivery refers to the tree of the entire current directory, including staged, unstaged and unignored files. Keep test artifacts in the verifier's designated directory outside the checkout. Ignored untracked files and uncommitted changes inside submodules are outside the tree contract. Non-Git folders provide manual or test conclusions without automatic version checks.
 
-To verify several shared deliveries together, gather their delivery numbers and post a review assignment addressed to the shared verifier with `covered_submits`. The service anchors the current Git tree at dispatch; the verifier tests that version and calls `worker_verdict` with the exact `review_assignment_seq`, `delivery_seqs`, the result, and evidence. Work that changes after verification or supersedes a covered delivery requires fresh acceptance.
+To check several deliveries together, send a verifier a review assignment with their delivery numbers in `covered_submits`. For a shared checkout, choose a shared verifier to check the tree at dispatch. For an isolated branch, group only that worker's deliveries and include the latest submission. The branch must still be clean at that commit. In a private round, use the original paired verifier or have the author resubmit earlier assignments at the final version.
+
+Test every covered requirement at the review post's `worktree_path` and `ref_sha`. Call `worker_verdict` with the exact `review_assignment_seq`, all `delivery_seqs`, the result and evidence. Changed inputs or superseded deliveries require a fresh check.
 
 ## Completion
 

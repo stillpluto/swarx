@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,106 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 	"github.com/stillpluto/swarx/internal/worktree"
 )
+
+func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.initGit()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Recheck sequential branch deliveries", WorktreeMode: protocol.WorktreeOn}).ID
+	writer, author, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer", Brief: "First change"})
+	wt := writer.Worker.WorktreePath
+	commit := func(dir, file, value string) string {
+		t.Helper()
+		h.writeFile(filepath.Join(dir, file), value)
+		runGitInDir(t, dir, "add", file)
+		runGitInDir(t, dir, "commit", "-m", value)
+		return runGitInDir(t, dir, "rev-parse", "HEAD")
+	}
+	submitAndPass := func(cli *client.Client, seq int64, ref string) protocol.SubmitResponse {
+		t.Helper()
+		s, err := cli.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: seq, RefSHA: ref, Summary: "ready"})
+		testutil.NoError(t, err)
+		_, err = h.lead.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: s.Post.Seq, Result: protocol.VerdictPass, Summary: "checked"})
+		testutil.NoError(t, err)
+		return *s
+	}
+	h.waitAllIdle(id)
+	v1 := commit(wt, "first.txt", "first")
+	a := submitAndPass(author, writer.AssignmentPost.Seq, v1)
+	extra, err := h.lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation,
+		Recipients: []string{writer.Worker.ID}, Body: "Second change"})
+	testutil.NoError(t, err)
+	h.waitIdle(id, writer.Worker.Name, extra.Post.Seq)
+	v2 := commit(wt, "second.txt", "second")
+	b := submitAndPass(author, extra.Post.Seq, v2)
+	if v1 == v2 || runGitInDir(t, wt, "rev-parse", "HEAD^") != v1 || a.Delivery.AssignmentSeq == b.Delivery.AssignmentSeq || a.Delivery.VersionKind != protocol.VersionCommit || b.Delivery.VersionKind != protocol.VersionCommit {
+		t.Fatal("test requires distinct assignments at consecutive commits in one isolated branch")
+	}
+	snap, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	oldNumber := fmt.Sprintf("#%d", a.Post.Seq)
+	if !strings.Contains(snap.NextAction, oldNumber) && !(strings.Contains(snap.NextAction, "covered_submits") && strings.Contains(snap.NextAction, fmt.Sprint(a.Post.Seq))) {
+		t.Errorf("status hides the delivery requiring revalidation: %q", snap.NextAction)
+	}
+	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("completion ignored an earlier verified commit: %v", err)
+	}
+
+	check, verifier, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "check", Role: protocol.RoleVerifier, Worktree: protocol.WorktreeOff})
+	other, otherAuthor, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "other"})
+	shared, sharedAuthor, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "shared", Worktree: protocol.WorktreeOff})
+	h.waitAllIdle(id)
+	otherRef := commit(other.Worker.WorktreePath, "other.txt", "other")
+	c := submitAndPass(otherAuthor, other.AssignmentPost.Seq, otherRef)
+	h.writeFile("shared.txt", "shared")
+	d := submitAndPass(sharedAuthor, shared.AssignmentPost.Seq, "")
+	if check.Worker.WorkspaceScope() != protocol.WorktreeShared || c.Delivery.BranchName == a.Delivery.BranchName || c.Delivery.VersionKind != protocol.VersionCommit || d.Delivery.VersionKind != protocol.VersionTree {
+		t.Fatal("mixed verification fixtures must include another branch and a shared tree")
+	}
+	request := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview,
+		Recipients: []string{check.Worker.ID}, Body: "Verify both changes"}
+	for _, mixed := range []int64{c.Post.Seq, d.Post.Seq} {
+		request.CoveredSubmits = []int64{a.Post.Seq, mixed}
+		if _, err := h.lead.PostMessage(ctx, id, request); !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("mixed verification across deliveries #%d and #%d was accepted: %v", a.Post.Seq, mixed, err)
+		}
+	}
+	request.CoveredSubmits = []int64{a.Post.Seq, b.Post.Seq}
+	review, err := h.lead.PostMessage(ctx, id, request)
+	testutil.NoError(t, err)
+	if review.Post.RefSHA != v2 || review.Post.MetaString("worktree_path") != wt {
+		t.Fatalf("review did not anchor the author's worktree at %s: %+v", v2, review.Post)
+	}
+	h.waitIdle(id, check.Worker.Name, review.Post.Seq)
+	verdict := protocol.VerdictRequest{ReviewAssignmentSeq: review.Post.Seq, DeliverySeqs: request.CoveredSubmits, Result: protocol.VerdictPass, Summary: "both changes checked"}
+	h.writeFile(filepath.Join(wt, "second.txt"), "dirty")
+	if _, err := verifier.Verdict(ctx, id, verdict); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("review accepted changes to the assigned worktree: %v", err)
+	}
+	h.writeFile(filepath.Join(wt, "second.txt"), "second")
+	_, err = verifier.Verdict(ctx, id, verdict)
+	testutil.NoError(t, err)
+	h.waitAllIdle(id)
+	snap, err = h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	wantRefs := map[int64]string{a.Post.Seq: v1, b.Post.Seq: v2}
+	for _, delivery := range snap.Deliveries {
+		if want, ok := wantRefs[delivery.Seq]; ok {
+			if delivery.VersionRef != want || delivery.VerifiedRef != v2 || delivery.Status != protocol.DeliveryPass {
+				t.Fatalf("revalidation changed the original version or failed to verify the latest commit: %+v", delivery)
+			}
+			delete(wantRefs, delivery.Seq)
+		}
+	}
+	if len(wantRefs) != 0 || !strings.Contains(snap.NextAction, "complete the task") {
+		t.Fatalf("missing revalidated deliveries or completion guidance: missing=%v next_action=%q", wantRefs, snap.NextAction)
+	}
+	done, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+	if done.Status != protocol.TaskCompleted {
+		t.Fatalf("task not completed: %s", done.Status)
+	}
+}
 
 func TestFreshDatabaseLeavesOriginalUntouched(t *testing.T) {
 	dir := testSocketDir(t)

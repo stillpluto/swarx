@@ -154,7 +154,11 @@ func (p *Plan) Launch(ctx context.Context, b Backend) error {
 	} else {
 		rules = append(rules, "Only @builder may edit the shared workspace. @check must not edit it.")
 	}
-	created, err := b.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: p.WorkspacePath, Title: string(title), Goal: p.Goal, LeadAgent: p.leadAgent, AllowedProfiles: p.profiles(), WorktreeMode: protocol.WorktreeOff, Conventions: rules, Isolated: p.Mode == "review"})
+	created, err := b.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: p.WorkspacePath, Title: string(title), Goal: p.Goal, LeadAgent: p.leadAgent,
+		AllowedProfiles: p.profiles(), WorktreeMode: protocol.WorktreeOff, Conventions: rules,
+		Isolated: p.Mode == "review", CheckWriterSlot: p.Mode == "fix",
+	})
 	if err != nil {
 		return err
 	}

@@ -713,7 +713,7 @@ func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
 	for _, d := range snap.Deliveries {
 		fmt.Fprintf(w, "  Delivery #%d from %s [%s %s %s]: %s\n", d.Seq, fallback(d.AuthorName, d.AuthorID), d.Status, d.VersionKind, d.VersionRef, d.Summary)
 		if d.VerifiedRef != "" && d.VerifiedRef != d.VersionRef {
-			fmt.Fprintln(w, "    Verified tree:", d.VerifiedRef)
+			fmt.Fprintf(w, "    Verified %s: %s\n", d.VersionKind, d.VerifiedRef)
 		}
 		if d.VerdictNote != "" {
 			fmt.Fprintf(w, "    Verdict #%d: %s\n", d.VerdictSeq, d.VerdictNote)

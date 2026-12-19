@@ -191,6 +191,48 @@ func TestReopenIsolatesSameNameAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestIsolatedBranchRecheckOnlyExposesAssignedDiffWhilePending(t *testing.T) {
+	ctx := t.Context()
+	wt := newStubWorktree()
+	c, repo, _ := newTestCoordinator(t, nil, wt, -1)
+	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Private candidates", LeadAgent: "codex", Isolated: true, WorktreeMode: protocol.WorktreeOn}).Task.ID
+	check := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "check", ProfileID: "self", Role: protocol.RoleVerifier}).Worker
+	peer := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "peer", ProfileID: "self", Role: protocol.RoleVerifier}).Worker
+	writer := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Verifier: check.Name}).Worker
+	var seqs []int64
+	for _, rev := range []string{"first", "second"} {
+		if len(seqs) > 0 {
+			postHandoffAssignment(t, c, writer, protocol.AssignmentImplementation, "second change")
+		}
+		wt.headByWorker[writer.Name] = rev
+		d := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: writer.ID, Summary: rev})
+		_, err := c.Verdict(ctx, id, protocol.VerdictRequest{ActorID: check.ID, DeliverySeq: d.Post.Seq, Result: protocol.VerdictPass, Summary: "checked"})
+		testutil.NoError(t, err)
+		seqs = append(seqs, d.Post.Seq)
+	}
+	req := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Body: "Recheck both", CoveredSubmits: seqs, Recipients: []string{peer.Name}}
+	if _, err := c.PostMessage(ctx, id, req); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("unpaired review: %v", err)
+	}
+	req.Recipients = []string{check.Name}
+	wt.headByWorker[writer.Name] = "unsubmitted"
+	if _, err := c.PostMessage(ctx, id, req); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("review on an unsubmitted commit: %v", err)
+	}
+	wt.headByWorker[writer.Name] = "second"
+	review := mustPostMessage(t, ctx, c, id, req)
+	if _, err := c.DiffForMember(ctx, id, peer.ID, writer.ID, ""); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("unassigned verifier got the candidate diff: %v", err)
+	}
+	_, err := c.DiffForMember(ctx, id, check.ID, writer.ID, "")
+	testutil.NoError(t, err, "assigned verifier needs the candidate diff")
+	_, err = c.Verdict(ctx, id, protocol.VerdictRequest{ActorID: check.ID, ReviewAssignmentSeq: review.Post.Seq, DeliverySeqs: seqs, Result: protocol.VerdictPass, Summary: "checked both"})
+	testutil.NoError(t, err)
+	if _, err := c.DiffForMember(ctx, id, check.ID, writer.ID, ""); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("completed review retained access to candidate: %v", err)
+	}
+}
+
 func TestSnapshotAndWaitLeaveVersionChecksToMutations(t *testing.T) {
 	ctx := t.Context()
 	wt := newStubWorktree()

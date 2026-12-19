@@ -364,6 +364,11 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	if err != nil {
 		return protocol.CreateTaskResponse{}, err
 	}
+	if req.CheckWriterSlot {
+		if _, err := c.checkSharedWriter(ctx, reuseID, ws.RootPath); err != nil {
+			return protocol.CreateTaskResponse{}, err
+		}
+	}
 
 	conventions := cleanStringList(req.Conventions)
 	allowedProfiles := cleanStringList(req.AllowedProfiles)

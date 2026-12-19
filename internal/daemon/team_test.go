@@ -104,6 +104,31 @@ func TestTeamRetryReceivesOriginalAssignment(t *testing.T) {
 	}
 }
 
+func TestFixTeamRejectsOccupiedCheckoutBeforeCreatingTask(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	launch := func(fix bool) (*team.Plan, error) {
+		t.Helper()
+		plan, err := team.Prepare(ctx, h.lead, team.Request{WorkspacePath: h.repo, LeadAgent: "codex", Goal: "Check CSV quoting", Fix: fix})
+		testutil.NoError(t, err)
+		return plan, plan.Launch(ctx, h.lead)
+	}
+	first, err := launch(true)
+	testutil.NoError(t, err)
+	h.waitAllIdle(first.Task.ID)
+	if _, err := launch(true); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), first.Task.ID) {
+		t.Fatalf("expected a conflict identifying the existing team, got %v", err)
+	}
+	list, err := h.lead.ListTasks(ctx, client.ListTasksFilter{WorkspacePath: h.repo})
+	testutil.NoError(t, err)
+	if len(list.Tasks) != 1 {
+		t.Fatal("the rejected team left a partial task")
+	}
+	_, err = launch(false)
+	testutil.NoError(t, err, "independent read-only reviews may share the checkout")
+}
+
 func TestTeamVerifierRetryReceivesQueuedSubmission(t *testing.T) {
 	rt := &failFirstReview{name: "check", retried: make(chan string, 2)}
 	h := newHarness(t, func(c *Config) { c.Runtime = rt })

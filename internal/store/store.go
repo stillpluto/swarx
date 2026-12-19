@@ -144,6 +144,7 @@ type scanner interface {
 
 type rowQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func scanExisting[T any](row *sql.Row, scan func(scanner) (T, error), entity, id string) (T, error) {

@@ -101,31 +101,47 @@ func (c *Coordinator) assign(ctx context.Context, t protocol.Task, ws protocol.W
 		a.VerifierID = w.AssignedVerifier
 	}
 	if len(req.CoveredSubmits) > 0 {
-		if w.Role != protocol.RoleVerifier || w.WorkspaceScope() != protocol.WorktreeShared || a.Type != protocol.AssignmentReview {
-			return p, protocol.NewError(protocol.ErrInvalidArgument, "combined verification requires a shared verifier and review assignment")
+		if w.Role != protocol.RoleVerifier || a.Type != protocol.AssignmentReview {
+			return p, protocol.NewError(protocol.ErrInvalidArgument, "combined verification requires a verifier and review assignment")
 		}
 		seqs, err := deliveryNumbers(0, req.CoveredSubmits)
 		if err != nil {
 			return p, err
 		}
+		var target protocol.Delivery
 		for _, seq := range seqs {
 			d, err := c.store.GetDelivery(ctx, t.ID, seq)
 			if err != nil {
 				return p, err
 			}
-			if d.Round != t.Round || d.WorktreeScope != protocol.WorktreeShared || d.AssignmentType != protocol.AssignmentImplementation || d.AuthorID == w.ID ||
+			if d.Round != t.Round || d.AssignmentType != protocol.AssignmentImplementation || d.AuthorID == w.ID ||
 				(t.Isolated && d.VerifierID != w.ID) {
 				return p, protocol.Errorf(protocol.ErrConflict, "delivery #%d cannot be checked together by this verifier", seq)
 			}
+			target = d
 		}
-		anchor, err := c.worktree.Anchor(ctx, ws.RootPath, worktreeHandleFromWorker(w, ws.RootPath))
-		if err != nil {
-			return p, err
+		// Sequence numbers are sorted. An isolated branch must still be at
+		// the newest covered submission, never an unsubmitted successor.
+		if target.WorktreeScope == protocol.WorktreeIsolated {
+			if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, deliveryHandle(target), target.VersionRef); err != nil {
+				return p, err
+			}
+			a.VersionKind, a.VersionRef = protocol.VersionCommit, target.VersionRef
+			p.Metadata["worktree_path"], p.Metadata["branch_name"] = target.WorktreePath, target.BranchName
+		} else {
+			if w.WorkspaceScope() != protocol.WorktreeShared {
+				return p, protocol.NewError(protocol.ErrInvalidArgument, "shared verification requires a shared verifier")
+			}
+			anchor, err := c.worktree.Anchor(ctx, ws.RootPath, worktreeHandleFromWorker(w, ws.RootPath))
+			if err != nil {
+				return p, err
+			}
+			a.VersionKind, a.VersionRef = anchor.VersionKind, anchor.HeadSHA
 		}
-		a.CoveredSubmits, a.VersionKind, a.VersionRef = seqs, anchor.VersionKind, anchor.HeadSHA
-		p.RefSHA = anchor.HeadSHA
+		a.CoveredSubmits = seqs
+		p.RefSHA = a.VersionRef
 		p.Metadata["covered_submits"] = seqs
-		p.Metadata["version_kind"] = anchor.VersionKind
+		p.Metadata["version_kind"] = a.VersionKind
 	}
 	created, _, err := c.store.AppendAssignment(ctx, p, a)
 	return created, err

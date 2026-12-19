@@ -49,6 +49,29 @@ func (w *worktreeManagerAdapter) managerFor(repoRoot string) (*worktree.Manager,
 	return m, nil
 }
 
+// SharedPath resolves the same checkout root Prepare will use. A Git subfolder
+// or alias must identify the checkout itself, while linked worktrees remain
+// independent directories.
+func (w *worktreeManagerAdapter) SharedPath(repoRoot string) (string, bool, error) {
+	m, err := w.managerFor(repoRoot)
+	if errors.Is(err, worktree.ErrNotGitRepository) {
+		path, err := canonicalWorktreePath(repoRoot)
+		return path, false, err
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return m.RepoRoot(), true, nil
+}
+
+func canonicalWorktreePath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(path)
+}
+
 func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, opts swarm.WorktreePrepareOptions) (swarm.WorktreeHandle, error) {
 	m, err := w.managerFor(repoRoot)
 	if err != nil {
@@ -62,6 +85,10 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 		if worktree.ShouldIsolate(mode, opts.ExistingActiveWriters) {
 			return swarm.WorktreeHandle{}, protocol.NewError(protocol.ErrInvalidArgument, "cannot isolate writers in a non-Git workspace")
 		}
+		path, err := canonicalWorktreePath(repoRoot)
+		if err != nil {
+			return swarm.WorktreeHandle{}, err
+		}
 		return swarm.WorktreeHandle{
 			TaskID:         opts.TaskID,
 			WorkerID:       opts.WorkerID,
@@ -69,10 +96,17 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 			Mode:           protocol.WorktreeOff,
 			Shared:         true,
 			FallbackReason: protocol.WorktreeReasonGitUnavailable,
-			Path:           filepath.Clean(repoRoot),
+			Path:           path,
 		}, nil
 	}
-	return m.Prepare(ctx, opts)
+	h, err := m.Prepare(ctx, opts)
+	if err != nil {
+		return h, err
+	}
+	if !h.Shared {
+		h.Path, err = canonicalWorktreePath(h.Path)
+	}
+	return h, err
 }
 
 func (w *worktreeManagerAdapter) Anchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle) (swarm.WorktreeAnchor, error) {

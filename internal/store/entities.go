@@ -622,12 +622,60 @@ func (s *Store) CancelTask(ctx context.Context, id, reason string) error {
 	})
 }
 
+// CheckSharedWriter reports whether a different open task owns the prospective
+// working directory. workspacePath must already identify the checkout root for
+// Git workspaces. The same check runs again within assignment and resume writes.
+func (s *Store) CheckSharedWriter(ctx context.Context, taskID, workspacePath string) error {
+	return checkSharedWriter(ctx, s.db, taskID, workspacePath)
+}
+
+func checkSharedWriter(ctx context.Context, db rowQuerier, taskID, workspacePath string) error {
+	if workspacePath == "" {
+		return nil
+	}
+	// Keep submitted work reserved until its task closes or the delivery is
+	// discarded, even when the author no longer has a running session.
+	var otherTask, workerName string
+	err := db.QueryRowContext(ctx, `SELECT t.id,w.name
+		FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
+		JOIN workers w ON w.task_id=t.id AND w.round=t.round
+		WHERE t.id!=? AND t.status NOT IN ('completed','failed','cancelled')
+		AND coalesce(nullif(w.worktree_path,''),ws.root_path)=?
+		AND EXISTS (SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.round=t.round
+			AND a.worker_id=w.id AND a.type='implementation' AND a.status!='discard'
+			AND (w.status NOT IN ('failed','quota_exhausted','stopped') OR a.latest_submit_seq!=0)) LIMIT 1`, taskID, workspacePath).Scan(&otherTask, &workerName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s. Finish that task or choose another working directory", otherTask, workerName)
+}
+
 // A worker can become a writer after registration, or resume after another
 // writer has taken the shared checkout. Check all such transitions in the
-// transaction that reserves the slot. Explicit off permits sharing in Git.
+// transaction that reserves the slot. Explicit off permits sharing in Git
+// within the same task.
 func checkWriterSlot(ctx context.Context, conn *sql.Conn, workerID string, addingWork bool) error {
+	var taskID, path string
+	var writes bool
+	err := conn.QueryRowContext(ctx, `SELECT w.task_id,coalesce(nullif(w.worktree_path,''),ws.root_path),
+		(? OR EXISTS (SELECT 1 FROM assignments a WHERE a.task_id=w.task_id AND a.round=w.round
+			AND a.worker_id=w.id AND a.type='implementation' AND a.status!='discard'))
+		FROM workers w JOIN tasks t ON t.id=w.task_id JOIN workspaces ws ON ws.id=t.workspace_id
+		WHERE w.id=? AND w.round=t.round`, addingWork, workerID).Scan(&taskID, &path, &writes)
+	if err != nil {
+		return mapNotFound(err, "current worker", workerID)
+	}
+	if !writes {
+		return nil
+	}
+	if err := checkSharedWriter(ctx, conn, taskID, path); err != nil {
+		return err
+	}
 	var conflict bool
-	err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+	err = conn.QueryRowContext(ctx, `SELECT EXISTS(
         SELECT 1 FROM workers w
         JOIN workers other ON other.task_id=w.task_id AND other.round=w.round AND other.id!=w.id
         JOIN assignments a ON a.task_id=w.task_id AND a.round=w.round AND a.worker_id=other.id
@@ -635,9 +683,7 @@ func checkWriterSlot(ctx context.Context, conn *sql.Conn, workerID string, addin
           AND (w.worktree_mode='auto' OR w.base_sha='')
           AND other.status NOT IN ('failed','quota_exhausted','stopped')
           AND a.type='implementation' AND a.status!='discard'
-          AND (? OR EXISTS(SELECT 1 FROM assignments mine WHERE mine.task_id=w.task_id
-             AND mine.round=w.round AND mine.worker_id=w.id AND mine.type='implementation' AND mine.status!='discard'))
-        )`, workerID, addingWork).Scan(&conflict)
+        )`, workerID).Scan(&conflict)
 	if err != nil {
 		return err
 	}

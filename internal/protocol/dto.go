@@ -113,6 +113,7 @@ type CreateTaskRequest struct {
 	LeadAgent       string       `json:"lead_agent" mcp:"Foreground client identifier (agy, codex, claude, pi, or opencode)."`
 	LeadProfile     string       `json:"lead_profile,omitempty" mcp:"Optional foreground lead profile ID."`
 	WorktreeMode    WorktreeMode `json:"worktree_mode,omitempty" mcp:"Git worktree strategy for workers." enum:"auto,on,off"`
+	CheckWriterSlot bool         `json:"check_writer_slot,omitempty"` // Preflight team --fix before starting its verifier.
 	Isolated        bool         `json:"isolated,omitempty" mcp:"Isolate member board visibility for independent review or competitive racing."`
 	ReworkLimit     int          `json:"rework_limit,omitempty" mcp:"Maximum consecutive verification failures before escalating to lead (default 3)."`
 	ReuseTaskID     string       `json:"reuse_task_id,omitempty" mcp:"Reuse an empty open task. For a completed task, also set reopen=true."`
@@ -238,7 +239,7 @@ type PostMessageRequest struct {
 	AssignmentType AssignmentType `json:"assignment_type,omitempty" mcp:"Required when kind is 'assignment'." enum:"implementation,review" mcpWorker:""`
 	Recipients     []string       `json:"to,omitempty" mcp:"Direct recipients to wake (worker names/IDs, lead, all, verifiers, fixers, generals). Omit for board-only note." mcpWorker:"Direct recipients to wake (worker names/IDs, lead, all, verifiers, fixers, generals). Omit for board-only note."`
 	ReplyToSeq     int64          `json:"reply_to_seq,omitempty" mcp:"Clarification board sequence to answer (auto-resolves the waiting worker)." mcpWorker:""`
-	CoveredSubmits []int64        `json:"covered_submits,omitempty" mcp:"For a shared-workspace verification assignment, list the delivery sequence numbers covered by this check so Swarx anchors the current Git tree before dispatching." mcpWorker:""`
+	CoveredSubmits []int64        `json:"covered_submits,omitempty" mcp:"For a combined review, list deliveries in one shared checkout or from one isolated branch. Include the latest submission on that branch. Verify the assigned worktree_path at ref_sha." mcpWorker:""`
 	RefSHA         string         `json:"ref_sha,omitempty" mcp:"Optional Git revision reference." mcpWorker:"Optional Git revision reference."`
 	Body           string         `json:"body" mcp:"Message body." required:"nonblank" mcpWorker:"Message body."`
 	Metadata       map[string]any `json:"metadata,omitempty" mcp:"Optional structured metadata."`

@@ -58,7 +58,7 @@ function render(snapshot) {
     const entry = item(results, "#" + d.seq + " " + (d.author_name || d.author_id), d.status);
     line(entry, d.summary);
     if (d.version_kind) line(entry, [label(d.version_kind), d.version_ref].filter(Boolean).join(" · "), "detail");
-    if (d.verified_ref && d.verified_ref !== d.version_ref) line(entry, "验收树 · " + d.verified_ref, "detail");
+    if (d.verified_ref && d.verified_ref !== d.version_ref) line(entry, "验收版本 · " + d.verified_ref, "detail");
     if (d.verdict_note) line(entry, "裁决 #" + d.verdict_seq + "　" + d.verdict_note);
   }
   $("main").hidden = false;

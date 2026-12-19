@@ -42,14 +42,22 @@ func appendAssignmentTx(ctx context.Context, conn *sql.Conn, post protocol.Board
 		}
 	}
 	post.Recipients = []string{name}
+	var branchAuthor string
 	for _, seq := range a.CoveredSubmits {
 		d, err := currentDelivery(ctx, conn, post.TaskID, round, seq)
 		if err != nil {
 			return post, a, err
 		}
-		if d.WorktreeScope != protocol.WorktreeShared || d.AssignmentType != protocol.AssignmentImplementation || d.AuthorID == a.WorkerID ||
+		if d.VersionKind != a.VersionKind || d.AssignmentType != protocol.AssignmentImplementation || d.AuthorID == a.WorkerID ||
 			d.Status == protocol.DeliveryDiscard || d.Status == protocol.DeliveryFail {
 			return post, a, protocol.Errorf(protocol.ErrConflict, "delivery #%d is not available for combined verification", seq)
+		}
+		// An isolated checkout belongs to one worker instance for the round.
+		if d.VersionKind == protocol.VersionCommit {
+			if branchAuthor != "" && d.AuthorID != branchAuthor {
+				return post, a, protocol.NewError(protocol.ErrConflict, "combined verification requires one isolated branch")
+			}
+			branchAuthor = d.AuthorID
 		}
 	}
 	p, err := insertBoardPostTx(ctx, conn, post)

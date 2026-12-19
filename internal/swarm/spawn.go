@@ -97,6 +97,15 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if mode == protocol.WorktreeAuto && req.InitialAssignment == protocol.AssignmentReview {
 		prepareMode = protocol.WorktreeOff
 	}
+	if req.InitialAssignment == protocol.AssignmentImplementation && prepareMode != protocol.WorktreeOn {
+		git, err := c.checkSharedWriter(ctx, taskID, ws.RootPath)
+		if err != nil {
+			if !git || prepareMode != protocol.WorktreeAuto || !protocol.IsCode(err, protocol.ErrConflict) {
+				return out, err
+			}
+			activeWriters++
+		}
+	}
 	// A race must start every candidate from the same commit, even when
 	// launches straddle an unrelated change to the foreground checkout.
 	var base string
@@ -145,6 +154,22 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		c.launchWorkerRunner(w, prof, prompt, p.Seq, nil, false, grant)
 	}
 	return protocol.SpawnWorkerResponse{Worker: w, AssignmentPost: &p}, nil
+}
+
+// checkSharedWriter resolves the prospective shared directory without making a
+// worktree. Managers that do not resolve Git paths use their supplied root.
+func (c *Coordinator) checkSharedWriter(ctx context.Context, taskID, workspacePath string) (bool, error) {
+	path, git := workspacePath, false
+	if resolver, ok := c.worktree.(interface {
+		SharedPath(string) (string, bool, error)
+	}); ok {
+		var err error
+		path, git, err = resolver.SharedPath(workspacePath)
+		if err != nil {
+			return false, err
+		}
+	}
+	return git, c.store.CheckSharedWriter(ctx, taskID, path)
 }
 
 func assignmentPost(w protocol.Worker, kind protocol.AssignmentType, body string) protocol.BoardPost {

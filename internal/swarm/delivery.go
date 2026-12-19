@@ -203,7 +203,7 @@ func (c *Coordinator) Verdict(ctx context.Context, id string, req protocol.Verdi
 			}
 		}
 	} else if len(seqs) > 1 && req.Result != protocol.VerdictDiscard {
-		return out, protocol.NewError(protocol.ErrInvalidArgument, "dispatch a combined check to a shared verifier before evaluating a group")
+		return out, protocol.NewError(protocol.ErrInvalidArgument, "dispatch a combined check to a verifier before evaluating a group")
 	}
 	if req.ReviewAssignmentSeq != 0 && review.Seq == 0 {
 		return out, protocol.NewError(protocol.ErrInvalidArgument, "review_assignment_seq requires a combined worker verdict")

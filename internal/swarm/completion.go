@@ -74,6 +74,40 @@ func outstanding(workers []protocol.Worker, assignments []protocol.Assignment, r
 	return ""
 }
 
+// Each branch, including the shared checkout (empty branch name), must have
+// one accepted revision. Use only stored evidence here so status stays passive.
+func verifiedCheckouts(t protocol.Task, deliveries []protocol.Delivery) (map[string]*protocol.Delivery, string) {
+	latest := make(map[string]*protocol.Delivery)
+	// ListDeliveries orders by sequence. Compare each earlier check with the newest.
+	for i := len(deliveries) - 1; i >= 0; i-- {
+		d := &deliveries[i]
+		if d.Status != protocol.DeliveryPass || d.VersionKind == protocol.VersionReport || d.VersionKind == protocol.VersionUnversioned {
+			continue
+		}
+		last := latest[d.BranchName]
+		if last == nil {
+			latest[d.BranchName] = d
+		} else if last.VerifiedRef != d.VerifiedRef {
+			return nil, recheckAdvice(t, deliveries, d, last)
+		}
+	}
+	return latest, ""
+}
+
+func recheckAdvice(t protocol.Task, deliveries []protocol.Delivery, old, last *protocol.Delivery) string {
+	var seqs []string
+	for _, d := range deliveries {
+		if d.BranchName != last.BranchName || d.VersionKind != last.VersionKind || d.Status != protocol.DeliveryPass {
+			continue
+		}
+		if t.Isolated && (d.VerifierID == "" || d.VerifierID != last.VerifierID) {
+			return fmt.Sprintf("Ask @%s to resubmit assignment #%d for a fresh check. Delivery #%d was verified on a different version.", old.AuthorName, old.AssignmentSeq, old.Seq)
+		}
+		seqs = append(seqs, fmt.Sprint(d.Seq))
+	}
+	return fmt.Sprintf("Delivery #%d from @%s and #%d were verified on different versions. Assign a combined review with covered_submits=[%s].", old.Seq, old.AuthorName, last.Seq, strings.Join(seqs, ","))
+}
+
 func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
 	req.Reason = strings.TrimSpace(req.Reason)
 	if req.Interrupt != (req.Reason != "") {
@@ -92,8 +126,14 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 		if err != nil {
 			return t, err
 		}
-		if err := c.verifyPassed(ctx, ws, checked); err != nil {
-			return t, err
+		targets, reason := verifiedCheckouts(t, checked)
+		if reason != "" {
+			return t, protocol.NewError(protocol.ErrSHADrift, reason)
+		}
+		for _, d := range targets {
+			if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, deliveryHandle(*d), d.VerifiedRef); err != nil {
+				return t, err
+			}
 		}
 	}
 	body := strings.TrimSpace(req.Summary)
@@ -123,30 +163,8 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 	return c.finishTask(ctx, id, workers)
 }
 
-func (c *Coordinator) verifyPassed(ctx context.Context, ws protocol.Workspace, deliveries []protocol.Delivery) error {
-	var shared string
-	for _, d := range deliveries {
-		if d.Status != protocol.DeliveryPass {
-			continue
-		}
-		switch d.VersionKind {
-		case protocol.VersionReport, protocol.VersionUnversioned:
-			continue
-		case protocol.VersionTree:
-			if shared != "" {
-				if shared != d.VerifiedRef {
-					return protocol.NewError(protocol.ErrSHADrift, "shared deliveries were checked on different trees; dispatch one combined review")
-				}
-				continue
-			}
-			shared = d.VerifiedRef
-		}
-		h := WorktreeHandle{WorkerID: d.AuthorID, WorkerName: d.AuthorName, TaskID: d.TaskID, Path: d.WorktreePath, BranchName: d.BranchName, Shared: d.WorktreeScope == protocol.WorktreeShared}
-		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, h, d.VerifiedRef); err != nil {
-			return err
-		}
-	}
-	return nil
+func deliveryHandle(d protocol.Delivery) WorktreeHandle {
+	return WorktreeHandle{WorkerID: d.AuthorID, WorkerName: d.AuthorName, TaskID: d.TaskID, Path: d.WorktreePath, BranchName: d.BranchName, Shared: d.WorktreeScope == protocol.WorktreeShared}
 }
 
 func (c *Coordinator) CancelTask(ctx context.Context, id string, req protocol.CancelTaskRequest) (protocol.Task, error) {
@@ -249,8 +267,13 @@ func (c *Coordinator) DiffForMember(ctx context.Context, taskID, actor, workerID
 			if err != nil {
 				return protocol.DiffResponse{}, err
 			}
+			assignments, err := c.store.ListAssignments(ctx, taskID, task.Round)
+			if err != nil {
+				return protocol.DiffResponse{}, err
+			}
+			reviewers := pendingReviewers(assignments, deliveries)
 			for _, d := range deliveries {
-				if d.AuthorID == target.ID && d.VerifierID == me.ID && d.Status == protocol.DeliveryPending {
+				if d.AuthorID == target.ID && d.VerifierID == me.ID && reviewers[d.Seq] == me.ID {
 					permitted = true
 					break
 				}

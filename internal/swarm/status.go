@@ -88,7 +88,11 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 	case len(s.Workers) == 0:
 		s.NextAction = "Spawn a member with a numbered assignment."
 	default:
-		s.NextAction = cmp.Or(outstanding(s.Workers, s.Assignments, reviewers), "Review the accepted results and complete the task. Merge only with explicit user authorization.")
+		s.NextAction = outstanding(s.Workers, s.Assignments, reviewers)
+		if s.NextAction == "" {
+			_, reason := verifiedCheckouts(s.Task, s.Deliveries)
+			s.NextAction = cmp.Or(reason, "Review the accepted results and complete the task. Merge only with explicit user authorization.")
+		}
 	}
 	return s, nil
 }

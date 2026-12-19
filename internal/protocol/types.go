@@ -157,7 +157,7 @@ func (p *BoardPost) MetaStrings(key string) []string {
 
 // Delivery is the materialized state of a worker submission and its latest verdict.
 type Delivery struct {
-	VerifiedRef    string         `json:"verified_ref,omitempty"` // combined checks can bind a later shared tree
+	VerifiedRef    string         `json:"verified_ref,omitempty"` // a combined check can verify a later tree or commit
 	Seq            int64          `json:"seq"`
 	TaskID         string         `json:"task_id"`
 	Round          int            `json:"round"`

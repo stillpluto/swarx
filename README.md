@@ -23,7 +23,7 @@ swarx team --agent codex --fix "Fix CSV exports. Names with commas, quotes and n
 ```
 
 - **Review** is the default. One member traces the code and its callers. Another tests the user-facing path. They share files but cannot read each other's reports. Read-only scope is an explicit instruction to the trusted local workers.
-- **Fix** requires `--fix`. One member edits the current directory. A separate verifier checks each submission and sends failures back for rework. The launcher never commits, merges or closes a task automatically.
+- **Fix** requires `--fix`. One member edits the current directory. If another task is using it for edits, finish that task or choose a different worktree. A separate verifier checks each submission and sends failures back for rework. The launcher never commits, merges or closes a task automatically.
 - **Selection** uses `--profile <preset>` for both members and an optional `--reviewer <preset>` for the second reviewer or verifier. Synthesized `self` uses driver defaults unless you supply a model. Use `--foreground-model current` in supported clients to inherit the active model. All five drivers support synthesized `self` and direct model discovery. Set the full model ID in that profile to pin the model. Preview checks configuration and executable availability. Model availability, login and quota are checked at launch.
 - **Follow** shows the current server snapshot and refreshes it as work progresses. Ctrl+C detaches. Resume with `swarx team --task <id>` from any foreground conversation. Use `--detach` for background work or `swarx --json team --task <id>` for a single report. Handle questions in the original conversation.
 
@@ -33,7 +33,7 @@ Before accepting reports, check the numbered assignments, deliveries and verdict
 
 | Goal | How to organize the task |
 | --- | --- |
-| Parallel implementation | Shared board (`isolated=false`), automatic worktrees. The first writer shares your checkout and subsequent writers use separate branches. |
+| Parallel implementation | Shared board (`isolated=false`), automatic worktrees. The first writer shares an available checkout. If this or another task already has a writer there, new writers get separate branches. |
 | Compare three independent implementations | `isolated=true`, `worktree_mode=on`. All candidates start at the same commit. Accept the selected delivery, discard the others while preserving their branches and files. |
 | Fix and verify | `worktree_mode=off`, one writer paired with a verifier. A failed delivery goes back to its author and a fresh delivery needs a fresh verdict. |
 | Independent reviews and discussion | Start a read-only isolated round, then explicitly reopen for discussion of the findings forwarded by the lead. |
