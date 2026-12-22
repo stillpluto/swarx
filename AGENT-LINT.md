@@ -42,6 +42,8 @@ Findings from agents, reviewers or tests alone do not trigger rule updates. Addr
 
 ### Observation
 
+- [Long task snapshots](web/taskview/page.js). With several members and long reports, check who has which assignment and who addressed each message. Follow a delivery back to its assignment, expand it and refresh with a new message. Verify the text, focus and reading position survive.
+- [Formatted reports](web/taskview/page.js). Expand a real Markdown submission in both chat and reviews. Verify headings, nested lists and inline code render, pipes inside code do not truncate table cells, and a literal message number still finds the original post.
 - [Repeated status decoration](web/taskview/style.css)
 - [Summary and history visibility](web/taskview/page.js)
 - [Browser launch side effects](cmd/swarx/cmd_view_test.go)

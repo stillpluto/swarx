@@ -4,13 +4,16 @@ import (
 	"embed"
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
 )
 
-//go:embed index.html style.css page.js mark.svg
+//go:embed index.html style.css page.js mark.svg lib/*.min.js
 var assets embed.FS
 
 // Handler is bound to a single task for the lifetime of the listener.
@@ -47,7 +50,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/":
 		http.ServeFileFS(w, r, assets, "index.html")
-	case "/style.css", "/page.js", "/mark.svg":
+	case "/style.css", "/page.js", "/mark.svg", "/lib/markdown-it.min.js", "/lib/temml.min.js":
 		http.ServeFileFS(w, r, assets, strings.TrimPrefix(r.URL.Path, "/"))
 	case "/api/task":
 		if r.URL.RawQuery != "" || r.URL.ForceQuery {
@@ -55,6 +58,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.serveTask(w, r)
+	case "/api/messages":
+		h.serveMessages(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -75,6 +80,72 @@ func (h *Handler) serveTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snapshot)
+}
+
+type message struct {
+	Seq        int64             `json:"seq"`
+	Round      int               `json:"round"`
+	AuthorID   string            `json:"author_id"`
+	Kind       protocol.PostKind `json:"kind"`
+	Body       string            `json:"body"`
+	Recipients []string          `json:"recipients"`
+	CreatedAt  time.Time         `json:"created_at"`
+	Metadata   map[string]any    `json:"metadata"`
+}
+
+func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	var since int64
+	if err != nil || len(query) > 1 || (len(query) == 1 && len(query["since"]) != 1) {
+		writeError(w, http.StatusBadRequest, "消息接口只接受一个 since 参数")
+		return
+	}
+	if query.Has("since") {
+		since, err = strconv.ParseInt(query.Get("since"), 10, 64)
+		if err != nil || since < 0 {
+			writeError(w, http.StatusBadRequest, "since 必须是非负整数")
+			return
+		}
+	}
+	// The board's incremental read selects the current round without advancing
+	// any event or notification cursor.
+	board, err := h.client.ListBoard(r.Context(), h.taskID, client.ListBoardOptions{SinceSeq: since})
+	if protocol.IsCode(err, protocol.ErrNotFound) || protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		writeError(w, http.StatusNotFound, "未找到该任务")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "无法从 Swarx 读取任务消息")
+		return
+	}
+	if board.TaskID != h.taskID {
+		writeError(w, http.StatusBadGateway, "任务标识不匹配")
+		return
+	}
+	posts := make([]message, 0, len(board.Posts))
+	for _, p := range board.Posts {
+		if p.TaskID != h.taskID || p.Seq <= since {
+			writeError(w, http.StatusBadGateway, "任务消息不匹配")
+			return
+		}
+		since = p.Seq
+		metadata := make(map[string]any)
+		for _, key := range []string{"reason", "interrupted", "reply_to_seq", "assignment_seq", "assignment_type", "covered_submits",
+			"delivery_seq", "delivery_seqs", "review_assignment_seq", "result"} {
+			if value, ok := p.Metadata[key]; ok {
+				metadata[key] = value
+			}
+		}
+		recipients := p.Recipients
+		if recipients == nil {
+			recipients = []string{}
+		}
+		posts = append(posts, message{Seq: p.Seq, Round: p.Round, AuthorID: p.AuthorID, Kind: p.Kind, Body: p.Body,
+			Recipients: recipients, CreatedAt: p.CreatedAt, Metadata: metadata})
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Posts []message `json:"posts"`
+	}{Posts: posts})
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
