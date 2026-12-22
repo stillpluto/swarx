@@ -135,7 +135,7 @@ var commands = []struct {
 	{"models", "List authorized runtime model choices (profiles list)", (*invocation).cmdProfilesList},
 	{"profiles", "Manage member profiles (list | set | allow | validate)", (*invocation).cmdProfiles},
 	{"create", "Create, reuse or explicitly reopen a task", (*invocation).cmdCreate},
-	{"view", "Open the read-only view for a single task", (*invocation).cmdView},
+	{"view", "Open the read-only task view starting at the specified task", (*invocation).cmdView},
 	{"context", "Share task evidence (hook | enable | status | import | disable | clear | ingest)", (*invocation).cmdContext},
 	{"current-model", "Read the model ID of the active foreground turn", (*invocation).cmdCurrentModel},
 	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},

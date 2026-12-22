@@ -16,14 +16,14 @@ import (
 //go:embed index.html style.css page.js mark.svg lib/*.min.js
 var assets embed.FS
 
-// Handler is bound to a single task for the lifetime of the listener.
+// Handler serves read-only views for the connected daemon.
 type Handler struct {
 	host   string
 	taskID string
 	client *client.Client
 }
 
-// NewHandler serves one live task on the supplied HTTP host, including its port.
+// NewHandler uses taskID as the initial selection.
 func NewHandler(host, taskID string, c *client.Client) *Handler {
 	return &Handler{host: host, taskID: taskID, client: c}
 }
@@ -47,26 +47,60 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	switch r.URL.Path {
+	path, taskID := r.URL.Path, h.taskID
+	if rest, ok := strings.CutPrefix(path, "/api/tasks/"); ok {
+		id, resource, nested := strings.Cut(rest, "/")
+		if id == "" || id == "." || id == ".." || (nested && resource != "messages") {
+			http.NotFound(w, r)
+			return
+		}
+		taskID, path = id, "/api/task"
+		if nested {
+			path = "/api/messages"
+		}
+	}
+	switch path {
 	case "/":
 		http.ServeFileFS(w, r, assets, "index.html")
 	case "/style.css", "/page.js", "/mark.svg", "/lib/markdown-it.min.js", "/lib/temml.min.js":
 		http.ServeFileFS(w, r, assets, strings.TrimPrefix(r.URL.Path, "/"))
+	case "/api/tasks":
+		h.serveTasks(w, r)
 	case "/api/task":
 		if r.URL.RawQuery != "" || r.URL.ForceQuery {
 			writeError(w, http.StatusBadRequest, "任务接口不接受查询参数")
 			return
 		}
-		h.serveTask(w, r)
+		h.serveTask(w, r, taskID)
 	case "/api/messages":
-		h.serveMessages(w, r)
+		h.serveMessages(w, r, taskID)
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (h *Handler) serveTask(w http.ResponseWriter, r *http.Request) {
-	snapshot, err := h.client.GetTask(r.Context(), h.taskID)
+func (h *Handler) serveTasks(w http.ResponseWriter, r *http.Request) {
+	list, err := h.client.ListTasks(r.Context(), client.ListTasksFilter{})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "无法从 Swarx 读取任务列表")
+		return
+	}
+	type summary struct {
+		ID        string              `json:"id"`
+		Title     string              `json:"title"`
+		Status    protocol.TaskStatus `json:"status"`
+		Closed    bool                `json:"closed"`
+		UpdatedAt time.Time           `json:"updated_at"`
+	}
+	tasks := make([]summary, 0, len(list.Tasks))
+	for _, t := range list.Tasks {
+		tasks = append(tasks, summary{t.ID, t.Title, t.Status, t.Status.Closed(), t.UpdatedAt})
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (h *Handler) serveTask(w http.ResponseWriter, r *http.Request, taskID string) {
+	snapshot, err := h.client.GetTask(r.Context(), taskID)
 	if protocol.IsCode(err, protocol.ErrNotFound) || protocol.IsCode(err, protocol.ErrInvalidArgument) {
 		writeError(w, http.StatusNotFound, "未找到该任务")
 		return
@@ -75,7 +109,7 @@ func (h *Handler) serveTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "无法从 Swarx 读取任务详情")
 		return
 	}
-	if snapshot.Task.ID != h.taskID {
+	if snapshot.Task.ID != taskID {
 		writeError(w, http.StatusBadGateway, "任务标识不匹配")
 		return
 	}
@@ -93,7 +127,7 @@ type message struct {
 	Metadata   map[string]any    `json:"metadata"`
 }
 
-func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request, taskID string) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	var since int64
 	if err != nil || len(query) > 1 || (len(query) == 1 && len(query["since"]) != 1) {
@@ -109,7 +143,7 @@ func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	// The board's incremental read selects the current round without advancing
 	// any event or notification cursor.
-	board, err := h.client.ListBoard(r.Context(), h.taskID, client.ListBoardOptions{SinceSeq: since})
+	board, err := h.client.ListBoard(r.Context(), taskID, client.ListBoardOptions{SinceSeq: since})
 	if protocol.IsCode(err, protocol.ErrNotFound) || protocol.IsCode(err, protocol.ErrInvalidArgument) {
 		writeError(w, http.StatusNotFound, "未找到该任务")
 		return
@@ -118,13 +152,13 @@ func (h *Handler) serveMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "无法从 Swarx 读取任务消息")
 		return
 	}
-	if board.TaskID != h.taskID {
+	if board.TaskID != taskID {
 		writeError(w, http.StatusBadGateway, "任务标识不匹配")
 		return
 	}
 	posts := make([]message, 0, len(board.Posts))
 	for _, p := range board.Posts {
-		if p.TaskID != h.taskID || p.Seq <= since {
+		if p.TaskID != taskID || p.Seq <= since {
 			writeError(w, http.StatusBadGateway, "任务消息不匹配")
 			return
 		}

@@ -88,7 +88,7 @@ The lead should return the review in the same conversation. To see the handoff, 
 
 ### Follow the current task
 
-Run `swarx view --task <id>` to open the [read-only task view](web/README.md) in your browser. It follows a single task and stops when you end the command. Task creation and reopening do not launch a browser.
+Run `swarx view --task <id>` to open the [read-only task view](web/README.md) in your browser. Use **All tasks** to switch between tasks on the same daemon. Ending the command stops the view. Task creation and reopening do not launch a browser.
 
 ## Start from another client
 

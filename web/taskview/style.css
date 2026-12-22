@@ -190,3 +190,40 @@ h3 time { font-weight: 400; }
   .search input { width: 100%; }
   .sender { gap: 6px; }
 }
+
+#all-tasks {
+  display: flex; align-items: center; gap: 6px; white-space: nowrap; padding: 5px 10px;
+  background: #f3f5f8; border-radius: 8px; font-weight: 500;
+}
+#all-tasks:hover { background: #e9edf2; }
+#tasks {
+  width: min(620px, 94vw); max-height: 80dvh; padding: 0; color: inherit;
+  border: none; border-radius: 16px; box-shadow: 0 15px 60px #17213330;
+}
+#tasks::backdrop { background: #141c2c55; }
+#tasks .section-title {
+  display: flex; position: sticky; top: 0; background: white; padding: 14px 22px;
+  border-bottom: 1px solid var(--line);
+}
+#tasks button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 6px; }
+#tasks button:hover, #tasks a:hover { background: #f3f5f8; }
+#tasks p { color: var(--muted); padding: 12px 22px; }
+#task-list { padding-bottom: 10px; }
+#task-list h3, #task-list summary { padding: 13px 22px; font-size: 14px; font-weight: 600; }
+#task-list :is(h3, summary) span { margin-left: 5px; color: var(--muted); font-weight: 400; }
+#task-list details { margin-top: 10px; border-top: 1px solid var(--line); }
+#task-list summary::before { content: "›"; display: inline-block; margin-right: 10px; font-size: 18px; }
+#task-list [open] summary::before { transform: rotate(90deg); }
+#tasks a {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 11px 14px; margin: 0 8px; border-radius: 8px; text-decoration: none; color: inherit;
+}
+#tasks a[aria-current] { background: #fff4ec; }
+#tasks a[aria-current] strong::after { content: "Current"; color: var(--rust); margin-left: 9px; font-size: 12px; }
+#tasks small { display: block; color: var(--muted); margin-top: 2px; }
+@media (max-width: 600px) {
+  .bar { flex-wrap: wrap; padding: 8px 12px; gap: 8px; }
+  .bar h1 { order: 1; width: 100%; }
+  #refresh { margin-left: auto; }
+  #tasks a { flex-wrap: wrap; gap: 4px; }
+}

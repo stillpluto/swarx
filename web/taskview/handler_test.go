@@ -15,7 +15,7 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
-func TestViewBoundToOneTaskAndNeverConsumesEvents(t *testing.T) {
+func TestDefaultViewReadsOnlyInitialTask(t *testing.T) {
 	socket := filepath.Join(testutil.ShortTempDir(t, "swarx-web-*"), "d.sock")
 	var count atomic.Int32
 	testutil.StartUnixHTTPGracefully(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +35,7 @@ func TestViewBoundToOneTaskAndNeverConsumesEvents(t *testing.T) {
 	}{
 		{"GET", "/", 200}, {"GET", "/page.js", 200}, {"GET", "/api/task", 200}, {"GET", "/api/task", 200},
 		{"GET", "/lib/markdown-it.min.js", 200}, {"GET", "/lib/temml.min.js", 200},
-		{"POST", "/api/task", 405}, {"GET", "/api/task?task_id=second", 400}, {"GET", "/api/tasks", 404}, {"GET", "/api/events", 404},
+		{"POST", "/api/task", 405}, {"GET", "/api/task?task_id=second", 400}, {"POST", "/api/tasks", 405}, {"GET", "/api/tasks/second/events", 404}, {"GET", "/api/events", 404},
 	} {
 		r := httptest.NewRequest(tc.method, "http://"+host+tc.path, nil)
 		w := httptest.NewRecorder()
@@ -186,5 +186,51 @@ func TestMessagesRejectDaemonErrorsAndMismatches(t *testing.T) {
 				t.Fatalf("exposed daemon details: %s", w.Body.String())
 			}
 		})
+	}
+}
+
+func TestTaskPickerAndSelectedBoard(t *testing.T) {
+	socket := filepath.Join(testutil.ShortTempDir(t, "swarx-web-*"), "d.sock")
+	first := protocol.Task{ID: "first", WorkspaceID: "a", Status: protocol.TaskWaitingMerge, Goal: "private"}
+	second := protocol.Task{ID: "second", WorkspaceID: "b", Status: protocol.TaskCompleted, Title: "Review"}
+	testutil.StartUnixHTTPGracefully(t, socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "GET /v2/tasks":
+			testutil.WriteJSON(w, 200, protocol.ListTasksResponse{Tasks: []protocol.Task{first, second}})
+		case "GET /v2/tasks/second":
+			testutil.WriteJSON(w, 200, protocol.TaskSnapshot{Task: second})
+		case "GET /v2/tasks/second/board?since_seq=3":
+			testutil.WriteJSON(w, 200, protocol.ListBoardResponse{TaskID: second.ID, Posts: []protocol.BoardPost{{TaskID: second.ID, Seq: 4, Body: "Done"}}})
+		case "GET /v2/tasks/first":
+			testutil.WriteJSON(w, 200, protocol.TaskSnapshot{Task: first})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+	}))
+	cli := client.New(client.Options{SocketPath: socket, DisableAutoStart: true})
+	defer cli.Close()
+	host := "127.0.0.1:7777"
+	h := NewHandler(host, first.ID, cli)
+	read := func(path string, dst any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "http://"+host+path, nil))
+		if w.Code != 200 {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+		testutil.NoError(t, json.Unmarshal(w.Body.Bytes(), dst))
+	}
+	var tasks []map[string]any
+	read("/api/tasks", &tasks)
+	if len(tasks) != 2 || tasks[0]["closed"] != false || tasks[0]["goal"] != nil || tasks[1]["closed"] != true || tasks[1]["title"] != "Review" {
+		t.Fatalf("unexpected task summaries: %+v", tasks)
+	}
+	var selected, original protocol.TaskSnapshot
+	read("/api/tasks/second", &selected)
+	var board struct{ Posts []message }
+	read("/api/tasks/second/messages?since=3", &board)
+	read("/api/task", &original)
+	if selected.Task.ID != second.ID || len(board.Posts) != 1 || board.Posts[0].Body != "Done" || original.Task.ID != first.ID {
+		t.Fatal("selecting a task should switch both details and messages without affecting other tabs")
 	}
 }

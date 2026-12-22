@@ -11,7 +11,7 @@ Swarx 负责本机多智能体的派工、通信、交付和验收。用户在�
 | [前台 MCP](internal/mcp/tools_lead.go) | 用 `swarm_team` 启动常见双人组合。用 `swarm_list_profiles`、`swarm_create`、`swarm_spawn` 自行派工。用 `swarm_status`、`swarm_board`、`swarm_post`、`swarm_wait` 跟进。用 `swarm_manage` 处理成员、裁决、合入和结单。 |
 | [成员 MCP](internal/mcp/tools_worker.go) | `worker_post`、`worker_submit`、`worker_verdict`、`worker_ask_lead`、`worker_read_board` 和 `worker_diff`。本轮开启过证据共享并有可用授权时，再提供 `worker_search_context`。 |
 | [CLI](cmd/swarx/main.go) | 终端和脚本可使用 `swarx --json`。`swarx team` 默认启动两人盲审，`--fix` 先注册验证员，再启动一名修改者。两种模式都共享当前目录。 |
-| [单任务观察页](web/README.md) | 用户显式运行 `swarx view --task ID` 后，本地进程只读展示该任务。创建、重开、派工均不会打开浏览器。 |
+| [任务观察页](web/README.md) | `swarx view --task ID` 默认展示指定任务，可只读查看同一守护进程下各工作区的任务。创建、重开、派工均不会打开浏览器。 |
 
 ## 派工与会话
 

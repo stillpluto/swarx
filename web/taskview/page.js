@@ -237,10 +237,14 @@ function switchView(toChat) {
   applyFilters();
 }
 
+const selected = new URLSearchParams(location.search).get("task");
+const taskURL = selected ? "/api/tasks/" + encodeURIComponent(selected) : "/api/task";
+const boardURL = selected ? taskURL + "/messages" : "/api/messages";
+
 async function updateMessages(snapshot) {
   const since = messages.at(-1)?.seq || 0;
   if (since >= snapshot.latest_board_seq) return;
-  const response = await fetch("/api/messages?since=" + since, { cache: "no-store" });
+  const response = await fetch(boardURL + "?since=" + since, { cache: "no-store" });
   if (!response.ok) throw new Error("messages");
   const { posts } = await response.json();
   const atEnd = chat.scrollHeight - chat.clientHeight - chat.scrollTop < 40;
@@ -451,6 +455,7 @@ function render(snapshot) {
   }
   const top = reading?.node.getBoundingClientRect().top;
   closed = ["completed", "failed", "cancelled"].includes(task.status);
+  currentID = task.id;
   document.title = task.title + " · Swarx";
   $("h1").textContent = task.title;
   $("#status").textContent = label(task.status);
@@ -473,12 +478,63 @@ function render(snapshot) {
   previousRound = task.round;
 }
 
+const picker = $("#tasks");
+let currentID = selected;
+let listing = false;
+let lastList;
+async function refreshTasks() {
+  if (!picker.open || document.hidden || listing) return;
+  listing = true;
+  try {
+    const response = await fetch("/api/tasks", { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const tasks = await response.json();
+    $("#tasks-info").hidden = true;
+    $("#task-list").hidden = false;
+    const key = JSON.stringify([currentID, tasks]);
+    if (key === lastList) return;
+    const focused = picker.querySelector("a:focus")?.href;
+    const ongoing = $("#ongoing"), ended = $("#closed");
+    ongoing.replaceChildren();
+    ended.replaceChildren();
+    for (const task of tasks) {
+      const link = el("a");
+      link.href = "?task=" + encodeURIComponent(task.id);
+      if (task.id === currentID) link.setAttribute("aria-current", "page");
+      const text = el("div");
+      const date = new Date(task.updated_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+      text.append(el("strong", task.title), el("small", task.id + " · " + date));
+      link.append(text, el("span", label(task.status), "state " + task.status));
+      (task.closed ? ended : ongoing).append(link);
+    }
+    $("#task-list h3 span").textContent = ongoing.childElementCount;
+    $("#task-list summary span").textContent = ended.childElementCount;
+    if (!ongoing.childElementCount) ongoing.append(el("p", "No ongoing tasks"));
+    if (!ended.childElementCount) ended.append(el("p", "No closed tasks"));
+    if (focused) Array.from(picker.querySelectorAll("a")).find(a => a.href === focused)?.focus({ preventScroll: true });
+    lastList = key;
+  } catch {
+    $("#tasks-info").textContent = "Could not refresh tasks. Retrying automatically.";
+    $("#tasks-info").hidden = false;
+  } finally {
+    listing = false;
+  }
+}
+
+$("#all-tasks").onclick = () => {
+  picker.showModal();
+  refreshTasks();
+};
+picker.onclick = event => {
+  if (event.target === picker) picker.close();
+};
+
 let loading = false;
 async function refresh() {
   if (loading || document.hidden) return;
   loading = true;
   try {
-    const response = await fetch("/api/task", { cache: "no-store" });
+    const response = await fetch(taskURL, { cache: "no-store" });
     const snapshot = await response.json();
     if (!response.ok) throw new Error(snapshot.error);
     render(snapshot);
@@ -504,6 +560,10 @@ search.addEventListener("input", applyFilters);
 $("#empty button").onclick = clearFilters;
 $("#reset").onclick = () => selectMember("");
 $("#refresh").addEventListener("click", refresh);
-document.addEventListener("visibilitychange", refresh);
-setInterval(refresh, 10000);
+function poll() {
+  refresh();
+  refreshTasks();
+}
+document.addEventListener("visibilitychange", poll);
+setInterval(poll, 10000);
 refresh();

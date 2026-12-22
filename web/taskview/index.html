@@ -15,6 +15,10 @@
     <div class="wrap bar">
       <img src="./mark.svg" alt="" width="30" height="28">
       <strong>Swarx</strong>
+      <button id="all-tasks" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/></svg>
+        All tasks
+      </button>
       <h1></h1>
       <span id="status" hidden></span>
       <span id="source" role="status">Loading…</span>
@@ -25,6 +29,21 @@
     </div>
   </header>
   <p class="wrap" id="error" role="alert" hidden></p>
+  <dialog id="tasks" aria-labelledby="tasks-title">
+    <div class="section-title">
+      <h2 id="tasks-title">All tasks</h2>
+      <form method="dialog"><button aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></form>
+    </div>
+    <p id="tasks-info" role="status">Loading…</p>
+    <div id="task-list" hidden>
+      <h3>Ongoing <span></span></h3>
+      <div id="ongoing"></div>
+      <details>
+        <summary>Closed <span></span></summary>
+        <div id="closed"></div>
+      </details>
+    </div>
+  </dialog>
   <main class="wrap" hidden>
     <section class="work">
       <div class="toolbar">
