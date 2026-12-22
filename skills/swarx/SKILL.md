@@ -17,6 +17,8 @@ Prefer registered `swarm_*` MCP tools. Use `swarx --json` in the foreground term
 - **Parallel implementation.** Use `swarm_create`, followed by `swarm_spawn` for each member, with `worktree_mode=auto`. Give separate ownership and acceptance criteria.
 - **Independent candidates.** Create an isolated task with `worktree_mode=on`, then dispatch from the common baseline. Accept the selected candidate and use `discard` for the others while preserving their branches. For independent reviews, use `isolated=true` and `initial_assignment=review`, then reopen explicitly for discussion of forwarded findings.
 
+When you launch a team, create a task or explicitly reopen one, [open the live task view](references/operations.md#task-view) beside the conversation as soon as you have the task ID. Skip dry runs and respect user opt-outs. Reuse an open view for the same task.
+
 Use the same workspace and lead agent for profile discovery and creation. All five drivers support synthesized `self` and model discovery. Follow [profile restrictions](references/operations.md#profiles-and-models) before querying models. Pass the active model ID as `foreground_model` when the user requires that exact model.
 
 For explicitly requested [evidence sharing](references/task-context.md), enable it from the foreground session that produces the evidence, check collection, then dispatch. Workers query the evidence on demand.

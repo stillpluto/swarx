@@ -15,6 +15,12 @@ Check the task ID, workspace and round with `swarm_status` or `swarx status`. An
 
 A reused member name identifies a new worker in the new round. Old isolated posts remain private to their recorded audience. Resume or retry the current worker only while its round remains open.
 
+## Task view
+
+From the lead session, run `swarx view --task ID --json` against the same daemon, even if you launched the task through MCP. Keep the command running in a separate terminal session while the task is active. Read `data.url` from the first JSON response without waiting for the command to exit.
+
+Open that URL in the client's built-in preview (the right panel in Codex). If preview is unavailable or fails, share the link in the current conversation. Keep local URLs out of worker messages. If the view fails to start, continue with status and board queries. Stop the view process you started when the task ends.
+
 ## Profiles and models
 
 All five drivers (`agy`, `codex`, `claude`, `pi`, `opencode`) support synthesized `self` and direct model choices. Model discovery can start local drivers. Check the user's allowed services before querying models, including automatic discovery. With no project or task restrictions, discovery can query all eligible installed drivers. Use `swarx doctor --json` for installation checks before a scan.
@@ -82,7 +88,7 @@ Use `swarm_wait` or `swarx --json wait` to await a worker event. Omit `since_seq
 | `heartbeat` or `monitor_ping` | Inspect the current status and recent progress. |
 | `rework_escalated` or `merge_conflict` | Preserve the delivery, inspect the failed checks or diff, and decide on correction. |
 
-Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member operations. Retry after resolving the cause. Switch only to an authorized profile. To observe a single task in a browser, explicitly run `swarx view --task ID`. Otherwise use terminal status or board queries.
+Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member operations. Retry after resolving the cause. To open the [task view](#task-view) in a system browser on explicit request, run `swarx view --task ID` without `--json`.
 
 ## Integration verification
 
