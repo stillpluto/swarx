@@ -166,7 +166,12 @@ func TestWaitExplicitZeroReplaysWithoutConsuming(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := t.Context()
 	task := h.createTask(protocol.CreateTaskRequest{Title: "wait replay"})
-	_, cli, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "worker", InitialAssignment: protocol.AssignmentReview})
+	member, cli, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "worker", InitialAssignment: protocol.AssignmentReview})
+	first, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if first.Event.Type != protocol.EventIdleWithoutDelivery || first.Event.AssignmentSeq != member.AssignmentPost.Seq {
+		t.Fatalf("expected initial reminder, got %+v", first.Event)
+	}
 	p, err := cli.PostMessage(ctx, task.ID, protocol.PostMessageRequest{Recipients: []string{protocol.MemberLead}, Body: "first notification"})
 	testutil.NoError(t, err)
 	wait, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1})
@@ -178,7 +183,7 @@ func TestWaitExplicitZeroReplaysWithoutConsuming(t *testing.T) {
 	testutil.NoError(t, err)
 	var replay protocol.WaitResponse
 	callWorkerMCP(t, srv, "swarm_wait", map[string]any{"task_id": task.ID, "since_seq": 0, "timeout_seconds": 1}, &replay)
-	if replay.Event.Type == protocol.EventHeartbeat || replay.Event.Seq != p.Post.Seq {
+	if replay.Event.Type != protocol.EventIdleWithoutDelivery || replay.Event.Seq != first.Event.Seq {
 		t.Fatalf("explicit zero did not replay event: %+v", replay.Event)
 	}
 }

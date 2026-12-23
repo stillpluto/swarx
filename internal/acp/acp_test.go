@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -628,6 +629,67 @@ func TestPromptConcurrentStreamingCancellationRaceFree(t *testing.T) {
 		cancel()
 	}()
 	_, _ = sess.Prompt(promptCtx, "stream forever")
+}
+
+func TestACPPromptUsage(t *testing.T) {
+	driver, _ := newFakeDriver(acp.NewAntigravityAdapter(acp.AntigravityOptions{}), fakeacp.Config{
+		Dialect: fakeacp.DialectAntigravity,
+		OnTurn: func(ctx context.Context, tc *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+			tc.SendMessage(ctx, tc.PromptText)
+			resp := sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}
+			switch tc.Turn {
+			case 1:
+				for _, sid := range []sdk.SessionId{"other-session", tc.SessionID} {
+					if err := tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
+						SessionId: sid, Update: sdk.SessionUpdate{UsageUpdate: &sdk.SessionUsageUpdate{Used: 80, Size: 100}},
+					}); err != nil {
+						return resp, err
+					}
+				}
+				resp.Usage = &sdk.Usage{InputTokens: 10, OutputTokens: 3, TotalTokens: 13,
+					ThoughtTokens: sdk.Ptr(int64(1)), CachedReadTokens: sdk.Ptr(int64(2)), CachedWriteTokens: sdk.Ptr(int64(0))}
+			case 2:
+				resp.Usage = &sdk.Usage{InputTokens: 20, OutputTokens: 0, TotalTokens: 20}
+			}
+			return resp, nil
+		},
+	})
+	var updates []protocol.Usage
+	var events []acp.Event
+	sess, err := driver.Open(t.Context(), acp.SessionSpec{
+		WorkerID: "w-usage", Cwd: t.TempDir(),
+		OnUsage: func(update protocol.Usage) { updates = append(updates, update) },
+		OnEvent: func(event acp.Event) { events = append(events, event) },
+	})
+	testutil.NoError(t, err, "Open")
+	defer sess.Close()
+
+	for _, text := range []string{"first", "second", "unsupported"} {
+		result, err := sess.Prompt(t.Context(), text)
+		testutil.NoError(t, err, "Prompt")
+		if result.Text != text || result.StopReason != string(sdk.StopReasonEndTurn) {
+			t.Fatalf("unexpected prompt result: %+v", result)
+		}
+	}
+	want := []protocol.Usage{
+		{Context: &protocol.ContextUsage{Used: 80, Size: 100}},
+		{Tokens: &protocol.TokenUsage{Input: sdk.Ptr(int64(10)), Output: sdk.Ptr(int64(3)), Total: sdk.Ptr(int64(13)),
+			Reasoning: sdk.Ptr(int64(1)), CacheRead: sdk.Ptr(int64(2)), CacheWrite: sdk.Ptr(int64(0))}},
+		{Tokens: &protocol.TokenUsage{Input: sdk.Ptr(int64(20)), Output: sdk.Ptr(int64(0)), Total: sdk.Ptr(int64(20))}},
+	}
+	if !reflect.DeepEqual(updates, want) {
+		gotJSON, _ := json.Marshal(updates)
+		wantJSON, _ := json.Marshal(want)
+		t.Fatalf("usage updates: got %s, want %s", gotJSON, wantJSON)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected only three message events, got %+v", events)
+	}
+	for _, event := range events {
+		if event.Type != acp.EventMessageChunk {
+			t.Fatalf("unexpected event: %+v", event)
+		}
+	}
 }
 
 func TestCustomAdapterNormalizeFuncUsedInStreamingSessionUpdates(t *testing.T) {

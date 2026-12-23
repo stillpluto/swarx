@@ -17,6 +17,7 @@ import (
 
 type acpRuntimeAdapter struct {
 	pool                  *acp.ClientPool
+	debug                 *Server
 	workerCodexHomeConfig string
 	piSessionDir          string
 }
@@ -84,6 +85,11 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			}
 		},
 	}
+	var usage *sessionUsage
+	if a.debug != nil {
+		usage = &sessionUsage{server: a.debug}
+		spec.OnUsage = usage.record
+	}
 	spec.OnPermission = func(_ context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
 		return resolveWorkerPermission(req), nil
 	}
@@ -97,7 +103,10 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	if err != nil {
 		return nil, err
 	}
-	return &acpSessionAdapter{Session: sess}, nil
+	if usage != nil {
+		usage.start(ctx, cfg, sess.NativeSessionID())
+	}
+	return &acpSessionAdapter{Session: sess, usage: usage}, nil
 }
 
 func supportsScopedMCP(driver string) bool {
@@ -135,6 +144,14 @@ func resolveWorkerPermission(req acp.PermissionPrompt) acp.PermissionResolution 
 
 type acpSessionAdapter struct {
 	acp.Session
+	usage *sessionUsage
+}
+
+func (s *acpSessionAdapter) Close() error {
+	if s.usage != nil {
+		s.usage.server.usage.CompareAndDelete(s.usage.worker.WorkerID, s.usage)
+	}
+	return s.Session.Close()
 }
 
 func (s *acpSessionAdapter) Steer(ctx context.Context, text string) (bool, error) {
@@ -143,6 +160,9 @@ func (s *acpSessionAdapter) Steer(ctx context.Context, text string) (bool, error
 
 func (s *acpSessionAdapter) Prompt(ctx context.Context, text string) (swarm.TurnResult, error) {
 	res, err := s.Session.Prompt(ctx, text)
+	if s.usage != nil {
+		s.usage.flush()
+	}
 	if err != nil {
 		return swarm.TurnResult{}, err
 	}

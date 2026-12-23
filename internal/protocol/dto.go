@@ -115,7 +115,7 @@ type CreateTaskRequest struct {
 	AllowedProfiles []string     `json:"allowed_profiles,omitempty" mcp:"Task-scoped profile ID allowlist."`
 	LeadAgent       string       `json:"lead_agent" mcp:"Foreground client identifier (agy, codex, claude, pi, or opencode)."`
 	LeadProfile     string       `json:"lead_profile,omitempty" mcp:"Optional foreground lead profile ID."`
-	WorktreeMode    WorktreeMode `json:"worktree_mode,omitempty" mcp:"Git worktree strategy for workers." enum:"auto,on,off"`
+	WorktreeMode    WorktreeMode `json:"worktree_mode,omitempty" mcp:"Use on for separate Git checkouts, including uncommitted drafts. Off shares the workspace." enum:"auto,on,off"`
 	CheckWriterSlot bool         `json:"check_writer_slot,omitempty"` // Preflight team --fix before starting its verifier.
 	Isolated        bool         `json:"isolated,omitempty" mcp:"Isolate member board visibility for independent review or competitive racing."`
 	ReworkLimit     int          `json:"rework_limit,omitempty" mcp:"Maximum consecutive verification failures before escalating to lead (default 3)."`
@@ -291,7 +291,7 @@ type VerdictRequest struct {
 	DeliverySeq         int64   `json:"delivery_seq,omitempty" mcp:"Board sequence of the delivery being judged. Provide delivery_seq or delivery_seqs."`
 	DeliverySeqs        []int64 `json:"delivery_seqs,omitempty" mcp:"Delivery numbers covered by review_assignment_seq."`
 
-	RefSHA      string        `json:"ref_sha,omitempty" mcp:"Verified commit SHA or shared Git tree ID."`
+	RefSHA      string        `json:"ref_sha,omitempty" mcp:"Verified commit SHA or Git tree ID."`
 	Result      VerdictResult `json:"result" mcp:"Verdict outcome." required:"true" enum:"pass,fail,discard" workerEnum:"pass,fail"`
 	Summary     string        `json:"summary" mcp:"Verification evidence, findings, or discard reason." required:"nonblank"`
 	FailedTests []string      `json:"failed_tests,omitempty" mcp:"Failed test cases (when result is 'fail')."`

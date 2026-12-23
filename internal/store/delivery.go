@@ -42,7 +42,7 @@ func appendAssignmentTx(ctx context.Context, conn *sql.Conn, post protocol.Board
 		}
 	}
 	post.Recipients = []string{name}
-	var branchAuthor string
+	var checkout string
 	for _, seq := range a.CoveredSubmits {
 		d, err := currentDelivery(ctx, conn, post.TaskID, round, seq)
 		if err != nil {
@@ -52,13 +52,15 @@ func appendAssignmentTx(ctx context.Context, conn *sql.Conn, post protocol.Board
 			d.Status == protocol.DeliveryDiscard || d.Status == protocol.DeliveryFail {
 			return post, a, protocol.Errorf(protocol.ErrConflict, "delivery #%d is not available for combined verification", seq)
 		}
-		// An isolated checkout belongs to one worker instance for the round.
-		if d.VersionKind == protocol.VersionCommit {
-			if branchAuthor != "" && d.AuthorID != branchAuthor {
-				return post, a, protocol.NewError(protocol.ErrConflict, "combined verification requires one isolated branch")
-			}
-			branchAuthor = d.AuthorID
+		// A tree may belong to the shared checkout or to one isolated author.
+		owner := "shared"
+		if d.WorktreeScope == protocol.WorktreeIsolated {
+			owner = d.AuthorID
 		}
+		if checkout != "" && checkout != owner {
+			return post, a, protocol.NewError(protocol.ErrConflict, "combined verification requires one checkout")
+		}
+		checkout = owner
 	}
 	p, err := insertBoardPostTx(ctx, conn, post)
 	if err != nil {
@@ -321,8 +323,8 @@ func (s *Store) AppendVerdict(ctx context.Context, post protocol.BoardPost, expe
 				}
 				var mixed bool
 				err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM deliveries
-					WHERE task_id=? AND round=? AND branch_name=? AND version_kind=?
-					AND status='pass' AND verified_ref<>?)`, d.TaskID, round, d.BranchName, d.VersionKind, d.VerifiedRef).Scan(&mixed)
+					WHERE task_id=? AND round=? AND branch_name=? AND assignment_type='implementation'
+					AND status='pass' AND verified_ref<>?)`, d.TaskID, round, d.BranchName, d.VerifiedRef).Scan(&mixed)
 				if err != nil {
 					return err
 				}
@@ -342,9 +344,9 @@ func (s *Store) AppendVerdict(ctx context.Context, post protocol.BoardPost, expe
                         AND a.type='implementation' AND a.status='pending' AND a.latest_submit_seq=0
                         AND EXISTS(SELECT 1 FROM deliveries d WHERE d.task_id=a.task_id AND d.assignment_seq=a.seq))
                     THEN ''
-                    ELSE coalesce((SELECT CASE WHEN status='pass' THEN verified_ref ELSE '' END FROM deliveries
+                    ELSE coalesce((SELECT CASE WHEN status='pass' AND version_kind='commit' THEN verified_ref ELSE '' END FROM deliveries
                         WHERE task_id=workers.task_id AND round=workers.round AND author_id=workers.id
-                        AND version_kind='commit' ORDER BY seq DESC LIMIT 1),'') END,
+                        AND assignment_type='implementation' ORDER BY seq DESC LIMIT 1),'') END,
                 updated_at=? WHERE id=? RETURNING rework_count`, result, now, author).Scan(&count)
 			if err != nil {
 				return err

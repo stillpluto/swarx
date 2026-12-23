@@ -83,6 +83,7 @@ type SessionSpec struct {
 	ScopedMCPServer    string // Worker server verified by the runtime before injection.
 	Env                map[string]string
 	OnEvent            EventHandler
+	OnUsage            func(protocol.Usage) // Debug counters only, never emitted as worker activity.
 	OnPermission       PermissionHandler
 }
 

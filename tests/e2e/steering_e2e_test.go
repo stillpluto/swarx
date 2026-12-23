@@ -98,18 +98,18 @@ func testRevisionSteersRunningWorker(t *testing.T, outcome string) {
 	if first.tc.Turn != 1 || !strings.Contains(first.tc.PromptText, original) || !strings.Contains(first.tc.PromptText, fmt.Sprintf("Assignment #%d", assignment)) {
 		t.Fatalf("unexpected first prompt: %q (turn %d)", first.tc.PromptText, first.tc.Turn)
 	}
-	// A directed progress message wakes an idle worker, but cannot interrupt this turn.
-	note := lead.postToBoard(id, "Ordinary progress note", spawn.Worker.Name)
+	// A broadcast remains queued until a targeted update or the next prompt.
+	note := lead.postToBoard(id, "Ordinary progress note", protocol.MemberAll)
 	if note.Post.Kind != protocol.PostProgress {
 		t.Fatalf("expected a progress message, got %s", note.Post.Kind)
 	}
 	select {
 	case <-firstCancelled:
-		t.Fatal("ordinary progress interrupted the running worker")
+		t.Fatal("broadcast progress interrupted the running worker")
 	case turn := <-turns:
-		t.Fatalf("ordinary progress started a new turn: %q", turn.tc.PromptText)
+		t.Fatalf("broadcast progress started a new turn: %q", turn.tc.PromptText)
 	case req := <-steerings:
-		t.Fatalf("ordinary progress sent a steering request: %+v", req)
+		t.Fatalf("broadcast progress sent a steering request: %+v", req)
 	case <-time.After(300 * time.Millisecond):
 	}
 	if status := workerStatusByID(rig.snapshot(id).Workers, spawn.Worker.ID); status != protocol.WorkerRunning {
@@ -208,5 +208,194 @@ func testRevisionSteersRunningWorker(t *testing.T, outcome string) {
 	}
 	if done := lead.completeTask(id, "Reviewed empty input"); done.Status != protocol.TaskCompleted {
 		t.Fatalf("task did not complete with the revised report: %+v", done)
+	}
+}
+
+func TestE2EDirectedProgressSteersWithoutRevising(t *testing.T) {
+	for _, outcome := range []string{"unsupported", "methodNotFound", "injected", "promptRequired", "startedNewTurn", "rpcError", "rpcQuota"} {
+		t.Run(outcome, func(t *testing.T) {
+			testDirectedProgressSteersWithoutRevising(t, outcome)
+		})
+	}
+}
+
+func testDirectedProgressSteersWithoutRevising(t *testing.T, outcome string) {
+	type activeTurn struct {
+		tc  *fakeacp.TurnContext
+		mcp *mcpSession
+	}
+	turns := make(chan activeTurn, 3)
+	steerings := make(chan sdk.PromptRequest, 3)
+	cancelled := make(chan struct{}, 1)
+	finishOriginal := make(chan struct{})
+	finishFollowup := make(chan struct{})
+	allowSteering := make(chan struct{})
+	testDone := make(chan struct{})
+	opts := e2eRigOptions{Handlers: map[string]e2eWorkerHandler{
+		"reader": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
+			turns <- activeTurn{tc, wmcp}
+			finish := finishFollowup
+			if tc.Turn == 1 {
+				finish = finishOriginal
+			}
+			select {
+			case <-finish:
+			case <-ctx.Done():
+				cancelled <- struct{}{}
+				return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+			case <-testDone:
+			}
+			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+		},
+	}}
+	if outcome != "unsupported" {
+		opts.OnSteer = func(ctx context.Context, req sdk.PromptRequest) (string, error) {
+			steerings <- req
+			switch outcome {
+			case "injected":
+				select {
+				case <-allowSteering:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-testDone:
+				}
+			case "methodNotFound":
+				return "", sdk.NewMethodNotFound("_session/steering")
+			case "rpcError":
+				return "", sdk.NewInternalError(nil)
+			case "rpcQuota":
+				return "", &sdk.RequestError{Code: 429, Message: "rate limit"}
+			}
+			return outcome, nil
+		}
+	}
+	rig := newE2ERig(t, opts)
+	defer close(testDone)
+	lead := rig.newLeadMCP()
+	defer lead.close()
+	id := rig.createTask(lead, "Progress", "Review a report", map[string]any{"worktree_mode": protocol.WorktreeOff})
+	spawn := lead.spawn(id, e2eAssignment{name: "reader", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Review normal input"})
+	waitForTurn := func(desc string) activeTurn {
+		t.Helper()
+		select {
+		case turn := <-turns:
+			return turn
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", desc)
+			return activeTurn{}
+		}
+	}
+	first := waitForTurn("original prompt")
+	report := callMCP[protocol.SubmitResponse](first.mcp, "worker_submit", map[string]any{
+		"assignment_seq": spawn.AssignmentPost.Seq, "summary": "Normal input accepted",
+	})
+	const direct = "Ordinary directed update"
+	const broadcast = "Earlier broadcast update"
+	const trailing = "Trailing broadcast update"
+	const later = "Additional directed update"
+	lead.postToBoard(id, broadcast, protocol.MemberAll)
+	assertNoTurnChange := func() {
+		t.Helper()
+		select {
+		case <-cancelled:
+			t.Fatal("progress cancelled a running prompt")
+		case turn := <-turns:
+			t.Fatalf("progress started a new prompt: %q", turn.tc.PromptText)
+		case req := <-steerings:
+			t.Fatalf("unexpected steering request: %+v", req)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	assertNoTurnChange()
+	note := lead.postToBoard(id, direct, spawn.Worker.ID).Post
+	if note.Kind != protocol.PostProgress {
+		t.Fatalf("expected a progress message, got %+v", note)
+	}
+	checkText := func(text string) {
+		t.Helper()
+		if strings.Count(text, direct) != 1 || strings.Count(text, broadcast) != 1 || strings.Index(text, broadcast) > strings.Index(text, direct) || strings.Contains(text, "revision_seq=") {
+			t.Fatalf("progress should deliver the ordered queue without a revision: %q", text)
+		}
+	}
+	if outcome != "unsupported" {
+		select {
+		case req := <-steerings:
+			if req.SessionId != first.tc.SessionID || len(req.Prompt) != 1 || req.Prompt[0].Text == nil {
+				t.Fatalf("unexpected native steering request: %+v", req)
+			}
+			checkText(req.Prompt[0].Text.Text)
+		case <-time.After(5 * time.Second):
+			t.Fatal("directed progress did not request native steering")
+		}
+	}
+
+	var laterSeq int64
+	if outcome == "injected" {
+		// The first native update is still in flight. Coalesced wakes must
+		// deliver the second update once, leaving trailing broadcasts queued.
+		laterSeq = lead.postToBoard(id, later, spawn.Worker.Name).Post.Seq
+		lead.postToBoard(id, trailing, protocol.MemberAll)
+	}
+	close(allowSteering)
+	if outcome == "injected" {
+		select {
+		case req := <-steerings:
+			if req.SessionId != first.tc.SessionID || len(req.Prompt) != 1 || req.Prompt[0].Text == nil {
+				t.Fatalf("unexpected coalesced steering request: %+v", req)
+			}
+			text := req.Prompt[0].Text.Text
+			if strings.Count(text, later) != 1 || strings.Contains(text, direct) || strings.Contains(text, broadcast) || strings.Contains(text, trailing) {
+				t.Fatalf("coalesced steering should only send the new directed update: %q", text)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("coalesced progress was lost")
+		}
+	}
+	assertNoTurnChange()
+	before := rig.snapshot(id)
+	if before.WorkerStates[0].Cursor.LastProcessedSeq >= note.Seq || workerStatusByID(before.Workers, spawn.Worker.ID) != protocol.WorkerRunning {
+		t.Fatalf("progress advanced the processed cursor or stopped the original prompt: %+v", before.WorkerStates[0])
+	}
+	if len(before.Deliveries) != 1 || before.Deliveries[0].Seq != report.Delivery.Seq || before.Deliveries[0].Status != report.Delivery.Status {
+		t.Fatalf("progress invalidated the existing delivery: %+v", before.Deliveries)
+	}
+	close(finishOriginal)
+	uncertain := outcome == "startedNewTurn" || outcome == "rpcError" || outcome == "rpcQuota"
+	if uncertain {
+		waitUntilE2E(t, 5*time.Second, "uncertain progress delivery", func() bool {
+			return workerStatusByID(rig.snapshot(id).Workers, spawn.Worker.ID) == protocol.WorkerFailed
+		})
+		lead.postToBoard(id, "Another directed update after failure", spawn.Worker.Name)
+		assertNoTurnChange()
+	} else {
+		second := waitForTurn("queued progress after normal completion")
+		if second.tc.SessionID != first.tc.SessionID || second.tc.Turn != 2 {
+			t.Fatalf("queued progress did not continue the same session: %+v", second.tc)
+		}
+		if outcome == "injected" {
+			text := second.tc.PromptText
+			if !strings.Contains(text, trailing) || strings.Contains(text, direct) || strings.Contains(text, broadcast) || strings.Contains(text, later) {
+				t.Fatalf("only the trailing broadcast should remain queued: %q", text)
+			}
+			if cursor := rig.snapshot(id).WorkerStates[0].Cursor; cursor.LastProcessedSeq != laterSeq {
+				t.Fatalf("processed cursor should end at last acknowledged update: %+v", cursor)
+			}
+		} else {
+			checkText(second.tc.PromptText)
+		}
+		close(finishFollowup)
+		rig.waitForIdle(t.Context(), id, "progress processed", spawn.Worker.ID)
+	}
+	after := rig.snapshot(id)
+	if (after.WorkerStates[0].Cursor.LastProcessedSeq >= note.Seq) == uncertain || len(after.Deliveries) != 1 || after.Deliveries[0].Seq != report.Delivery.Seq || after.Deliveries[0].Status != report.Delivery.Status {
+		t.Fatalf("unexpected progress cursor or report state: %+v, %+v", after.WorkerStates[0], after.Deliveries)
+	}
+	if len(steerings)+len(turns)+len(cancelled) != 0 {
+		t.Fatal("progress cancelled the prompt or was delivered again")
+	}
+	if !uncertain {
+		if done := lead.completeTask(id, "Original report complete"); done.Status != protocol.TaskCompleted {
+			t.Fatalf("ordinary progress caused a requirement to resubmit: %+v", done)
+		}
 	}
 }

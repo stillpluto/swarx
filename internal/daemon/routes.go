@@ -41,6 +41,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST "+protocol.PathTasks, userJSONHandler(s, http.StatusCreated, false, s.coord.CreateTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/wait", userJSONHandler(s, http.StatusOK, false, s.handleWaitMany))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, s.handleGetTask))
+	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/debug/worker-usage", s.taskRoute(false, s.handleWorkerUsage))
 	mux.HandleFunc("PATCH "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, s.handleRenameTask))
 
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/complete", taskJSONHandler(s, http.StatusOK, true, s.coord.CompleteTask))

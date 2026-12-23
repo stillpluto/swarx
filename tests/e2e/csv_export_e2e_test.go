@@ -681,7 +681,10 @@ func TestE2EBestOfThreePreservationAndExplicitMerge(t *testing.T) {
 				t.Cleanup(member.close)
 				testutil.NoError(t, os.WriteFile(filepath.Join(worker.WorktreePath, "candidate.txt"), []byte(workerName), 0o600))
 				// Submission itself must not stage or commit an uncommitted candidate.
-				member.expectToolError("worker_submit", map[string]any{"summary": "draft", "assignment_seq": spawned.AssignmentPost.Seq})
+				draft := member.submit("draft", spawned.AssignmentPost.Seq)
+				if draft.Delivery.VersionKind != protocol.VersionTree || fixtureGit(t, worker.WorktreePath, "show", draft.RefSHA+":candidate.txt") != workerName {
+					t.Fatalf("wrong candidate snapshot: %+v", draft)
+				}
 				if fixtureGit(t, worker.WorktreePath, "rev-parse", "HEAD") != base {
 					t.Fatal("worker_submit implicitly committed work")
 				}

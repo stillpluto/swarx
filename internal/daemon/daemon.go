@@ -80,6 +80,7 @@ type Server struct {
 
 	store     *store.Store
 	ownsStore bool
+	usage     sync.Map // worker ID -> active *sessionUsage
 	coord     *swarm.Coordinator
 	ownsCoord bool
 	acpPool   *acp.ClientPool
@@ -165,7 +166,9 @@ func NewServer(cfg Config) (*Server, error) {
 				s.ownsPool = true
 			}
 			s.acpPool = pool
-			rt = newACPRuntime(pool, workerCodexHomeConfig, filepath.Join(stateDir, "pi-sessions"))
+			adapter := newACPRuntime(pool, workerCodexHomeConfig, filepath.Join(stateDir, "pi-sessions"))
+			adapter.debug = s
+			rt = adapter
 		}
 		wt := cfg.Worktree
 		if wt == nil {

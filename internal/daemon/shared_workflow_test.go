@@ -132,13 +132,16 @@ func TestDaemonWorkerUserMessagesRouteThroughLead(t *testing.T) {
 	task := h.createTask(protocol.CreateTaskRequest{Title: "Decisions"})
 	w, worker, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "writer", Brief: "Check input options"})
 	peer, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview, Brief: "Review options"})
-	_, err := worker.PostMessage(ctx, task.ID, protocol.PostMessageRequest{AuthorID: protocol.MemberLead, Body: "choose", Recipients: []string{peer.Worker.ID, " @user "}})
+	h.waitAllIdle(task.ID)
+	before, err := h.lead.GetTask(ctx, task.ID)
+	testutil.NoError(t, err)
+	_, err = worker.PostMessage(ctx, task.ID, protocol.PostMessageRequest{AuthorID: protocol.MemberLead, Body: "choose", Recipients: []string{peer.Worker.ID, " @user "}})
 	if !protocol.IsCode(err, protocol.ErrForbidden) || !strings.Contains(err.Error(), "worker_ask_lead") {
 		t.Fatalf("route to user: %v", err)
 	}
 	p, err := worker.PostMessage(ctx, task.ID, protocol.PostMessageRequest{AuthorID: protocol.MemberLead, Body: "check", Recipients: []string{peer.Worker.ID}})
 	testutil.NoError(t, err)
-	if p.Post.AuthorID != w.Worker.Name || !slices.Equal(p.Post.Recipients, []string{peer.Worker.Name}) || p.Post.Seq != peer.AssignmentPost.Seq+1 {
+	if p.Post.AuthorID != w.Worker.Name || !slices.Equal(p.Post.Recipients, []string{peer.Worker.Name}) || p.Post.Seq != before.LatestBoardSeq+1 {
 		t.Fatalf("unexpected sender, recipient or extra post: %+v", p)
 	}
 	if _, err = worker.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: 1, Result: protocol.VerdictDiscard, Summary: "skip"}); !protocol.IsCode(err, protocol.ErrForbidden) {
@@ -307,7 +310,9 @@ func TestCancellationPreservesUnreviewedWorkWithoutCompletion(t *testing.T) {
 	}
 	board, err := h.lead.ListBoard(ctx, id, client.ListBoardOptions{SinceSeq: report.Post.Seq})
 	testutil.NoError(t, err)
-	if len(board.Posts) != 2 || board.Posts[0].Kind != protocol.PostAssignment || board.Posts[1].Kind != protocol.PostTaskCancelled || board.Posts[1].Body != cancel.Reason {
+	if len(board.Posts) != 3 || board.Posts[0].Kind != protocol.PostAssignment || board.Posts[1].Kind != protocol.PostMonitorPing ||
+		board.Posts[1].MetaString("reason") != string(protocol.EventIdleWithoutDelivery) || board.Posts[1].MetaInt64("assignment_seq") != board.Posts[0].Seq ||
+		board.Posts[2].Kind != protocol.PostTaskCancelled || board.Posts[2].Body != cancel.Reason {
 		t.Fatalf("expected the outstanding assignment followed by cancellation, got %+v", board.Posts)
 	}
 }

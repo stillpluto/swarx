@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -101,6 +102,93 @@ func piUserMessage(event, text string) map[string]any {
 	}
 }
 
+func TestPiDriverUsage(t *testing.T) {
+	withUsage := func(reason string, usage any) map[string]any {
+		event := assistantMsg(reason, "", "reply")
+		event["message"].(map[string]any)["usage"] = usage
+		return event
+	}
+	full := map[string]any{"input": 20, "output": 10, "totalTokens": 45, "cacheRead": 8, "cacheWrite": 3, "reasoning": 0}
+	fallback := map[string]any{"input": 40, "output": 7, "cacheRead": 2, "cacheWrite": 0}
+	partial := map[string]any{"output": 5}
+	zero := map[string]any{"input": 0, "output": 0, "totalTokens": 0, "cacheRead": 0, "cacheWrite": 0}
+	var got []protocol.Usage
+	var mu sync.Mutex
+	turns := make(chan fakepi.Turn, 1)
+	sess, commands := openFakePi(t, fakepi.Config{
+		InitialState: fakepi.State{Model: fakepi.Model{ContextWindow: 64000}},
+		OnPrompt: func(turn fakepi.Turn) {
+			turn.Send(map[string]any{"type": "message_update", "usage": full, "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "partial"}})
+			message := withUsage("toolUse", full)
+			turn.Send(message)
+			turn.Send(map[string]any{"type": "agent_end", "messages": []any{message["message"]}})
+			turn.Send(withUsage("error", zero))
+			turn.Send(withUsage("error", partial))
+			turn.Send(withUsage("toolUse", fallback))
+			turn.Send(withUsage("toolUse", partial))
+			turn.Send(assistantMsg("toolUse", "", "missing usage"))
+			final := withUsage("stop", "malformed")
+			final["message"].(map[string]any)["content"] = []map[string]any{{"type": "text", "text": "done"}}
+			turn.Send(final)
+			turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
+			turns <- turn
+		},
+	}, acp.SessionSpec{OnUsage: func(usage protocol.Usage) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, usage)
+	}})
+	initialCommands := commands()
+	result, err := sess.Prompt(t.Context(), "run tools")
+	testutil.NoError(t, err, "Prompt")
+	if result.Text != "done" {
+		t.Fatalf("unexpected prompt result: %+v", result)
+	}
+	if want := append(initialCommands, "prompt"); !slices.Equal(commands(), want) {
+		t.Fatalf("usage collection sent additional commands: got %v, want %v", commands(), want)
+	}
+
+	// Send a message outside Prompt, then use an existing RPC as a read-loop barrier.
+	turn := <-turns
+	turn.Send(withUsage("stop", full))
+	testutil.NoError(t, sess.SetThinking(t.Context(), "medium"), "SetThinking")
+	want := []protocol.Usage{
+		{Tokens: &protocol.TokenUsage{Input: new(int64(20)), Output: new(int64(10)), Total: new(int64(45)), CacheRead: new(int64(8)), CacheWrite: new(int64(3)), Reasoning: new(int64(0))}, Context: &protocol.ContextUsage{Used: 45, Size: 64000}},
+		{Tokens: &protocol.TokenUsage{Output: new(int64(5))}},
+		{Tokens: &protocol.TokenUsage{Input: new(int64(40)), Output: new(int64(7)), CacheRead: new(int64(2)), CacheWrite: new(int64(0))}, Context: &protocol.ContextUsage{Used: 49, Size: 64000}},
+		{Tokens: &protocol.TokenUsage{Output: new(int64(5))}},
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(got, want) {
+		gotJSON, _ := json.Marshal(got)
+		wantJSON, _ := json.Marshal(want)
+		t.Fatalf("usage callbacks: got %s, want %s", gotJSON, wantJSON)
+	}
+}
+
+func TestPiDriverUsageContextWindow(t *testing.T) {
+	var got []protocol.Usage
+	sess, _ := openFakePi(t, fakepi.Config{
+		Models: []fakepi.Model{{Provider: "relay", ID: "example-fast", ContextWindow: 32000}},
+		OnPrompt: func(turn fakepi.Turn) {
+			event := assistantMsg("stop", "", "done")
+			event["message"].(map[string]any)["usage"] = map[string]any{"totalTokens": 15}
+			turn.Send(event)
+			turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
+		},
+	}, acp.SessionSpec{OnUsage: func(usage protocol.Usage) { got = append(got, usage) }})
+	_, err := sess.Prompt(t.Context(), "unknown window")
+	testutil.NoError(t, err, "Prompt")
+	testutil.NoError(t, sess.SetModel(t.Context(), "relay/example-fast"), "SetModel")
+	_, err = sess.Prompt(t.Context(), "known window")
+	testutil.NoError(t, err, "Prompt")
+	if len(got) != 2 || got[0].Context == nil || got[1].Context == nil ||
+		*got[0].Context != (protocol.ContextUsage{Used: 15}) || *got[1].Context != (protocol.ContextUsage{Used: 15, Size: 32000}) {
+		t.Fatalf("context size did not follow model selection: %+v", got)
+	}
+}
+
 func TestPiDriverSteering(t *testing.T) {
 	t.Run("consumes ordered steering messages in a single prompt", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -129,7 +217,7 @@ func TestPiDriverSteering(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("prompt did not start")
 		}
-		for _, text := range []string{"#2 revise\nUse the second method", "#3 revise\n/skill:literal-text"} {
+		for _, text := range []string{"#2 [progress] @lead: Additional information", "#3 [revision] @lead: /skill:literal-text"} {
 			ok, err := pi.Steer(ctx, text)
 			testutil.NoError(t, err, "Steer")
 			if !ok {

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	sdk "github.com/coder/acp-go-sdk"
+
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func TestProcessTransportCloseKillsGrandchildHoldingPipe(t *testing.T) {
@@ -311,7 +313,7 @@ type cancelDrainFakeAgent struct {
 }
 
 func (a *cancelDrainFakeAgent) Initialize(_ context.Context, _ sdk.InitializeRequest) (sdk.InitializeResponse, error) {
-	return sdk.InitializeResponse{ProtocolVersion: sdk.ProtocolVersionNumber}, nil
+	return sdk.InitializeResponse{ProtocolVersion: sdk.ProtocolVersionNumber, AgentCapabilities: sdk.AgentCapabilities{LoadSession: true}}, nil
 }
 
 func (a *cancelDrainFakeAgent) Authenticate(_ context.Context, _ sdk.AuthenticateRequest) (sdk.AuthenticateResponse, error) {
@@ -320,6 +322,13 @@ func (a *cancelDrainFakeAgent) Authenticate(_ context.Context, _ sdk.Authenticat
 
 func (a *cancelDrainFakeAgent) NewSession(_ context.Context, _ sdk.NewSessionRequest) (sdk.NewSessionResponse, error) {
 	return sdk.NewSessionResponse{SessionId: "sess-drain"}, nil
+}
+
+func (a *cancelDrainFakeAgent) LoadSession(ctx context.Context, params sdk.LoadSessionRequest) (sdk.LoadSessionResponse, error) {
+	return sdk.LoadSessionResponse{}, a.conn.SessionUpdate(ctx, sdk.SessionNotification{
+		SessionId: params.SessionId,
+		Update:    sdk.SessionUpdate{UsageUpdate: &sdk.SessionUsageUpdate{Used: 999, Size: 1000}},
+	})
 }
 
 func (a *cancelDrainFakeAgent) SetSessionMode(_ context.Context, _ sdk.SetSessionModeRequest) (sdk.SetSessionModeResponse, error) {
@@ -373,7 +382,7 @@ func (a *cancelDrainFakeAgent) Prompt(ctx context.Context, params sdk.PromptRequ
 			SessionId: params.SessionId,
 			Update:    sdk.UpdateAgentMessageText("STALE-CHUNK"),
 		})
-		return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+		return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled, Usage: &sdk.Usage{InputTokens: 9, OutputTokens: 1, TotalTokens: 10}}, nil
 	}
 	_ = conn.SessionUpdate(ctx, sdk.SessionNotification{
 		SessionId: params.SessionId,
@@ -420,11 +429,27 @@ func TestACPSessionPromptCancelDrainsLateChunks(t *testing.T) {
 		}, nil
 	}))
 
-	sess, err := driver.Open(t.Context(), SessionSpec{WorkerID: "w-drain", Cwd: t.TempDir()})
+	var updates []protocol.Usage
+	sess, err := driver.Open(t.Context(), SessionSpec{
+		WorkerID: "w-drain", Cwd: t.TempDir(), ResumeSessionID: "sess-drain",
+		OnUsage: func(update protocol.Usage) { updates = append(updates, update) },
+	})
 	if err != nil {
 		t.Fatalf("open session: %v", err)
 	}
 	defer sess.Close()
+	if len(updates) != 0 {
+		t.Fatalf("loading history must not report usage: %+v", updates)
+	}
+	bridge := clientBridge{session: sess.(*ACPSession)}
+	if err := bridge.SessionUpdate(t.Context(), sdk.SessionNotification{
+		SessionId: "sess-drain", Update: sdk.SessionUpdate{UsageUpdate: &sdk.SessionUsageUpdate{Used: 998, Size: 1000}},
+	}); err != nil {
+		t.Fatalf("idle session update: %v", err)
+	}
+	if len(updates) != 0 {
+		t.Fatalf("idle session must not report usage: %+v", updates)
+	}
 
 	turn1Ctx, cancelTurn1 := context.WithCancel(t.Context())
 	turn1Done := make(chan error, 1)
@@ -445,6 +470,10 @@ func TestACPSessionPromptCancelDrainsLateChunks(t *testing.T) {
 	}
 	if res.Text != "FRESH-TURN" {
 		t.Fatalf("expected clean second turn output %q, got %q", "FRESH-TURN", res.Text)
+	}
+	if len(updates) != 1 || updates[0].Context != nil || updates[0].Tokens == nil ||
+		updates[0].Tokens.Total == nil || *updates[0].Tokens.Total != 10 {
+		t.Fatalf("expected only the settled cancellation's token usage, got %+v", updates)
 	}
 }
 

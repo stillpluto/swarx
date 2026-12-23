@@ -319,7 +319,7 @@ func (s *ACPSession) Steer(ctx context.Context, text string) (bool, error) {
 		return false, nil
 	default:
 		// Even a legacy startedNewTurn may already have consumed the input.
-		return false, errors.New("ACP steering delivery unconfirmed, revision left pending")
+		return false, errors.New("ACP steering delivery unconfirmed, message left pending")
 	}
 }
 
@@ -378,6 +378,7 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 		if out.err != nil {
 			return PromptResult{Text: outText}, s.classifyErr(out.err)
 		}
+		s.reportPromptUsage(out.resp.Usage)
 		return PromptResult{StopReason: string(out.resp.StopReason), Text: outText}, nil
 	case <-ctx.Done():
 		outText := detachTurn()
@@ -388,7 +389,10 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 		drainTimer := time.NewTimer(defaultCancelDrain)
 		defer drainTimer.Stop()
 		select {
-		case <-resCh:
+		case out := <-resCh:
+			if out.err == nil {
+				s.reportPromptUsage(out.resp.Usage)
+			}
 		case <-drainTimer.C:
 			// The peer did not settle the cancelled prompt in time. Because ACP
 			// session/update notifications carry no turn ID, continuing on the
@@ -402,6 +406,16 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 		}
 		return PromptResult{Text: outText}, s.classifyErr(ctx.Err())
 	}
+}
+
+func (s *ACPSession) reportPromptUsage(usage *sdk.Usage) {
+	if s.onUsage == nil || usage == nil {
+		return
+	}
+	s.onUsage(protocol.Usage{Tokens: &protocol.TokenUsage{
+		Input: &usage.InputTokens, Output: &usage.OutputTokens, Total: &usage.TotalTokens,
+		Reasoning: usage.ThoughtTokens, CacheRead: usage.CachedReadTokens, CacheWrite: usage.CachedWriteTokens,
+	}})
 }
 
 func (s *ACPSession) setConfigOption(ctx context.Context, configID, value string) ([]ConfigOption, error) {
@@ -726,6 +740,14 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 
 	case u.CurrentModeUpdate != nil:
 		event.Type, event.ModeID = EventModeUpdate, string(u.CurrentModeUpdate.CurrentModeId)
+	case u.UsageUpdate != nil:
+		s.mu.RLock()
+		active := s.turnBuf != nil && params.SessionId == s.sessionID
+		s.mu.RUnlock()
+		if active && s.onUsage != nil {
+			s.onUsage(protocol.Usage{Context: &protocol.ContextUsage{Used: u.UsageUpdate.Used, Size: u.UsageUpdate.Size}})
+		}
+		return nil
 	default:
 		return nil
 	}

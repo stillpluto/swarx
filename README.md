@@ -115,7 +115,7 @@ The [CSV export test](tests/e2e/csv_export_e2e_test.go) exercises this sequence 
 1. **Submit.** The author fixes a blank line in exports with no orders and delivers the result. Shared Git work is bound to a tree ID that includes current staged, unstaged and unignored files.
 2. **Verify.** The verifier checks that version. Names with special characters still break the export. The failing case goes back to the original author.
 3. **Retest.** The author switches to a CSV writer and submits a new delivery number. The verifier checks the new version and records `pass` or `fail`. A stale verdict cannot accept a superseded delivery.
-4. **Merge only when requested.** An isolated branch must already have a clean, explicitly authorized commit to be submitted. Merge requires the target branch and exact verified commit, a clean checkout, and allows fast-forward only. Failed merges and discarded candidates preserve their worktrees and branches. You can leave a verified result unmerged.
+4. **Merge only when requested.** Uncommitted isolated work can be reviewed as a Git tree. After an authorized commit, submit and verify the commit before merging. Merge requires the target branch and exact verified commit, a clean checkout, and allows fast-forward only. Failed merges and discarded candidates preserve their worktrees and branches. You can leave a verified result unmerged.
 
 A non-Git workspace supports investigation, manual verification and test conclusions, with no automatic version check or branch merge.
 

@@ -52,11 +52,11 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 	checkEnum(t, []VerdictResult{VerdictPass, VerdictFail, VerdictDiscard}, "skip")
 	checkEnum(t, []WorktreeMode{WorktreeAuto, WorktreeOn, WorktreeOff}, "always")
 
-	checkEnum(t, []WaitEventType{EventClarificationRequested, EventReworkEscalated, EventMergeConflict, EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat}, "bogus")
+	checkEnum(t, []WaitEventType{EventClarificationRequested, EventReworkEscalated, EventMergeConflict, EventReadyForLead, EventMonitorPing, EventIdleWithoutDelivery, EventBoardMessage, EventHeartbeat}, "bogus")
 	if EventHeartbeat.NeedsLead() {
 		t.Fatal("heartbeat must not require lead action")
 	}
-	if !EventClarificationRequested.NeedsLead() || !EventMergeConflict.NeedsLead() || !EventReadyForLead.NeedsLead() || !EventMonitorPing.NeedsLead() || !EventBoardMessage.NeedsLead() {
+	if !EventClarificationRequested.NeedsLead() || !EventMergeConflict.NeedsLead() || !EventReadyForLead.NeedsLead() || !EventMonitorPing.NeedsLead() || !EventIdleWithoutDelivery.NeedsLead() || !EventBoardMessage.NeedsLead() {
 		t.Fatal("actionable WaitEventTypes must report NeedsLead=true")
 	}
 

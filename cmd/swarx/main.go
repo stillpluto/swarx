@@ -154,6 +154,7 @@ var commands = []struct {
 	{"reopen", "Reopen a completed task into a new collaboration round", (*invocation).cmdReopen},
 	{"setup", "Connect Codex, Antigravity, or Claude Code to Swarx on demand", (*invocation).cmdSetup},
 	{"doctor", "Inspect local environment, CLI availability, and daemon status", (*invocation).cmdDoctor},
+	{"debug", "Inspect local diagnostic metadata (worker-usage)", (*invocation).cmdDebug},
 }
 
 func (a *App) initDefaults() {

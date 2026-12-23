@@ -45,11 +45,11 @@ type workerRunner struct {
 	name     string
 	round    int
 
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wakeCh     chan struct{}
-	revisionCh chan struct{}
-	done       chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wakeCh  chan struct{}
+	steerCh chan struct{}
+	done    chan struct{}
 
 	mu                      sync.Mutex
 	session                 WorkerSession
@@ -312,7 +312,7 @@ func (c *Coordinator) launchWorkerRunner(
 		ctx:                     rctx,
 		cancel:                  cancel,
 		wakeCh:                  make(chan struct{}, 1),
-		revisionCh:              make(chan struct{}, 1),
+		steerCh:                 make(chan struct{}, 1),
 		done:                    make(chan struct{}),
 		session:                 preOpened,
 		initPrompt:              initPrompt,
@@ -597,7 +597,7 @@ func (r *workerRunner) run() {
 			return
 		}
 
-		maxSeq, err = r.prompt(sess, promptText, maxSeq)
+		maxSeq, normal, err := r.prompt(sess, promptText, maxSeq)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -633,9 +633,21 @@ func (r *workerRunner) run() {
 			return
 		}
 		if w.Status.Active() {
-			if err := r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerIdle, ""); err != nil {
+			notices, err := r.coord.store.FinishWorkerTurn(r.ctx, w, normal)
+			if err != nil {
 				r.handleTurnError(err)
 				return
+			}
+			updated, err := r.coord.store.GetWorker(r.ctx, r.workerID)
+			if err != nil {
+				r.handleTurnError(err)
+				return
+			}
+			r.coord.events.PublishStream(protocol.StreamWorkerUpdated, r.taskID, updated)
+			for _, p := range notices {
+				if err := r.coord.notifyBoardPost(r.ctx, p); err != nil {
+					log.Printf("notify idle worker: %v", err)
+				}
 			}
 		}
 	}
@@ -685,8 +697,8 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, post protocol.Bo
 		runner := c.runners[w.ID]
 		c.mu.Unlock()
 		if runner != nil {
-			if post.Kind == protocol.PostRevision {
-				runner.revise()
+			if steersWorker(post, w.Name) {
+				runner.steer()
 			}
 			runner.wake()
 			continue

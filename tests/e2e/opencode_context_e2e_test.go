@@ -221,8 +221,14 @@ func TestE2EContextOpenCodeWorkers(t *testing.T) {
 		if strings.Count(r.Prompt, "worker_search_context") != 1 || strings.Contains(r.Prompt, v.marker) || r.Missing != 0 || r.Hit.SourceConversationID != v.cid || r.Hit.ID != r.Page.ID || strings.Contains(r.Hit.Text, v.marker) || !strings.HasSuffix(r.Page.Text, "stop then create: "+v.marker) {
 			t.Fatal("wrong evidence, incomplete expansion or unsolicited content in prompt")
 		}
+		waitUntilE2E(t, 5*time.Second, "OpenCode completed turn", func() bool {
+			return rig.status(t, v.id).Workers[0].Status == protocol.WorkerIdle
+		})
 		board := rig.run(t, nil, nil, "--json", "board", "--task", v.id)
-		if strings.Contains(string(board), v.marker) || rig.status(t, v.id).LatestBoardSeq != 1 {
+		posts := decodeContextCLI[protocol.ListBoardResponse](t, board).Posts
+		if strings.Contains(string(board), v.marker) || len(posts) != 2 || posts[0].Kind != protocol.PostAssignment ||
+			posts[1].Kind != protocol.PostMonitorPing || posts[1].MetaString("reason") != string(protocol.EventIdleWithoutDelivery) ||
+			posts[1].MetaInt64("assignment_seq") != posts[0].Seq {
 			t.Fatal("lookups changed the board")
 		}
 	}

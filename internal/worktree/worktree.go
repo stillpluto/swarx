@@ -1,9 +1,8 @@
 // Package worktree manages shared workspaces and on-demand isolated Git
 // worktrees for Swarx background workers.
 //
-// Isolated workers submit an existing commit on their dedicated branch for
-// verification. Merging requires the confirmed target branch and verified
-// commit SHA and preserves both workspaces on conflicts.
+// Workers submit a Git tree snapshot or an existing isolated commit.
+// Merging requires the confirmed target branch and verified commit SHA.
 package worktree
 
 import (
@@ -80,6 +79,7 @@ type PrepareOptions struct {
 // Handle identifies a prepared working directory for a worker (either the
 // shared repository root or an isolated Git worktree on its own branch).
 type Handle struct {
+	VersionKind     protocol.VersionKind     `json:"-"` // Set from the delivery for verification.
 	TaskID          string                   `json:"task_id"`
 	WorkerID        string                   `json:"worker_id,omitempty"`
 	WorkerName      string                   `json:"worker_name"`
@@ -95,8 +95,7 @@ type Handle struct {
 }
 
 // Anchor is the immutable revision snapshot created when a worker submits work
-// for verification: a commit SHA for isolated branches, or a Git tree object ID
-// for shared Git workspaces.
+// for verification: a clean isolated commit or a Git tree object ID.
 type Anchor struct {
 	VersionKind  protocol.VersionKind `json:"version_kind"`
 	BranchName   string               `json:"branch_name,omitempty"`
@@ -329,33 +328,36 @@ func taskRootGitCheckout(ctx context.Context, repoRoot string) (protocol.TaskRoo
 	return protocol.TaskRootGitCheckout, branch
 }
 
-// Anchor records the version already present in the workspace. Isolated
-// delivery requires a clean worktree with a commit newer than its baseline.
-// The caller is responsible for explicitly authorizing and performing commits.
+// Anchor preserves the user's index and branch. A dirty isolated checkout
+// can be reviewed as a tree, but only a clean new commit can be merged.
 func (m *Manager) Anchor(ctx context.Context, handle Handle) (Anchor, error) {
 	if strings.TrimSpace(handle.Path) == "" {
 		return Anchor{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
 
-	versionKind := protocol.VersionCommit
+	versionKind := protocol.VersionTree
 	var headRef string
 	var err error
-	if handle.Shared {
-		versionKind = protocol.VersionTree
+	if !handle.Shared {
+		headRef, err = m.isolatedHead(ctx, handle)
+		if err != nil {
+			return Anchor{}, err
+		}
+		dirty, _, err := isDirty(ctx, handle.Path)
+		if err != nil {
+			return Anchor{}, err
+		}
+		if !dirty {
+			versionKind = protocol.VersionCommit
+		}
+		if handle.BaseSHA == "" || (!dirty && headRef == handle.BaseSHA) {
+			return Anchor{}, protocol.NewError(protocol.ErrConflict, "isolated delivery requires changes beyond the original baseline")
+		}
+	}
+	if versionKind == protocol.VersionTree {
 		headRef, err = SharedTreeID(ctx, handle.Path)
 		if err != nil {
 			return Anchor{}, err
-		}
-	} else {
-		headRef, err = revParse(ctx, handle.Path, "HEAD")
-		if err != nil {
-			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD SHA", err)
-		}
-		if err := m.VerifyAnchor(ctx, handle, headRef); err != nil {
-			return Anchor{}, err
-		}
-		if handle.BaseSHA == "" || headRef == handle.BaseSHA {
-			return Anchor{}, protocol.NewError(protocol.ErrConflict, "isolated delivery requires a commit beyond the original baseline")
 		}
 	}
 
@@ -364,12 +366,19 @@ func (m *Manager) Anchor(ctx context.Context, handle Handle) (Anchor, error) {
 		return Anchor{}, err
 	}
 	hasChanges := headRef != handle.BaseSHA
-	if handle.Shared {
-		baseTree, err := revParse(ctx, handle.Path, "HEAD^{tree}")
+	if versionKind == protocol.VersionTree {
+		base := "HEAD"
+		if !handle.Shared {
+			base = handle.BaseSHA
+		}
+		baseTree, err := revParse(ctx, handle.Path, base+"^{tree}")
 		if err != nil {
 			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read current commit tree", err)
 		}
 		hasChanges = headRef != baseTree
+		if !handle.Shared && !hasChanges {
+			return Anchor{}, protocol.NewError(protocol.ErrConflict, "isolated draft matches the original baseline")
+		}
 	}
 	return Anchor{
 		VersionKind:  versionKind,
@@ -383,8 +392,30 @@ func (m *Manager) Anchor(ctx context.Context, handle Handle) (Anchor, error) {
 	}, nil
 }
 
-// VerifyAnchor checks that the worker branch tip still points to expectedSHA
-// and that the worker worktree has no unanchored uncommitted modifications.
+// isolatedHead checks the checkout identity for both draft and commit deliveries.
+func (m *Manager) isolatedHead(ctx context.Context, handle Handle) (string, error) {
+	if strings.TrimSpace(handle.BranchName) == "" || strings.TrimSpace(handle.Path) == "" {
+		return "", protocol.NewError(protocol.ErrInvalidArgument, "isolated worktree path and branch are required")
+	}
+	branchSHA, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("resolve branch %q", handle.BranchName), err)
+	}
+	curBranch, err := revParse(ctx, handle.Path, "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "read worktree branch", err)
+	}
+	actualHead, err := revParse(ctx, handle.Path, "HEAD")
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrInternal, "read worktree HEAD", err)
+	}
+	if curBranch != handle.BranchName || actualHead != branchSHA {
+		return "", protocol.Errorf(protocol.ErrSHADrift, "worktree %q no longer matches branch %q", handle.Path, handle.BranchName)
+	}
+	return branchSHA, nil
+}
+
+// VerifyAnchor compares the live checkout with the submitted version.
 func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA string) error {
 	expectedSHA = strings.TrimSpace(expectedSHA)
 	if expectedSHA == "" {
@@ -396,32 +427,16 @@ func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA s
 		}
 		return VerifySharedAnchor(ctx, handle, expectedSHA)
 	}
-
-	if strings.TrimSpace(handle.BranchName) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "worktree branch name is required")
-	}
-	branchSHA, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
+	branchSHA, err := m.isolatedHead(ctx, handle)
 	if err != nil {
-		return protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("resolve branch %q", handle.BranchName), err)
+		return err
+	}
+	if handle.VersionKind == protocol.VersionTree {
+		return VerifySharedAnchor(ctx, handle, expectedSHA)
 	}
 	if branchSHA != expectedSHA {
 		return protocol.Errorf(protocol.ErrSHADrift, "branch %q drifted from verified SHA %s to %s", handle.BranchName, expectedSHA, branchSHA).
 			WithDetails(map[string]any{"branch": handle.BranchName, "expected_sha": expectedSHA, "actual_sha": branchSHA})
-	}
-
-	if strings.TrimSpace(handle.Path) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "isolated worktree path is required")
-	}
-	curBranch, err := revParse(ctx, handle.Path, "--abbrev-ref", "HEAD")
-	if err != nil {
-		return protocol.WrapError(protocol.ErrInternal, "read worktree branch", err)
-	}
-	actualHead, err := revParse(ctx, handle.Path, "HEAD")
-	if err != nil {
-		return protocol.WrapError(protocol.ErrInternal, "read worktree HEAD", err)
-	}
-	if curBranch != handle.BranchName || actualHead != expectedSHA {
-		return protocol.Errorf(protocol.ErrSHADrift, "worktree %q no longer contains verified commit %s on branch %q", handle.Path, expectedSHA, handle.BranchName)
 	}
 	dirty, dirtyFiles, err := isDirty(ctx, handle.Path)
 	if err != nil {
@@ -463,6 +478,9 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 	defer m.mergeMu.Unlock()
 
 	h := opts.Handle
+	if h.VersionKind == protocol.VersionTree {
+		return MergeResult{}, protocol.NewError(protocol.ErrSHADrift, "submit and verify a clean commit before merging")
+	}
 	if h.Shared {
 		return MergeResult{}, protocol.NewError(protocol.ErrInvalidArgument, "shared workspace has no isolated branch to merge")
 	}

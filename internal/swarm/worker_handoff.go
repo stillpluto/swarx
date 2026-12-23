@@ -15,7 +15,7 @@ import (
 const workerCommunicationRule = "Use worker_ask_lead for decisions. No delegation, merge, push, history rewrite or worktree deletion."
 
 func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker, goalCovered bool) {
-	fmt.Fprintf(b, "Swarx worker @%s (%s), task %q, round %d.\nWorkspace: %s\n", w.Name, w.Role, t.Title, t.Round, w.WorktreePath)
+	fmt.Fprintf(b, "Swarx worker @%s (%s), task %q, round %d.\nWorkspace: %s (stay in this checkout).\n", w.Name, w.Role, t.Title, t.Round, w.WorktreePath)
 	if !goalCovered && strings.TrimSpace(t.Goal) != "" {
 		fmt.Fprintf(b, "Goal: %s\n", t.Goal)
 	}
@@ -33,7 +33,7 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker, 
 		b.WriteString("Paired check: await and test exact worktree_path/ref_sha. Use worker_verdict(delivery_seq, result=pass/fail, summary). Combined check: test all requirements at assigned path/ref. Send review_assignment_seq and all delivery_seqs from covered_submits. On drift ask lead to reassign. No second report.\n")
 	} else {
 		if w.BranchName != "" {
-			fmt.Fprintf(b, "Branch %s: submit only a clean new commit. Commit only if explicitly authorized. Otherwise keep draft and worker_post to=[\"lead\"] with assignment, files and checks.\n", w.BranchName)
+			fmt.Fprintf(b, "Branch %s: submit uncommitted edits as a tree. Commit only if explicitly authorized.\n", w.BranchName)
 		} else {
 			b.WriteString("Keep shared edits uncommitted and unstaged; preserve others' changes.\n")
 		}

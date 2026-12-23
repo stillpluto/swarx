@@ -18,6 +18,7 @@ type sessionState struct {
 	transport    Transport
 	caps         SessionCapabilities
 	onEvent      EventHandler
+	onUsage      func(protocol.Usage)
 	onPermission PermissionHandler
 
 	sessionCtx    context.Context
@@ -38,7 +39,7 @@ func newSessionState(driver string, transport Transport, spec SessionSpec) sessi
 	ctx, cancel := context.WithCancel(context.Background())
 	return sessionState{
 		driverName: driver, transport: transport,
-		onEvent: spec.OnEvent, onPermission: spec.OnPermission,
+		onEvent: spec.OnEvent, onPermission: spec.OnPermission, onUsage: spec.OnUsage,
 		sessionCtx: ctx, sessionCancel: cancel, done: make(chan struct{}),
 	}
 }

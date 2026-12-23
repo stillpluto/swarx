@@ -90,7 +90,11 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 	case len(s.Workers) == 0:
 		s.NextAction = "Spawn a member with a numbered assignment."
 	default:
-		s.NextAction = outstanding(s.Task, s.Workers, s.Assignments, reviewers)
+		idleWithoutDelivery, err := c.store.IdleWithoutDelivery(ctx, id, s.Task.Round)
+		if err != nil {
+			return s, err
+		}
+		s.NextAction = outstanding(s.Task, s.Workers, s.Assignments, reviewers, idleWithoutDelivery)
 		if s.NextAction == "" {
 			_, reason := verifiedCheckouts(s.Task, s.Deliveries)
 			if reason != "" {

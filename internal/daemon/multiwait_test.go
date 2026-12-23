@@ -16,9 +16,18 @@ func TestMultiWaitFromLeadMCP(t *testing.T) {
 	a := h.createTask(protocol.CreateTaskRequest{Title: "First task"})
 	b := h.createTask(protocol.CreateTaskRequest{Title: "Second task"})
 	c := h.createTask(protocol.CreateTaskRequest{Title: "Unselected task"})
-	_, workerA, _ := h.spawnWorker(a.ID, protocol.SpawnWorkerRequest{Name: "alice", InitialAssignment: protocol.AssignmentReview})
+	memberA, workerA, _ := h.spawnWorker(a.ID, protocol.SpawnWorkerRequest{Name: "alice", InitialAssignment: protocol.AssignmentReview})
 	memberB, workerB, _ := h.spawnWorker(b.ID, protocol.SpawnWorkerRequest{Name: "reviewer", InitialAssignment: protocol.AssignmentReview})
-	_, workerC, _ := h.spawnWorker(c.ID, protocol.SpawnWorkerRequest{Name: "carol", InitialAssignment: protocol.AssignmentReview})
+	memberC, workerC, _ := h.spawnWorker(c.ID, protocol.SpawnWorkerRequest{Name: "carol", InitialAssignment: protocol.AssignmentReview})
+	// The fixture's initial turns end without submitting. Establish their
+	// idle-reminder cursors before checking the subsequent progress notices.
+	for _, member := range []protocol.SpawnWorkerResponse{memberA, memberC} {
+		resp, err := h.lead.Wait(ctx, member.Worker.TaskID, protocol.WaitRequest{TimeoutSeconds: 1})
+		testutil.NoError(t, err)
+		if ev := resp.Event; ev.Type != protocol.EventIdleWithoutDelivery || ev.WorkerID != member.Worker.ID || ev.AssignmentSeq != member.AssignmentPost.Seq {
+			t.Fatalf("expected initial idle reminder: %+v", ev)
+		}
+	}
 	h.waitAllIdle(b.ID)
 	post := func(worker *client.Client, taskID, body string) protocol.BoardPost {
 		t.Helper()

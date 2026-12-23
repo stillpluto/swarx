@@ -18,6 +18,7 @@ type Model struct {
 	ID               string         `json:"id"`
 	Name             string         `json:"name,omitempty"`
 	Reasoning        bool           `json:"reasoning,omitempty"`
+	ContextWindow    int64          `json:"contextWindow,omitempty"`
 	ThinkingLevelMap map[string]any `json:"thinkingLevelMap,omitempty"`
 }
 
@@ -209,6 +210,11 @@ func (c Config) serve(p *pipe, nonce string) {
 		case "set_model":
 			state.Model.Provider, _ = req["provider"].(string)
 			state.Model.ID, _ = req["modelId"].(string)
+			if i := slices.IndexFunc(c.Models, func(model Model) bool {
+				return model.Provider == state.Model.Provider && model.ID == state.Model.ID
+			}); i >= 0 {
+				state.Model.ContextWindow = c.Models[i].ContextWindow
+			}
 			reply(map[string]any{"provider": state.Model.Provider, "id": state.Model.ID})
 		case "set_thinking_level":
 			state.Thinking, _ = req["level"].(string)

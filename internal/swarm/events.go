@@ -241,6 +241,11 @@ func waitEvent(p protocol.BoardPost) protocol.WaitEvent {
 	case protocol.PostClarification:
 		return clarificationWaitEvent(p, id, name, p.Body)
 	case protocol.PostMonitorPing:
+		if p.MetaString("reason") == string(protocol.EventIdleWithoutDelivery) {
+			ev := postWaitEvent(p, protocol.EventIdleWithoutDelivery, id, name, p.Body)
+			ev.AssignmentSeq = p.MetaInt64("assignment_seq")
+			return ev
+		}
 		return postWaitEvent(p, protocol.EventMonitorPing, id, name, p.Body)
 	}
 	return boardMessageWaitEvent(p, id)

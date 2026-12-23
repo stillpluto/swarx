@@ -519,8 +519,9 @@ type PiSession struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan piRPCResponse
 
-	nativeID   string
-	activeTurn *piTurnState
+	nativeID      string
+	activeTurn    *piTurnState
+	contextWindow atomic.Int64
 
 	bridgeReadyOnce sync.Once
 	bridgeReadyCh   chan struct{}
@@ -604,6 +605,7 @@ type piModelInfo struct {
 	Name             string             `json:"name"`
 	Provider         string             `json:"provider"`
 	Reasoning        bool               `json:"reasoning"`
+	ContextWindow    int64              `json:"contextWindow"`
 	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap"`
 }
 
@@ -759,6 +761,7 @@ func (s *PiSession) getAvailableThinkingLevels(ctx context.Context) ([]string, e
 }
 
 func (s *PiSession) setCatalogSnapshot(state piState, models []piModelInfo, thinkingLevels []string) {
+	s.setContextWindow(state.Model)
 	modelChoices := make([]ConfigChoice, 0, len(models))
 	for _, m := range models {
 		fullID := formatPiModelID(&m)
@@ -789,7 +792,16 @@ func (s *PiSession) mutateConfigOptions(fn func(*ConfigOption)) {
 	s.mu.Unlock()
 }
 
+func (s *PiSession) setContextWindow(model *piModelInfo) {
+	var size int64
+	if model != nil {
+		size = max(model.ContextWindow, 0)
+	}
+	s.contextWindow.Store(size)
+}
+
 func (s *PiSession) updateStateOptions(state piState) {
+	s.setContextWindow(state.Model)
 	curModel, curThinking := formatPiModelID(state.Model), strings.TrimSpace(state.ThinkingLevel)
 	s.mutateConfigOptions(func(opt *ConfigOption) {
 		switch opt.Category {
@@ -1332,6 +1344,52 @@ func (s *PiSession) emitToolEvent(evType string, raw []byte, sid string, now tim
 	s.emit(Event{Type: typ, SessionID: sid, Timestamp: now, ToolCall: &norm, ToolStatus: status, RawOutput: out})
 }
 
+// Pi's context estimator uses the last successful assistant usage, preferring
+// totalTokens and otherwise summing input, output, cacheRead and cacheWrite.
+// The event only measures context through that response, before later messages
+// or compaction.
+func (s *PiSession) emitMessageUsage(raw json.RawMessage, stopReason string) {
+	var usage struct {
+		Input      *int64 `json:"input"`
+		Output     *int64 `json:"output"`
+		Total      *int64 `json:"totalTokens"`
+		Reasoning  *int64 `json:"reasoning"`
+		CacheRead  *int64 `json:"cacheRead"`
+		CacheWrite *int64 `json:"cacheWrite"`
+	}
+	if json.Unmarshal(raw, &usage) != nil {
+		return
+	}
+	tokens := protocol.TokenUsage{
+		Input: usage.Input, Output: usage.Output, Total: usage.Total,
+		Reasoning: usage.Reasoning, CacheRead: usage.CacheRead, CacheWrite: usage.CacheWrite,
+	}
+	if tokens == (protocol.TokenUsage{}) {
+		return
+	}
+	var used int64
+	if usage.Total != nil && *usage.Total > 0 {
+		used = *usage.Total
+	} else if usage.Input != nil && usage.Output != nil && usage.CacheRead != nil && usage.CacheWrite != nil {
+		used = *usage.Input + *usage.Output + *usage.CacheRead + *usage.CacheWrite
+	}
+	result := protocol.Usage{Tokens: &tokens}
+	if stopReason == "error" || stopReason == "aborted" {
+		// Pi initializes usage to zero for failed responses with no measurements.
+		for _, count := range []*int64{usage.Input, usage.Output, usage.Total, usage.CacheRead, usage.CacheWrite, usage.Reasoning} {
+			if count != nil && *count > 0 {
+				s.onUsage(result)
+				return
+			}
+		}
+		return
+	}
+	if used > 0 {
+		result.Context = &protocol.ContextUsage{Used: used, Size: s.contextWindow.Load()}
+	}
+	s.onUsage(result)
+}
+
 func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 	now := time.Now().UTC()
 	sid := s.NativeSessionID()
@@ -1367,9 +1425,10 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 	case "message_end":
 		var ev struct {
 			Message struct {
-				Role         string `json:"role"`
-				StopReason   string `json:"stopReason"`
-				ErrorMessage string `json:"errorMessage"`
+				Role         string          `json:"role"`
+				StopReason   string          `json:"stopReason"`
+				ErrorMessage string          `json:"errorMessage"`
+				Usage        json.RawMessage `json:"usage"`
 				Content      []struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
@@ -1408,6 +1467,13 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 				turn.hasFinalText = true
 			}
 			turn.mu.Unlock()
+			if s.onUsage != nil {
+				select {
+				case <-turn.settled:
+				default:
+					s.emitMessageUsage(ev.Message.Usage, strings.TrimSpace(ev.Message.StopReason))
+				}
+			}
 		}
 
 	case "tool_execution_start", "tool_execution_update", "tool_execution_end":

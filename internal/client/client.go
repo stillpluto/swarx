@@ -250,6 +250,11 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnap
 	return requestResource[protocol.TaskSnapshot](ctx, c, taskResource, http.MethodGet, taskID, nil)
 }
 
+// DebugWorkerUsage returns only the usage reported by worker protocols.
+func (c *Client) DebugWorkerUsage(ctx context.Context, taskID string) (*protocol.WorkerUsageReport, error) {
+	return requestResource[protocol.WorkerUsageReport](ctx, c, taskResource, http.MethodGet, taskID, nil, "debug", "worker-usage")
+}
+
 // RenameTask updates a task's display title.
 func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protocol.Task, error) {
 	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPatch, taskID, protocol.UpdateTaskRequest{Title: title})

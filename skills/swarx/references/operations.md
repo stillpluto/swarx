@@ -67,7 +67,7 @@ To discuss first-round findings, close the review and explicitly reopen the task
 
 Authorization follows the original conversation. Ask the user only for unresolved permissions or decisions. The local drivers answer routine permission callbacks synchronously. Damage-prevention guardrails are separate from the task's editing, Git and service scope. Workers cannot call foreground tools or make merge decisions.
 
-Follow the repository's commit rules. Submitting an isolated worktree checks a clean, existing commit beyond its baseline. It does not stage or commit files. For a comparison without commit permission, have each worker report the assignment number, changes and checks via `worker_post` with `to=["lead"]`. Inspect `swarx diff --task ID --worker NAME` and present the uncommitted drafts. For an unsubmitted candidate the user rejects, stop it if still active and use `action=discard` with its `assignment_seq` (CLI `verdict --assignment-seq NUMBER --result discard --summary "reason"`). This leaves the uncommitted work intact.
+Follow the repository's commit rules. Submit from the assigned checkout with `worker_submit`. Isolated drafts use a Git tree snapshot without staging or committing. A clean isolated branch must have a new commit. Review drafts with `swarx diff --task ID --worker NAME`. A tree verdict never authorizes a merge. For an unsubmitted candidate the user rejects, stop it if still active and use `action=discard` with its `assignment_seq` (CLI `verdict --assignment-seq NUMBER --result discard --summary "reason"`). This leaves the uncommitted work intact.
 
 For an explicit merge, check the requested target branch, latest passing delivery and exact verified SHA. The target checkout must be clean and the merge fast-forwardable.
 
@@ -97,7 +97,7 @@ Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member op
 
 A shared Git delivery refers to the tree of the entire current directory, including staged, unstaged and unignored files. Keep test artifacts in the verifier's designated directory outside the checkout. Ignored untracked files and uncommitted changes inside submodules are outside the tree contract. Non-Git folders provide manual or test conclusions without automatic version checks.
 
-To check several deliveries together, send a verifier a review assignment with their delivery numbers in `covered_submits`. For a shared checkout, choose a shared verifier to check the tree at dispatch. For an isolated branch, group only that worker's deliveries and include the latest submission. The branch must still be clean at that commit. In a private round, use the original paired verifier or have the author resubmit earlier assignments at the final version.
+To check several deliveries together, send a verifier a review assignment with their delivery numbers in `covered_submits`. For a shared checkout, choose a shared verifier to check the tree at dispatch. For an isolated branch, group only that worker's deliveries and include the latest submission. The latest tree or clean commit must still match. Resubmit earlier work at the final version if switching from tree to commit. In a private round, use the original paired verifier or have the author resubmit earlier assignments at the final version.
 
 Test every covered requirement at the review post's `worktree_path` and `ref_sha`. Call `worker_verdict` with the exact `review_assignment_seq`, all `delivery_seqs`, the result and evidence. Changed inputs or superseded deliveries require a fresh check.
 

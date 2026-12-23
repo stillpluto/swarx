@@ -212,6 +212,7 @@ const (
 	EventMergeConflict          WaitEventType = "merge_conflict"
 	EventReadyForLead           WaitEventType = "ready_for_lead"
 	EventMonitorPing            WaitEventType = "monitor_ping"
+	EventIdleWithoutDelivery    WaitEventType = "idle_without_delivery"
 	EventBoardMessage           WaitEventType = "board_message"
 	EventHeartbeat              WaitEventType = "heartbeat"
 )
@@ -219,7 +220,7 @@ const (
 func (t WaitEventType) Valid() bool {
 	switch t {
 	case EventClarificationRequested, EventReworkEscalated, EventMergeConflict,
-		EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat:
+		EventReadyForLead, EventMonitorPing, EventIdleWithoutDelivery, EventBoardMessage, EventHeartbeat:
 		return true
 	}
 	return false

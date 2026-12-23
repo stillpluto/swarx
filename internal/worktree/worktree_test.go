@@ -674,8 +674,16 @@ func TestAnchorDoesNotStageOrCommitDirtyIsolatedWorktree(t *testing.T) {
 	}
 	indexBefore, err := os.ReadFile(indexPath)
 	testutil.NoError(t, err)
-	if _, err := mgr.Anchor(ctx, h); !protocol.IsCode(err, protocol.ErrSHADrift) {
-		t.Fatalf("expected dirty delivery to fail, got %v", err)
+	draft, err := mgr.Anchor(ctx, h)
+	testutil.NoError(t, err)
+	if draft.VersionKind != protocol.VersionTree || mustGit(t, h.Path, "show", draft.HeadSHA+":exporter.go") != "package csvexport\n// unstaged\n" ||
+		mustGit(t, h.Path, "show", draft.HeadSHA+":new.go") != "package csvexport\n// untracked\n" {
+		t.Fatalf("draft did not capture working files: %+v", draft)
+	}
+	h.VersionKind = draft.VersionKind
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, draft.HeadSHA))
+	if _, err := mgr.Merge(ctx, MergeOptions{Handle: h, ExpectedSHA: draft.HeadSHA, TargetBranch: "main"}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("tree snapshot was eligible for merge: %v", err)
 	}
 	diff, err := mgr.Diff(ctx, h)
 	testutil.NoError(t, err)
@@ -685,8 +693,10 @@ func TestAnchorDoesNotStageOrCommitDirtyIsolatedWorktree(t *testing.T) {
 	indexAfter, err := os.ReadFile(indexPath)
 	testutil.NoError(t, err)
 	if string(indexAfter) != string(indexBefore) || strings.TrimSpace(mustGit(t, h.Path, "rev-parse", "HEAD")) != h.BaseSHA {
-		t.Fatal("failed anchor or diff mutated the real Git index or committed pending edits")
+		t.Fatal("anchor or diff mutated the real Git index or committed pending edits")
 	}
+	writeFile(t, h.Path, "new.go", "package csvexport\n// changed again\n")
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, draft.HeadSHA), draft.HeadSHA)
 	if a := mustCommit(t, mgr, h, "explicit worker commit"); a.HeadSHA == h.BaseSHA || a.VersionKind != protocol.VersionCommit {
 		t.Fatalf("expected manually committed delivery, got %+v", a)
 	}

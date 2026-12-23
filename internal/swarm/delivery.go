@@ -244,7 +244,7 @@ func (c *Coordinator) Verdict(ctx context.Context, id string, req protocol.Verdi
 		return out, protocol.NewError(protocol.ErrSHADrift, "verdict revision does not match the assigned version")
 	}
 	if req.Result != protocol.VerdictDiscard && (kind == protocol.VersionCommit || kind == protocol.VersionTree) {
-		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, worktreeHandleFromWorker(*idx.byID[first.AuthorID], ws.RootPath), ref); err != nil {
+		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, deliveryHandle(first), ref); err != nil {
 			return out, err
 		}
 	}

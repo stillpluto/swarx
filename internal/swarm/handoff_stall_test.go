@@ -208,8 +208,13 @@ func TestFailedOpenReplaysAssignmentAndPublishesActivityOnRetry(t *testing.T) {
 	}
 	waitWorkersStatus(t, ctx, c, protocol.WorkerIdle, w.ID)
 	snap := mustGetTaskSnapshot(t, ctx, c, id)
-	if snap.UnreadLeadCount != 0 {
-		t.Fatalf("successful retry left an obsolete failure reminder: %d", snap.UnreadLeadCount)
+	if snap.UnreadLeadCount != 1 {
+		t.Fatalf("expected only the new missing-delivery reminder: %d", snap.UnreadLeadCount)
+	}
+	replay := int64(0)
+	idle, err := c.Wait(ctx, id, &replay, time.Second)
+	if err != nil || idle.Type != protocol.EventIdleWithoutDelivery || idle.AssignmentSeq != spawn.AssignmentPost.Seq {
+		t.Fatalf("successful retry left an obsolete failure reminder or missed the incomplete assignment: %+v (%v)", idle, err)
 	}
 	state := snap.WorkerStates[0]
 	if state.Cursor.LastProcessedSeq != spawn.AssignmentPost.Seq || state.LastActivity == nil || state.LastActivity.ToolName != "read_file" {

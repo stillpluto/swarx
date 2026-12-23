@@ -112,7 +112,7 @@ func (s *Server) registerLeadTools() {
 			return s.listBoard(ctx, taskID, "", q)
 		})
 
-	registerTaskTool(s, "swarm_post", "Use revision with assignment_seq to redirect active work, assignment for new work, progress for non-interrupting notes, reply for questions.",
+	registerTaskTool(s, "swarm_post", "Use revision with assignment_seq to redirect active work, assignment for new work, directed progress for live notes without resubmission, reply for questions.",
 		func(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress

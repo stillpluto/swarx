@@ -68,3 +68,26 @@ func TestSteeringWaitsForParallelToolsAndCoalescesRevisions(t *testing.T) {
 	}
 	waitHandoffProcessed(t, c, w.Worker, r2)
 }
+
+func TestOnlyTargetedLeadPostsTriggerSteering(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		post protocol.BoardPost
+		want bool
+	}{
+		{"lead progress", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"reader"}}, true},
+		{"lead revision", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostRevision, Recipients: []string{"reader"}}, true},
+		{"lead group of named workers", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"peer", "reader"}}, true},
+		{"lead broadcast", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{protocol.MemberAll, "reader"}}, false},
+		{"lead board-only", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostProgress}, false},
+		{"lead to peer", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"peer"}}, false},
+		{"peer progress", protocol.BoardPost{AuthorID: "peer", Kind: protocol.PostProgress, Recipients: []string{"reader"}}, false},
+		{"next assignment", protocol.BoardPost{AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, Recipients: []string{"reader"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := steersWorker(tc.post, "reader"); got != tc.want {
+				t.Fatalf("steering for %+v = %v, want %v", tc.post, got, tc.want)
+			}
+		})
+	}
+}

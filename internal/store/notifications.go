@@ -78,6 +78,7 @@ const actionable = ` FROM board_posts WHERE task_id=? AND round=? AND seq>? AND 
     AND EXISTS(SELECT 1 FROM json_each(recipients_json) WHERE value='lead')
     AND (kind!='clarification' OR ` + unanswered + `)
     AND (kind!='escalation' OR EXISTS(SELECT 1 FROM workers w WHERE w.id=json_extract(metadata_json,'$.worker_id') AND w.status IN ('failed','quota_exhausted')))
+    AND (kind!='monitor_ping' OR COALESCE(json_extract(metadata_json,'$.reason'),'')!='idle_without_delivery' OR ` + idleNoticeCurrent + `)
     AND (kind!='submit' OR EXISTS(SELECT 1 FROM deliveries d WHERE d.task_id=board_posts.task_id AND d.seq=board_posts.seq AND d.status='pending'))
     AND (kind!='verdict' OR EXISTS(SELECT 1 FROM deliveries d WHERE d.task_id=board_posts.task_id AND d.verdict_seq=board_posts.seq AND d.status!='superseded'))
     AND (kind!='merge_paused' OR EXISTS(SELECT 1 FROM waiting_merges m WHERE m.task_id=board_posts.task_id AND m.worker_id=json_extract(metadata_json,'$.worker_id')

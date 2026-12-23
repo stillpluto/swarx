@@ -134,7 +134,7 @@ func (c *Coordinator) assign(ctx context.Context, t protocol.Task, ws protocol.W
 			if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, deliveryHandle(target), target.VersionRef); err != nil {
 				return p, err
 			}
-			a.VersionKind, a.VersionRef = protocol.VersionCommit, target.VersionRef
+			a.VersionKind, a.VersionRef = target.VersionKind, target.VersionRef
 			p.Metadata["worktree_path"], p.Metadata["branch_name"] = target.WorktreePath, target.BranchName
 		} else {
 			if w.WorkspaceScope() != protocol.WorktreeShared {

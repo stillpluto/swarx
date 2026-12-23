@@ -15,15 +15,26 @@ import (
 )
 
 func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
+	for _, kind := range []protocol.VersionKind{protocol.VersionCommit, protocol.VersionTree} {
+		t.Run(string(kind), func(t *testing.T) { checkIsolatedReview(t, kind) })
+	}
+}
+
+func checkIsolatedReview(t *testing.T, kind protocol.VersionKind) {
 	ctx := t.Context()
 	h := newHarness(t, nil)
 	h.initGit()
 	id := h.createTask(protocol.CreateTaskRequest{Title: "Recheck sequential branch deliveries", WorktreeMode: protocol.WorktreeOn}).ID
 	writer, author, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer", Brief: "First change"})
 	wt := writer.Worker.WorktreePath
-	commit := func(dir, file, value string) string {
+	change := func(dir, file, value string) string {
 		t.Helper()
 		h.writeFile(filepath.Join(dir, file), value)
+		if kind == protocol.VersionTree {
+			ref, err := worktree.SharedTreeID(ctx, dir)
+			testutil.NoError(t, err)
+			return ref
+		}
 		runGitInDir(t, dir, "add", file)
 		runGitInDir(t, dir, "commit", "-m", value)
 		return runGitInDir(t, dir, "rev-parse", "HEAD")
@@ -37,16 +48,16 @@ func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
 		return *s
 	}
 	h.waitAllIdle(id)
-	v1 := commit(wt, "first.txt", "first")
+	v1 := change(wt, "first.txt", "first")
 	a := submitAndPass(author, writer.AssignmentPost.Seq, v1)
 	extra, err := h.lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation,
 		Recipients: []string{writer.Worker.ID}, Body: "Second change"})
 	testutil.NoError(t, err)
 	h.waitIdle(id, writer.Worker.Name, extra.Post.Seq)
-	v2 := commit(wt, "second.txt", "second")
+	v2 := change(wt, "second.txt", "second")
 	b := submitAndPass(author, extra.Post.Seq, v2)
-	if v1 == v2 || runGitInDir(t, wt, "rev-parse", "HEAD^") != v1 || a.Delivery.AssignmentSeq == b.Delivery.AssignmentSeq || a.Delivery.VersionKind != protocol.VersionCommit || b.Delivery.VersionKind != protocol.VersionCommit {
-		t.Fatal("test requires distinct assignments at consecutive commits in one isolated branch")
+	if v1 == v2 || (kind == protocol.VersionCommit && runGitInDir(t, wt, "rev-parse", "HEAD^") != v1) || a.Delivery.AssignmentSeq == b.Delivery.AssignmentSeq || a.Delivery.VersionKind != kind || b.Delivery.VersionKind != kind {
+		t.Fatal("test requires distinct assignments at consecutive revisions in one isolated branch")
 	}
 	snap, err := h.lead.GetTask(ctx, id)
 	testutil.NoError(t, err)
@@ -74,11 +85,11 @@ func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
 	other, otherAuthor, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "other"})
 	shared, sharedAuthor, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "shared", Worktree: protocol.WorktreeOff})
 	h.waitAllIdle(id)
-	otherRef := commit(other.Worker.WorktreePath, "other.txt", "other")
+	otherRef := change(other.Worker.WorktreePath, "other.txt", "other")
 	c := submitAndPass(otherAuthor, other.AssignmentPost.Seq, otherRef)
 	h.writeFile("shared.txt", "shared")
 	d := submitAndPass(sharedAuthor, shared.AssignmentPost.Seq, "")
-	if check.Worker.WorkspaceScope() != protocol.WorktreeShared || c.Delivery.BranchName == a.Delivery.BranchName || c.Delivery.VersionKind != protocol.VersionCommit || d.Delivery.VersionKind != protocol.VersionTree {
+	if check.Worker.WorkspaceScope() != protocol.WorktreeShared || c.Delivery.BranchName == a.Delivery.BranchName || c.Delivery.VersionKind != kind || d.Delivery.VersionKind != protocol.VersionTree {
 		t.Fatal("mixed verification fixtures must include another branch and a shared tree")
 	}
 	request := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview,
@@ -111,7 +122,7 @@ func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
 	for _, delivery := range snap.Deliveries {
 		if want, ok := wantRefs[delivery.Seq]; ok {
 			if delivery.VersionRef != want || delivery.VerifiedRef != v2 || delivery.Status != protocol.DeliveryPass {
-				t.Fatalf("revalidation changed the original version or failed to verify the latest commit: %+v", delivery)
+				t.Fatalf("revalidation changed the original version or failed to verify the latest revision: %+v", delivery)
 			}
 			delete(wantRefs, delivery.Seq)
 		}
@@ -164,9 +175,21 @@ func TestMergeRequiresExplicitTargetAndLiveVerifiedVersion(t *testing.T) {
 	}
 	write("first")
 	req := protocol.SubmitRequest{AssignmentSeq: w.AssignmentPost.Seq, Summary: "ready"}
-	if _, err := author.Submit(ctx, task.ID, req); err == nil {
-		t.Fatal("dirty independent work was submitted")
+	draft, err := author.Submit(ctx, task.ID, req)
+	testutil.NoError(t, err)
+	if draft.Delivery.VersionKind != protocol.VersionTree || draft.Delivery.WorktreePath != wt {
+		t.Fatalf("draft anchored outside isolated checkout: %+v", draft.Delivery)
 	}
+	_, err = h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: draft.Post.Seq, Result: protocol.VerdictPass, Summary: "checked draft"})
+	testutil.NoError(t, err)
+	if _, err = h.lead.Merge(ctx, task.ID, protocol.MergeRequest{WorkerID: w.Worker.ID, TargetBranch: "main", ExpectedSHA: draft.RefSHA, UserAuthorized: true}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("a verified tree cannot be merged: %v", err)
+	}
+	write("changed")
+	if _, err = h.lead.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("draft changed after verification: %v", err)
+	}
+	write("first")
 	if got := runGitInDir(t, wt, "rev-parse", "HEAD"); got != w.Worker.BaseSHA {
 		t.Fatal("submission committed without authorization")
 	}
@@ -293,12 +316,10 @@ func TestDiscardDraftPreservesUncommittedCandidate(t *testing.T) {
 	b, bm, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "b"})
 	h.waitAllIdle(task.ID)
 	testutil.NoError(t, os.WriteFile(filepath.Join(a.Worker.WorktreePath, "candidate.txt"), []byte("draft"), 0600))
-	if _, err := am.Submit(ctx, task.ID, protocol.SubmitRequest{AssignmentSeq: a.AssignmentPost.Seq, Summary: "draft"}); err == nil {
-		t.Fatal("dirty isolated candidate was unexpectedly submittable")
-	}
 	note, err := am.PostMessage(ctx, task.ID, protocol.PostMessageRequest{Recipients: []string{protocol.MemberLead}, Body: "Draft ready for comparison: candidate.txt"})
 	testutil.NoError(t, err)
-	ev, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{TimeoutSeconds: 1})
+	since := note.Post.Seq - 1
+	ev, err := h.lead.Wait(ctx, task.ID, protocol.WaitRequest{SinceSeq: &since, TimeoutSeconds: 1})
 	testutil.NoError(t, err)
 	if ev.Event.Seq != note.Post.Seq || ev.Event.Type != protocol.EventBoardMessage {
 		t.Fatalf("draft was not reported as progress: %+v", ev)

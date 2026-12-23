@@ -241,7 +241,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		} else if err != nil {
 			return fmt.Errorf("check schema version: %w", err)
 		} else if version == currentSchemaVersion && name == currentSchemaName {
-			return nil
+			_, err := conn.ExecContext(ctx, usageSchema)
+			return err
 		} else if version != initialSchemaVersion || name != initialSchemaName {
 			return protocol.Errorf(protocol.ErrConflict, "incompatible state database (schema version %d); use a separate %s for this version of swarx", version, DefaultDBName)
 		}
@@ -249,7 +250,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE tasks ADD COLUMN lead_completion INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return fmt.Errorf("add lead completion policy: %w", err)
 		}
-		return recordMigration(ctx, conn, currentSchemaVersion, currentSchemaName)
+		if err := recordMigration(ctx, conn, currentSchemaVersion, currentSchemaName); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, usageSchema)
+		return err
 	})
 }
 
