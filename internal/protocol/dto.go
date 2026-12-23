@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // HTTP API path constants shared between swarxd and its clients.
 const (
@@ -313,13 +316,38 @@ type AskLeadRequest struct {
 
 // WaitRequest blocks until the next actionable WaitEvent or timeout heartbeat.
 type WaitRequest struct {
-	SinceSeq       *int64 `json:"since_seq,omitempty" mcp:"Only return events after this sequence number (omit to resume from the server lead cursor)."`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty" mcp:"Maximum seconds to wait before returning a heartbeat event."`
+	SinceSeq       *int64 `json:"since_seq,omitempty" mcp:"Single task only. Replay after this sequence without advancing the cursor."`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" mcp:"Maximum seconds to wait for actionable events."`
 }
 
 // WaitResponse wraps the returned WaitEvent.
 type WaitResponse struct {
 	Event WaitEvent `json:"event"`
+}
+
+// WaitManyRequest resumes each task from its own stored lead cursor.
+type WaitManyRequest struct {
+	TaskIDs        []string `json:"task_ids"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+}
+
+func (r WaitManyRequest) Validate() error {
+	if len(r.TaskIDs) == 0 {
+		return NewError(ErrInvalidArgument, "task_ids is required")
+	}
+	seen := make(map[string]bool, len(r.TaskIDs))
+	for _, id := range r.TaskIDs {
+		if id == "" || id != strings.TrimSpace(id) || seen[id] {
+			return NewError(ErrInvalidArgument, "expected distinct nonblank task IDs")
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// WaitManyResponse contains one compact notification per ready task, or [] on timeout.
+type WaitManyResponse struct {
+	Events []WaitEvent `json:"events"`
 }
 
 // MergeRequest merges a verified isolated worktree branch into the main branch

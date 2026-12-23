@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,9 +18,13 @@ const (
 )
 
 type streamSubscriber struct {
-	kind   protocol.StreamEventType // empty receives all stream events
-	taskID string                   // empty subscribes to all tasks
-	ch     chan protocol.StreamEvent
+	kind    protocol.StreamEventType // empty receives all stream events
+	taskIDs []string                 // empty subscribes to all tasks
+	ch      chan protocol.StreamEvent
+}
+
+func (s *streamSubscriber) matches(id string, kind protocol.StreamEventType) bool {
+	return (s.kind == "" || s.kind == kind) && (len(s.taskIDs) == 0 || slices.Contains(s.taskIDs, id))
 }
 
 // EventBus fans out real-time SSE StreamEvents (with Last-Event-ID replay) and
@@ -73,7 +78,7 @@ func (b *EventBus) PublishStream(evType protocol.StreamEventType, taskID string,
 	}
 
 	for _, sub := range b.subs {
-		if sub.taskID != "" && sub.taskID != taskID || sub.kind != "" && sub.kind != evType {
+		if !sub.matches(taskID, evType) {
 			continue
 		}
 		select {
@@ -97,13 +102,18 @@ func (b *EventBus) PublishStream(evType protocol.StreamEventType, taskID string,
 // If lastEventID is numeric, any buffered matching events with ID > lastEventID
 // are returned immediately for replay before reading from ch.
 func (b *EventBus) Subscribe(taskID string, lastEventID string, bufSize int) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
-	return b.subscribe(taskID, lastEventID, bufSize, "")
+	var ids []string
+	if taskID != "" {
+		ids = []string{taskID}
+	}
+	return b.subscribe(ids, lastEventID, bufSize, "")
 }
 
-func (b *EventBus) subscribe(taskID, lastEventID string, bufSize int, kind protocol.StreamEventType) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
+func (b *EventBus) subscribe(taskIDs []string, lastEventID string, bufSize int, kind protocol.StreamEventType) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
 	if bufSize <= 0 {
 		bufSize = 64
 	}
+	sub := &streamSubscriber{kind: kind, taskIDs: taskIDs, ch: make(chan protocol.StreamEvent, bufSize)}
 	var afterID uint64
 	if lastEventID != "" {
 		if v, err := strconv.ParseUint(lastEventID, 10, 64); err == nil {
@@ -118,27 +128,22 @@ func (b *EventBus) subscribe(taskID, lastEventID string, bufSize int, kind proto
 			if err != nil || id <= afterID {
 				continue
 			}
-			if taskID != "" && ev.TaskID != taskID || kind != "" && ev.Type != kind {
+			if !sub.matches(ev.TaskID, ev.Type) {
 				continue
 			}
 			replay = append(replay, ev)
 		}
 	}
 
-	subCh := make(chan protocol.StreamEvent, bufSize)
 	if b.closed {
-		close(subCh)
+		close(sub.ch)
 		b.mu.Unlock()
-		return subCh, replay, func() {}
+		return sub.ch, replay, func() {}
 	}
 
 	b.nextSubID++
 	subID := b.nextSubID
-	b.subs[subID] = &streamSubscriber{
-		kind:   kind,
-		taskID: taskID,
-		ch:     subCh,
-	}
+	b.subs[subID] = sub
 	b.mu.Unlock()
 
 	var once sync.Once
@@ -152,7 +157,7 @@ func (b *EventBus) subscribe(taskID, lastEventID string, bufSize int, kind proto
 			b.mu.Unlock()
 		})
 	}
-	return subCh, replay, unsub
+	return sub.ch, replay, unsub
 }
 
 // Close closes all active SSE subscriber channels and unblocks waiting callers.
@@ -243,45 +248,99 @@ func (c *Coordinator) Wait(ctx context.Context, taskID string, sinceSeq *int64, 
 	if sinceSeq != nil && *sinceSeq < 0 || strings.TrimSpace(taskID) == "" {
 		return protocol.WaitEvent{}, protocol.NewError(protocol.ErrInvalidArgument, "expected task_id and nonnegative since_seq")
 	}
-	if timeout <= 0 {
-		timeout = c.waitWindow
-	}
-	// Subscribe before reading SQLite so a concurrent delivery cannot be
-	// missed. Token streams and passive status updates never wake a wait.
-	ch, _, unsubscribe := c.events.subscribe(taskID, "", 1, protocol.StreamWaitEvent)
-	defer unsubscribe()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	task, err := c.store.GetTask(ctx, taskID)
+	posts, err := c.waitPosts(ctx, []string{taskID}, sinceSeq, timeout)
 	if err != nil {
 		return protocol.WaitEvent{}, err
 	}
-	since := task.LeadWaitSeq
+	if len(posts) != 0 {
+		return waitEvent(posts[0]), nil
+	}
+	var since int64
 	if sinceSeq != nil {
 		since = *sinceSeq
-	}
-	for {
-		post, err := c.store.NextLeadPost(ctx, task.ID, task.Round, since)
+	} else {
+		task, err := c.store.GetTask(ctx, taskID)
 		if err != nil {
 			return protocol.WaitEvent{}, err
 		}
-		if post.Seq > 0 {
-			if sinceSeq == nil {
-				if err := c.store.UpdateTaskLeadWaitSeq(ctx, taskID, post.Seq); err != nil {
-					return protocol.WaitEvent{}, err
-				}
+		since = task.LeadWaitSeq
+	}
+	return protocol.WaitEvent{Type: protocol.EventHeartbeat, TaskID: taskID, Seq: since, Timestamp: time.Now().UTC(), Summary: "No actionable event within timeout."}, nil
+}
+
+// WaitMany returns one notification per ready task in request order. Fetch the
+// original post by task and sequence only when the summary isn't enough.
+func (c *Coordinator) WaitMany(ctx context.Context, taskIDs []string, timeout time.Duration) ([]protocol.WaitEvent, error) {
+	if err := (protocol.WaitManyRequest{TaskIDs: taskIDs}).Validate(); err != nil {
+		return nil, err
+	}
+	posts, err := c.waitPosts(ctx, taskIDs, nil, timeout)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]protocol.WaitEvent, 0, len(posts))
+	for _, p := range posts {
+		ev := waitEvent(p)
+		if ev.Ready != nil {
+			ev.Summary += ": " + ev.Ready.Summary
+		}
+		events = append(events, protocol.WaitEvent{
+			TaskID: p.TaskID, Seq: p.Seq, Type: ev.Type, Timestamp: ev.Timestamp,
+			WorkerID: ev.WorkerID, WorkerName: ev.WorkerName, Summary: truncateOneLine(ev.Summary, 240),
+		})
+	}
+	return events, nil
+}
+
+func (c *Coordinator) waitPosts(ctx context.Context, ids []string, sinceSeq *int64, timeout time.Duration) ([]protocol.BoardPost, error) {
+	if timeout <= 0 {
+		timeout = c.waitWindow
+	}
+	// Subscribe first. One wakeup covers every selected task, including any
+	// notifications coalesced while we were reading the durable queues.
+	ch, _, unsubscribe := c.events.subscribe(ids, "", 1, protocol.StreamWaitEvent)
+	defer unsubscribe()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		var posts []protocol.BoardPost
+		for _, id := range ids {
+			task, err := c.store.GetTask(ctx, id)
+			if err != nil {
+				return nil, err
 			}
-			return waitEvent(post), nil
+			since := task.LeadWaitSeq
+			if sinceSeq != nil {
+				since = *sinceSeq
+			}
+			post, err := c.store.NextLeadPost(ctx, id, task.Round, since)
+			if err != nil {
+				return nil, err
+			}
+			if post.Seq > 0 {
+				posts = append(posts, post)
+			}
+		}
+		if len(posts) > 0 {
+			if sinceSeq != nil {
+				return posts, nil
+			}
+			claimed, err := c.store.ClaimLeadPosts(ctx, posts)
+			if err != nil || len(claimed) > 0 {
+				return claimed, err
+			}
+			// Another waiter consumed these posts. Check for a queued successor.
+			continue
 		}
 		select {
 		case _, ok := <-ch:
 			if !ok {
-				return protocol.WaitEvent{}, context.Canceled
+				return nil, context.Canceled
 			}
 		case <-ctx.Done():
-			return protocol.WaitEvent{}, ctx.Err()
+			return nil, ctx.Err()
 		case <-timer.C:
-			return protocol.WaitEvent{Type: protocol.EventHeartbeat, TaskID: taskID, Seq: since, Timestamp: time.Now().UTC(), Summary: "No actionable event within timeout."}, nil
+			return nil, nil
 		}
 	}
 }

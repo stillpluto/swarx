@@ -262,14 +262,6 @@ func (s *Store) UpdateTaskTitle(ctx context.Context, taskID, title string) error
 	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?", trimmed, formatTime(time.Now().UTC()), taskID)
 }
 
-// UpdateTaskLeadWaitSeq monotonically advances lead_wait_seq for a task.
-func (s *Store) UpdateTaskLeadWaitSeq(ctx context.Context, taskID string, seq int64) error {
-	if seq < 0 {
-		return nil
-	}
-	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET lead_wait_seq = MAX(lead_wait_seq, ?) WHERE id = ?", seq, taskID)
-}
-
 // UpdateTaskOnReuse updates an existing placeholder or completed task in-place
 // while preserving its task ID.
 func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task, reopen bool) (protocol.Task, error) {

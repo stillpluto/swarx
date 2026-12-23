@@ -39,6 +39,7 @@ func (s *Server) buildHandler() http.Handler {
 	// Tasks collection & subroutes
 	mux.HandleFunc("GET "+protocol.PathTasks, s.userAPI(s.handleListTasks))
 	mux.HandleFunc("POST "+protocol.PathTasks, userJSONHandler(s, http.StatusCreated, false, s.coord.CreateTask))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/wait", userJSONHandler(s, http.StatusOK, false, s.handleWaitMany))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, s.handleGetTask))
 	mux.HandleFunc("PATCH "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, s.handleRenameTask))
 
@@ -151,6 +152,13 @@ func (s *Server) handleRenameTask(w http.ResponseWriter, r *http.Request, taskID
 	}
 	writeJSON(w, http.StatusOK, task)
 	return nil
+}
+
+func (s *Server) handleWaitMany(ctx context.Context, req protocol.WaitManyRequest) (protocol.WaitManyResponse, error) {
+	ctx, cancel := s.withShutdownCancel(ctx)
+	defer cancel()
+	events, err := s.coord.WaitMany(ctx, req.TaskIDs, time.Duration(req.TimeoutSeconds)*time.Second)
+	return protocol.WaitManyResponse{Events: events}, err
 }
 
 func (s *Server) handleTaskWait(w http.ResponseWriter, r *http.Request, taskID string) error {

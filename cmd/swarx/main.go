@@ -139,7 +139,7 @@ var commands = []struct {
 	{"context", "Share task evidence (hook | enable | status | import | disable | clear | ingest)", (*invocation).cmdContext},
 	{"current-model", "Read the model ID of the active foreground turn", (*invocation).cmdCurrentModel},
 	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},
-	{"wait", "Wait for the next actionable swarm event or heartbeat", (*invocation).cmdWait},
+	{"wait", "Wait for actionable events or a heartbeat on one or more tasks", (*invocation).cmdWait},
 	{"post", "Post progress, assign work or reply to a clarification", (*invocation).cmdPost},
 	{"status", "Show task snapshot (or list tasks when --task is omitted)", (*invocation).cmdStatus},
 	{"board", "Show task message board posts", (*invocation).cmdBoard},

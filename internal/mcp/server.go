@@ -36,6 +36,7 @@ type Backend interface {
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
 	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
 	SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error)
+	WaitMany(ctx context.Context, req protocol.WaitManyRequest) (*protocol.WaitManyResponse, error)
 	Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error)
 	PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error)
 	Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error)

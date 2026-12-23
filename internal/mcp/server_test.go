@@ -144,6 +144,7 @@ func TestLeadModeTools(t *testing.T) {
 		{"swarm_status", `{"task_id":"t"}`, "/v2/tasks/t", "", ""},
 		{"swarm_board", `{"task_id":"t","seqs":[1,3]}`, "/v2/tasks/t/board", "", ""},
 		{"swarm_wait", `{"task_id":"t"}`, "/v2/tasks/t/wait", "since_seq", "<nil>"},
+		{"swarm_wait", `{"task_ids":["a","b"]}`, "/v2/tasks/wait", "task_ids", "[a b]"},
 		{"swarm_post", `{"task_id":"t","to":["a"],"kind":"assignment","assignment_type":"review","body":"check"}`, "/v2/tasks/t/board", "to", "[a]"},
 		{"swarm_manage", `{"task_id":"t","worker_id":"a","action":"stop","reason":"pause"}`, "/v2/tasks/t/workers/a/stop", "reason", "pause"},
 		{"swarm_manage", `{"task_id":"t","worker_id":"a","action":"retry","prompt":"again"}`, "/v2/tasks/t/workers/a/retry", "prompt", "again"},
@@ -164,6 +165,16 @@ func TestLeadModeTools(t *testing.T) {
 		}
 	}
 	before := md.Count()
+	for _, args := range []map[string]any{
+		{"task_ids": []string{}},
+		{"task_ids": []string{"a", "b"}, "task_id": "a"},
+		{"task_ids": []string{"a", "b"}, "since_seq": 0},
+	} {
+		h.sendTool(98, "swarm_wait", args)
+		if !decodeToolResult(t, h.Receive()).IsError || md.Count() != before {
+			t.Fatalf("ambiguous wait sent to daemon: %v", args)
+		}
+	}
 	for _, key := range []string{"worker_id", "target_branch", "expected_sha", "user_authorized"} {
 		args := map[string]any{"task_id": "t", "action": "merge", "worker_id": "w", "target_branch": "main", "expected_sha": "abc", "user_authorized": true}
 		delete(args, key)

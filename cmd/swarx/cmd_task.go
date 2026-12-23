@@ -279,23 +279,65 @@ func printWorkerWorkspace(w io.Writer, indent string, worker protocol.Worker) {
 
 func (a *invocation) cmdWait(ctx context.Context, args []string) int {
 	var req protocol.WaitRequest
-	var taskID string
-	fs := a.taskFlagSet("wait", &taskID)
-	since := fs.Int64("since-seq", 0, "Replay after this sequence without advancing the server cursor. Omit to resume.")
-	fs.IntVar(&req.TimeoutSeconds, "timeout", 60, "Timeout in seconds before heartbeat")
+	var taskIDs []string
+	fs := a.newFlagSet("wait")
+	fs.Func("task", "Task ID (repeatable or comma-separated; defaults to the current task context)", func(raw string) error {
+		for _, taskID := range strings.Split(raw, ",") {
+			taskIDs = append(taskIDs, strings.TrimSpace(taskID))
+		}
+		return nil
+	})
+	since := fs.Int64("since-seq", 0, "Replay after this sequence without advancing the server cursor (single task only). Omit to resume.")
+	fs.IntVar(&req.TimeoutSeconds, "timeout", 60, "Timeout in seconds before heartbeat or empty event list")
 
-	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
+	if fs.NArg() > 0 {
+		return a.failArg("unexpected positional argument %q", fs.Arg(0))
+	}
 
-	if explicitFlags(fs)["since-seq"] {
+	explicitSince := explicitFlags(fs)["since-seq"]
+	if len(taskIDs) > 1 {
+		if explicitSince {
+			return a.failArg("--since-seq is supported only for a single task")
+		}
+		resp, err := a.client().WaitMany(ctx, protocol.WaitManyRequest{
+			TaskIDs:        taskIDs,
+			TimeoutSeconds: req.TimeoutSeconds,
+		})
+		return a.result(resp, err, func(w io.Writer) {
+			if len(resp.Events) == 0 {
+				fmt.Fprintln(w, "[heartbeat] no actionable events")
+			}
+			for _, ev := range resp.Events {
+				writeWaitEvent(w, ev)
+			}
+		})
+	}
+
+	var taskID string
+	if len(taskIDs) == 1 {
+		taskID = taskIDs[0]
+	}
+	taskID, err := a.resolveTaskIDFlag(ctx, taskID)
+	if err != nil {
+		return a.fail(err)
+	}
+	if code, ok := a.requireNonEmpty("task", taskID); !ok {
+		return code
+	}
+	if explicitSince {
 		req.SinceSeq = since
 	}
 	resp, err := a.client().Wait(ctx, taskID, req)
 	return a.result(resp, err, func(w io.Writer) {
-		ev := resp.Event
-		fmt.Fprintf(w, "[%s] task=%s seq=%d worker=%s: %s\n", ev.Type, ev.TaskID, ev.Seq, ev.WorkerName, ev.Summary)
+		writeWaitEvent(w, resp.Event)
 	})
+}
+
+func writeWaitEvent(w io.Writer, ev protocol.WaitEvent) {
+	fmt.Fprintf(w, "[%s] task=%s seq=%d worker=%s: %s\n", ev.Type, ev.TaskID, ev.Seq, ev.WorkerName, ev.Summary)
 }
 
 func (a *invocation) cmdPost(ctx context.Context, args []string) int {

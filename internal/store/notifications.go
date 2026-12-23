@@ -90,6 +90,31 @@ func (s *Store) NextLeadPost(ctx context.Context, taskID string, round int, sinc
 	}
 	return p, err
 }
+
+// ClaimLeadPosts advances the selected cursors atomically. Overlapping waits
+// must not both return a post or acknowledge a previous round after a reopen.
+func (s *Store) ClaimLeadPosts(ctx context.Context, posts []protocol.BoardPost) ([]protocol.BoardPost, error) {
+	var claimed []protocol.BoardPost
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		claimed = claimed[:0]
+		for _, p := range posts {
+			result, err := conn.ExecContext(ctx, "UPDATE tasks SET lead_wait_seq=? WHERE id=? AND round=? AND lead_wait_seq<?", p.Seq, p.TaskID, p.Round, p.Seq)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				claimed = append(claimed, p)
+			}
+		}
+		return nil
+	})
+	return claimed, err
+}
+
 func (s *Store) UnreadLeadCount(ctx context.Context, t protocol.Task) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, "SELECT count(*)"+actionable, t.ID, t.Round, t.LeadWaitSeq).Scan(&n)

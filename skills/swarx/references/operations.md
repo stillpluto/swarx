@@ -79,7 +79,9 @@ The equivalent MCP operation is `swarm_manage(action=merge, worker_id=..., expec
 
 ## Monitoring and recovery
 
-Use `swarm_wait` or `swarx --json wait` to await a worker event. Omit `since_seq` to resume from the stored lead cursor. Read-only `swarm_status` returns assignments, deliveries, pending clarifications, merge pauses and the suggested next action. Use `swarm_board` with `seqs` to inspect original posts. Status and board reads do not advance the wait cursor.
+For concurrent tasks, call `swarm_wait` with `{"task_ids":["a","b"],"timeout_seconds":60}` or run `swarx --json wait --task a --task b`. One call waits for any listed task. It returns one compact event per ready task in input order, or `events: []` on timeout. Only returned events advance their task cursors. Wait again for queued successors. Fetch a full post only when needed with `swarm_board` using its `task_id` and `seqs: [seq]`.
+
+Use `task_id` alone for a full event or timeout heartbeat. Only single-task waits support `since_seq` for replay without advancing the cursor. Read-only `swarm_status` returns assignments, deliveries, pending clarifications, merge pauses and the suggested next action. Use `swarm_board` with `seqs` to inspect original posts. Status and board reads do not advance the wait cursor.
 
 | Signal | Response |
 | --- | --- |

@@ -381,18 +381,29 @@ func (c *Client) Wait(ctx context.Context, taskID string, req protocol.WaitReque
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
+	return waitFor[protocol.WaitResponse](ctx, c, taskResource.path(taskID, "wait"), req, req.TimeoutSeconds)
+}
+
+func (c *Client) WaitMany(ctx context.Context, req protocol.WaitManyRequest) (*protocol.WaitManyResponse, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	return waitFor[protocol.WaitManyResponse](ctx, c, protocol.PathTasks+"/wait", req, req.TimeoutSeconds)
+}
+
+func waitFor[T any](ctx context.Context, c *Client, path string, req any, seconds int) (*T, error) {
 	waitCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		timeout := 75 * time.Second
-		if req.TimeoutSeconds > 0 {
-			timeout = time.Duration(req.TimeoutSeconds)*time.Second + 15*time.Second
+		if seconds > 0 {
+			timeout = time.Duration(seconds)*time.Second + 15*time.Second
 		}
 		waitCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	var resp protocol.WaitResponse
-	if err := c.doJSONWithContext(waitCtx, http.MethodPost, taskResource.path(taskID, "wait"), nil, req, &resp, c.autoStart); err != nil {
+	var resp T
+	if err := c.doJSONWithContext(waitCtx, http.MethodPost, path, nil, req, &resp, c.autoStart); err != nil {
 		return nil, err
 	}
 	return &resp, nil

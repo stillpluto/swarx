@@ -103,10 +103,7 @@ func (s *Server) registerLeadTools() {
 			return s.backend.SpawnWorker(ctx, taskID, args)
 		})
 
-	registerTaskTool(s, "swarm_wait", "Wait for an actionable event or timeout heartbeat. Omit since_seq to resume from the server cursor.",
-		func(ctx context.Context, id string, req protocol.WaitRequest) (*protocol.WaitResponse, error) {
-			return s.backend.Wait(ctx, id, req)
-		})
+	registerTool(s, "swarm_wait", "Wait instead of polling. Use task_ids to get one summary per ready task (events: [] on timeout), or task_id for a single full event. Each task resumes from its own cursor.", s.wait)
 
 	registerTaskTool(s, "swarm_status", "Fetch the current task snapshot, including assignments, deliveries, pending clarifications, merge conflicts, next action and each worker's working directory and recorded worktree decision.",
 		func(ctx context.Context, taskID string, _ struct{}) (*protocol.TaskSnapshot, error) {
@@ -132,6 +129,26 @@ func (s *Server) registerLeadTools() {
 			return s.backend.PostMessage(ctx, taskID, req)
 		})
 	registerTaskTool(s, "swarm_manage", "Manage a worker by worker_id. Accept or discard a numbered delivery with a summary. Merge only on explicit user instruction with target_branch, expected_sha and user_authorized=true. Complete after final review.", s.manage)
+}
+
+type waitArgs struct {
+	TaskID  string   `json:"task_id,omitempty" mcp:"Single task ID. Omit when using task_ids."`
+	TaskIDs []string `json:"task_ids,omitempty" mcp:"Wait for any listed task. Fetch details with swarm_board(task_id, seqs=[seq])."`
+	protocol.WaitRequest
+}
+
+func (s *Server) wait(ctx context.Context, args waitArgs) (any, error) {
+	if args.TaskIDs != nil {
+		if len(args.TaskIDs) == 0 || args.TaskID != "" || args.SinceSeq != nil {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide nonempty task_ids without task_id or since_seq")
+		}
+		return s.backend.WaitMany(ctx, protocol.WaitManyRequest{TaskIDs: args.TaskIDs, TimeoutSeconds: args.TimeoutSeconds})
+	}
+	id := s.resolveMCPTaskID(args.TaskID)
+	if id == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id or task_ids is required")
+	}
+	return s.backend.Wait(ctx, id, args.WaitRequest)
 }
 
 type manageArgs struct {

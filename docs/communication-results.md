@@ -46,6 +46,7 @@ swarx post --task TASK --to trace,probe --body "请讨论换行字段的预期�
 - **整体验收。** 负责人向验证员发出 `review` 指派，用 `--covered-submits 5,8` 指定交付编号。共享目录由共享验证员检查派验时的 Git 树。独立分支只允许合并检查同一作者在该分支上的交付，须包含最终提交的送验编号。验证员在派验帖的 `worktree_path` 上按 `ref_sha` 检查全部要求，用 `worker_verdict` 提供 `review_assignment_seq`、完整的 `delivery_seqs`、结论和证据。重新派验后必须使用新指派编号。独立消息轮次仍限原配对验证员，无法统一派验时请作者在最终版本上重新送验旧指派。
 - **候选。** 用户选择胜者后，负责人按交付编号 `discard` 落选项。尚无提交的独立候选不能以旧版本送验。请成员用 `worker_post` 向 `lead` 报告草稿的指派编号、改动和检查结果，负责人用 `swarx diff --task TASK --worker NAME` 查看差异。确定放弃后，先答复该成员的未决问题，停止仍在运行的候选，再用 `verdict --assignment-seq NUMBER --result discard --summary "原因"` 弃用草稿。文件、工作树和分支都会保留。
 - **等待。** `status`、`board` 和 `view` 不消费待办。`wait` 默认从服务端等待游标继续。`wait --since-seq 0` 从本轮开头重放仍有效的事件，不推进默认游标。按页读板时，用返回的 `latest_seq` 获取下一页。
+- **多任务等待。** 用 `swarm_wait` 传入 `{"task_ids":["a","b"]}`，或执行 `swarx --json wait --task a --task b`。任一任务有待办即返回，每个就绪任务按输入顺序各返回一条摘要，只推进相应任务的游标。超时返回 `events: []`。再次等待可取下一条。需要原文时，按返回的 `task_id` 和 `seq` 调用 `swarm_board`，将编号放入 `seqs`。重放请单独使用 `task_id` 和 `since_seq`。
 
 ## 自动复验
 

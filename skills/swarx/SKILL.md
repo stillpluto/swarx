@@ -33,7 +33,7 @@ Keep [authorization](references/operations.md#authorization-and-merges) in the o
 
 ## Verify and close
 
-Continue independent work while workers run. Use `swarm_wait` when blocked, omitting `since_seq` to resume from the stored cursor. Inspect assignments, pending clarifications, deliveries, conflicts and next actions with read-only `swarm_status`; inspect original posts with `swarm_board`.
+Continue independent work while workers run. When blocked, call `swarm_wait` once with all live `task_ids` (or `task_id` for one task). Process the returned events and wait again. On timeout, keep waiting if still blocked. Avoid polling status, boards and logs. Use `swarm_board` with `seqs` for specific details and `swarm_status` when a decision needs the current state.
 
 Check who verified each numbered delivery, the evidence and recorded version. For failures, require a new submission and a fresh verdict. For unpaired deliveries, verify independently and use `swarm_manage` with `action=accept`. Use `action=discard` when the user selects another candidate. If accepted versions differ on one checkout, assign [combined verification](references/operations.md#integration-verification).
 
