@@ -119,6 +119,12 @@ The [CSV export test](tests/e2e/csv_export_e2e_test.go) exercises this sequence 
 
 A non-Git workspace supports investigation, manual verification and test conclusions, with no automatic version check or branch merge.
 
+## Inspect and clean up isolated worktrees
+
+`swarx worktrees list` shows retained checkouts across task rounds, branches, file sizes and protection reasons. It counts unregistered directories separately and leaves them untouched. Sizes exclude shared Git history and may differ from reclaimed disk space.
+
+Preview with `swarx worktrees cleanup --task ID`. Add `--worker WORKER_ID` to narrow the selection. Use `--apply` only after reviewing the preview. Cleanup removes clean, unused checkouts of closed tasks whose commits are in the original task branch. It keeps the branches.
+
 ## Install from source or update
 
 For the current development version, install the Go version in [go.mod](go.mod), then run the installer from the checkout.

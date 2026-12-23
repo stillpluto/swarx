@@ -32,6 +32,7 @@ func (m Mode) Valid() bool { return m == ModeLead || m == ModeWorker }
 // Backend defines the swarxd operations required by the MCP server.
 // *client.Client directly implements Backend.
 type Backend interface {
+	SetProfile(ctx context.Context, req protocol.SetProfileRequest) (*protocol.ProfileView, error)
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
 	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)

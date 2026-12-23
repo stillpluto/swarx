@@ -218,6 +218,13 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 
 	// Global --json works BOTH before and after subcommand.
 	runJSON("--json", "profiles", "list", "--detect")
+	if md.Last().Body["include_models"] != nil {
+		t.Fatal("listing presets must not start model discovery")
+	}
+	runJSON("--json", "models", "--agent", "opencode")
+	if body := md.Last().Body; body["include_models"] != true || body["agent"] != "opencode" {
+		t.Fatalf("models did not request filtered discovery: %v", body)
+	}
 	runJSON("profiles", "set", "--json", "--id", "codex-v", "--agent", "codex", "--best-for", "verify")
 	setBody := md.Last().Body
 	if setBody["model"] != nil || setBody["thinking"] != nil {

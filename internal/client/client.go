@@ -197,6 +197,11 @@ func incompatibleDaemon() error {
 	return protocol.Errorf(protocol.ErrConflict, "swarxd protocol mismatch: need API v%d. Restart the updated daemon after active sessions finish", protocol.APIVersion)
 }
 
+// Worktrees inspects managed checkouts, optionally removing eligible ones.
+func (c *Client) Worktrees(ctx context.Context, req protocol.WorktreesRequest) (*protocol.WorktreesResponse, error) {
+	return requestJSON[protocol.WorktreesResponse](ctx, c, http.MethodPost, protocol.PathWorktrees, nil, req)
+}
+
 // --- Profiles ---
 
 // ListProfiles returns authorized profiles (and optionally detected local CLI

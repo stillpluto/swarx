@@ -33,6 +33,6 @@ swarx merge --task ID --worker NAME --expected-sha SHA --target-branch main --us
 
 ## 独立配置
 
-驱动与模型预设继续由全局 `~/.config/swarx/profiles.yaml` 和工作区 `.swarx/profiles.yaml` 定义。项目 `allow_profiles` 及任务允许的预设列表限制实际可运行的驱动和模型扫描范围，五端均支持 `self` 和直接模型扫描。
+驱动与模型预设继续由全局 `~/.config/swarx/profiles.yaml` 和工作区 `.swarx/profiles.yaml` 定义。仅前台可在用户授权后用 `swarm_set_profile` 新建或替换指定范围的预设。未填写的可选项恢复默认值。项目 `allow_profiles` 及任务允许的预设列表限制实际可运行的驱动和模型扫描范围，五端均支持 `self` 和直接模型扫描。
 
 原 `policy.yaml` 中的 `history_exclude_paths` 字段读取接口保留，可在全局和项目配置中保存原生历史的路径排除列表。旧版审批模式、审批规则和自动合入开关在新版中不再生效。证据共享单独启用，并保留敏感内容过滤。

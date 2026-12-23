@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stillpluto/swarx/internal/protocol"
@@ -29,6 +30,24 @@ var defaultLP = fakeLookPath(map[string]string{
 	"claude-code-acp": "/opt/homebrew/bin/claude-code-acp",
 	"opencode":        "/opt/homebrew/bin/opencode",
 })
+
+func TestConcurrentProfileUpdates(t *testing.T) {
+	path := RepoConfigPath(t.TempDir())
+	var group sync.WaitGroup
+	for _, id := range []string{"one", "two", "three", "four", "five", "six"} {
+		group.Go(func() {
+			if err := SetProfile(path, Profile{ID: id, Agent: "opencode"}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	cfg, err := LoadFile(path)
+	testutil.NoError(t, err)
+	if len(cfg.Profiles) != 6 {
+		t.Fatalf("saved %d of 6 profiles", len(cfg.Profiles))
+	}
+}
 
 func TestDefaultSelfSynthesisAndAllDriverDiscovery(t *testing.T) {
 	globalPath := filepath.Join(t.TempDir(), "global", "profiles.yaml") // intentionally absent

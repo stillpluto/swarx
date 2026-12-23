@@ -29,9 +29,8 @@ func LeadToolNames() []string {
 }
 
 func (s *Server) registerLeadTools() {
-	registerTool(s, "swarm_list_profiles", "List authorized member presets and runtime ACP model choices for a workspace or task.",
+	registerTool(s, "swarm_list_profiles", "List authorized presets. For models, set include_models=true and optionally agent. Skip lookup for known IDs.",
 		func(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error) {
-			req.IncludeModels = true
 			req.TaskID = s.resolveMCPTaskID(req.TaskID)
 			if req.TaskID == "" {
 				if req.WorkspacePath == "" {
@@ -42,6 +41,14 @@ func (s *Server) registerLeadTools() {
 				}
 			}
 			return s.backend.ListProfiles(ctx, req)
+		})
+
+	registerTool(s, "swarm_set_profile", "Save or replace a reusable preset with user authorization. Omitted settings reset to defaults. Use swarm_spawn for one-off choices.",
+		func(ctx context.Context, req protocol.SetProfileRequest) (*protocol.ProfileView, error) {
+			if req.Scope == "repo" && req.WorkspacePath == "" {
+				req.WorkspacePath = s.cfg.DefaultWorkspacePath
+			}
+			return s.backend.SetProfile(ctx, req)
 		})
 
 	registerTool(s, "swarm_team", "Start a new two-member team with formal assignments. Defaults to separate, read-only reviews. Use fix only for authorized edits. Wait for results with swarm_wait.",

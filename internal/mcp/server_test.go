@@ -109,7 +109,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		t.Fatalf("expected ping response id=2 (proving initialized emitted nothing), got %+v", pingResp)
 	}
 
-	wantLead := []string{"swarm_board", "swarm_create", "swarm_list_profiles", "swarm_manage", "swarm_post", "swarm_spawn", "swarm_status", "swarm_team", "swarm_wait"}
+	wantLead := []string{"swarm_board", "swarm_create", "swarm_list_profiles", "swarm_manage", "swarm_post", "swarm_set_profile", "swarm_spawn", "swarm_status", "swarm_team", "swarm_wait"}
 	gotLead := listToolNames(t, h, 3)
 	if !slices.Equal(gotLead, wantLead) {
 		t.Fatalf("lead tools mismatch:\ngot:  %v\nwant: %v", gotLead, wantLead)
@@ -139,7 +139,10 @@ func TestLeadModeTools(t *testing.T) {
 	for i, tc := range []struct{ name, arguments, path, key, want string }{
 		{"swarm_create", `{"title":"x","goal":"y","isolated":true}`, "/v2/tasks", "isolated", "true"},
 		{"swarm_create", `{"title":"x","goal":"y","reuse_task_id":"t","reopen":true}`, "/v2/tasks", "reopen", "true"},
-		{"swarm_list_profiles", `{}`, "/v2/profiles", "include_models", "true"},
+		{"swarm_list_profiles", `{}`, "/v2/profiles", "include_models", "<nil>"},
+		{"swarm_list_profiles", `{"include_models":true}`, "/v2/profiles", "include_models", "true"},
+		{"swarm_list_profiles", `{"include_models":true,"agent":"opencode"}`, "/v2/profiles", "agent", "opencode"},
+		{"swarm_set_profile", `{"scope":"repo","id":"review","agent":"agy"}`, "/v2/profiles/set", "workspace_path", "/repo"},
 		{"swarm_spawn", `{"task_id":"t","profile_id":"self","name":"a","role":"general","initial_assignment":"review","brief":"check"}`, "/v2/tasks/t/workers", "initial_assignment", "review"},
 		{"swarm_status", `{"task_id":"t"}`, "/v2/tasks/t", "", ""},
 		{"swarm_board", `{"task_id":"t","seqs":[1,3]}`, "/v2/tasks/t/board", "", ""},

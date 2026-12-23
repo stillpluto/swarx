@@ -109,6 +109,17 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 	return h, err
 }
 
+func (w *worktreeManagerAdapter) ManagedWorktree(ctx context.Context, root string, h worktree.Handle, round int, apply bool) error {
+	m, err := w.managerFor(root)
+	if err != nil {
+		return err
+	}
+	if apply {
+		return m.RemoveManaged(ctx, h, round)
+	}
+	return m.CheckManaged(ctx, h, round)
+}
+
 func (w *worktreeManagerAdapter) Anchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle) (swarm.WorktreeAnchor, error) {
 	m, err := w.managerFor(repoRoot)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
@@ -151,7 +152,12 @@ func SaveFile(path string, cfg FileConfig) error {
 	return os.Rename(tmpName, path)
 }
 
+// Concurrent MCP calls can read the same old file even though each rename is atomic.
+var updateMu sync.Mutex
+
 func updateFile(path string, fn func(*FileConfig)) error {
+	updateMu.Lock()
+	defer updateMu.Unlock()
 	cfg, err := LoadFile(path)
 	if err != nil {
 		return err

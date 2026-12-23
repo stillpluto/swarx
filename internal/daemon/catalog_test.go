@@ -48,6 +48,12 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 	if _, err := cli.ListProfiles(ctx, list); err != nil || probes.Load() != 0 {
 		t.Fatalf("passive lookup launched ACP: %d (%v)", probes.Load(), err)
 	}
+	// Filter before probing, even on refresh.
+	filtered, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: repo, LeadAgent: "agy", Agent: "antigravity", Refresh: true, IncludeDetect: true})
+	if err != nil || probes.Load() != 0 || len(filtered.Catalogs) != 1 || filtered.Catalogs[0].Agent != "agy" ||
+		len(filtered.Candidates) != 1 || filtered.Candidates[0].Agent != "agy" {
+		t.Fatalf("unrelated driver probed or returned: %+v (%v), probes=%d", filtered, err, probes.Load())
+	}
 	list.IncludeModels = true
 	var wg sync.WaitGroup
 	for range 6 {
@@ -117,6 +123,10 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 	}
 	if _, err := cli.RetryWorker(ctx, task.Task.ID, w.Worker.ID, protocol.RetryWorkerRequest{}); !protocol.IsCode(err, protocol.ErrProfileNotAllowed) {
 		t.Fatalf("retry after narrowing: %v", err)
+	}
+	blocked, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{TaskID: task.Task.ID, Agent: "pi", IncludeModels: true})
+	if err != nil || len(blocked.Catalogs) != 0 || len(blocked.Profiles) != 0 {
+		t.Fatalf("driver filter bypassed project allowlist: %+v (%v)", blocked, err)
 	}
 	narrowed, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{TaskID: task.Task.ID, WorkspacePath: t.TempDir(), LeadAgent: "pi", IncludeModels: true})
 	if err != nil || len(narrowed.Catalogs) != 1 || len(narrowed.Catalogs[0].Models) != 1 || narrowed.Catalogs[0].Models[0].ID != "gpt-5.4-codex" {

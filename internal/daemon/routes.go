@@ -31,6 +31,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST "+protocol.PathProfilesAllow, userJSONHandler(s, http.StatusOK, false, s.coord.AllowProfiles))
 	mux.HandleFunc("POST "+protocol.PathProfilesValidate, userJSONHandler(s, http.StatusOK, true, s.coord.ValidateProfiles))
 
+	mux.HandleFunc("POST "+protocol.PathWorktrees, userJSONHandler(s, http.StatusOK, true, s.coord.Worktrees))
+
 	// Task evidence has no board or event-stream side effects.
 	mux.HandleFunc("POST "+protocol.PathContextIngest, s.userAPI(s.handleContextIngest))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/context", s.taskRoute(false, s.handleContext))

@@ -27,13 +27,15 @@ All five drivers (`agy`, `codex`, `claude`, `pi`, `opencode`) support synthesize
 
 | Operation | MCP | CLI |
 | --- | --- | --- |
-| Discover profiles and models | `swarm_list_profiles` with `task_id` or workspace and lead agent | `models` or `profiles list` with `--task` or `--workspace` and `--lead-agent` |
+| List presets | `swarm_list_profiles` with `task_id` or workspace and lead agent | `profiles list` with `--task` or `--workspace` and `--lead-agent` |
+| Discover models | Add `include_models=true` and optional `agent` | `models --agent DRIVER` or `profiles list --include-models` |
+| Save or replace an authorized preset | `swarm_set_profile` with `scope=repo` or `global`, `id`, `agent` and desired settings | `profiles set --scope repo --id NAME --agent DRIVER` |
 | Limit discovery | `task_allowlist` | `--allow` |
 | Limit a new task | `allowed_profiles` | `create --allow-profile` |
 | Use a named profile | `swarm_spawn` with `profile_id` | `spawn --profile` |
 | Make a one-time selection | `agent`, `model`, optional `thinking` | `--agent`, `--model`, optional `--thinking` |
 
-Project and task allowlists restrict both discovery and dispatch. A restricted preset with no explicit model grants use of its driver defaults. A pinned catalog choice requires the exact allowed model ID. For synthesized `self`, leave unspecified model and thinking settings at the driver's defaults. If the active model is required, obtain its exact ID from the host or `swarx current-model --lead-agent agy` or `--lead-agent codex`, or pass `--foreground-model current` in those supported clients. Never print environment secrets, credentials, or raw history.
+Use the same workspace for discovery and dispatch. Refresh explicitly requests fresh model choices. Project and task allowlists restrict both discovery and dispatch. A restricted preset with no explicit model grants use of its driver defaults. A pinned catalog choice requires the exact allowed model ID. For synthesized `self`, leave unspecified model and thinking settings at the driver's defaults. If the active model is required, obtain its exact ID from the host or `swarx current-model --lead-agent agy` or `--lead-agent codex`, or pass `--foreground-model current` in those supported clients. Never print environment secrets, credentials, or raw history.
 
 `swarm_team` takes a `goal`, `profile` for the first member (default `self`) and optional `reviewer` for the second. The CLI uses `swarx team --agent codex --profile PROFILE --reviewer PROFILE "goal"`, or any supported driver. Preview with `dry_run=true` or `--dry-run`. Preview checks local configuration and paths. Launch confirms model availability and authentication.
 

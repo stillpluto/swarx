@@ -50,9 +50,10 @@ type Coordinator struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	spawnMu             sync.Mutex // serialize workspace selection through worker registration
-	mergeMu             sync.Mutex // serialize fast-forwards with delivery changes
-	contextMu           sync.Mutex // serialize evidence mutations, independently of normal task operations
+	checkoutMu          sync.RWMutex // exclude explicit removal during task lifecycle changes
+	spawnMu             sync.Mutex   // serialize workspace selection through worker registration
+	mergeMu             sync.Mutex   // serialize fast-forwards with delivery changes
+	contextMu           sync.Mutex   // serialize evidence mutations, independently of normal task operations
 	mu                  sync.Mutex
 	closed              bool
 	runners             map[string]*workerRunner  // workerID -> active runner
@@ -180,6 +181,15 @@ func (c *Coordinator) ListProfiles(ctx context.Context, req protocol.ListProfile
 	resolved, workspacePath, err := c.resolveProfiles(ctx, req.WorkspacePath, req.TaskID, req.LeadAgent, req.TaskAllowlist)
 	if err != nil {
 		return protocol.ListProfilesResponse{}, err
+	}
+	// Filter before catalog discovery so unrelated drivers are never launched.
+	if req.Agent != "" {
+		agent := profile.NormalizeAgent(req.Agent)
+		resolved.Candidates = slices.DeleteFunc(resolved.Candidates, func(c protocol.DetectedCLI) bool { return c.Agent != agent })
+		if len(resolved.Candidates) == 0 {
+			return protocol.ListProfilesResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown driver %q", req.Agent)
+		}
+		resolved.Profiles = slices.DeleteFunc(resolved.Profiles, func(p protocol.ProfileView) bool { return p.Agent != agent })
 	}
 	resp := protocol.ListProfilesResponse{
 		Profiles: resolved.Profiles,
@@ -324,6 +334,8 @@ func (c *Coordinator) resolveProfiles(
 // --- Tasks ---
 
 func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (protocol.CreateTaskResponse, error) {
+	c.checkoutMu.RLock()
+	defer c.checkoutMu.RUnlock()
 	if strings.TrimSpace(req.WorkspacePath) == "" {
 		return protocol.CreateTaskResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path is required")
 	}
@@ -453,6 +465,8 @@ func (c *Coordinator) RenameTask(ctx context.Context, taskID, title string) (pro
 }
 
 func (c *Coordinator) ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (protocol.TaskSnapshot, error) {
+	c.checkoutMu.RLock()
+	defer c.checkoutMu.RUnlock()
 	updated, err := c.store.ReopenTask(ctx, taskID, req)
 	if err != nil {
 		return protocol.TaskSnapshot{}, err

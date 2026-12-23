@@ -58,15 +58,23 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 		taskID        string
 		leadAgent     string
 		allowlist     stringSliceFlag
+		agent         string
+		includeModels bool
 		includeDetect bool
 		refresh       bool
 	)
-	fs := a.newFlagSet("profiles list")
+	name := "profiles list"
+	if a.name == "models" {
+		name = "models"
+	}
+	fs := a.newFlagSet(name)
+	fs.StringVar(&agent, "agent", "", "Limit presets and discovery to one driver")
+	fs.BoolVar(&includeModels, "include-models", a.name == "models", "Include authorized runtime model choices")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to the task workspace, or cwd without a task)")
 	fs.StringVar(&taskID, "task", "", "Task ID (defaults to the current task context)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
 	fs.Var(&allowlist, "allow", "Task-level allowlist profile IDs (repeatable or comma-separated)")
-	fs.BoolVar(&refresh, "refresh", false, "Force authorized drivers to refresh their model choices")
+	fs.BoolVar(&refresh, "refresh", false, "Refresh authorized model choices (implies --include-models)")
 	fs.BoolVar(&includeDetect, "detect", false, "Include detected drivers and their authorization status")
 
 	if code, ok := a.parseFlags(fs, args); !ok {
@@ -86,7 +94,8 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 		LeadAgent:     leadAgent,
 		TaskAllowlist: allowlist,
 		IncludeDetect: includeDetect,
-		IncludeModels: true,
+		Agent:         agent,
+		IncludeModels: includeModels,
 		Refresh:       refresh,
 	})
 	return a.result(resp, err, func(w io.Writer) {

@@ -16,6 +16,31 @@ import (
 	"github.com/stillpluto/swarx/tests/fakeacp"
 )
 
+func TestE2ELeadProfileSetup(t *testing.T) {
+	rig := newE2ERig(t, e2eRigOptions{})
+	lead := rig.newLeadMCP()
+	defer lead.close()
+	args := map[string]any{"id": "review", "agent": "codex", "model": "gpt-5.4-codex"}
+	lead.expectToolError("swarm_set_profile", args, "scope")
+	args["scope"] = "repo"
+	saved := callMCP[protocol.ProfileView](lead, "swarm_set_profile", args)
+	if saved.ID != "review" || saved.Source != "repo" {
+		t.Fatalf("wrong saved preset: %+v", saved)
+	}
+	args["thinking"] = "medium"
+	lead.callTool("swarm_set_profile", args, nil)
+	list := callMCP[protocol.ListProfilesResponse](lead, "swarm_list_profiles", map[string]any{"agent": "codex"})
+	if len(list.Catalogs) != 0 || len(list.Profiles) != 1 || list.Profiles[0].Thinking != "medium" {
+		t.Fatalf("expected only updated preset, got %+v", list)
+	}
+	taskID := rig.createTask(lead, "Review", "Use the saved preset", nil)
+	reader := lead.spawn(taskID, e2eAssignment{name: "reader", profile: saved.ID, role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Read only"})
+	rig.waitForIdle(t.Context(), taskID, "named preset", reader.Worker.ID)
+	if reader.Worker.ProfileID != saved.ID || reader.Worker.Driver != saved.Agent {
+		t.Fatalf("wrong worker selection: %+v", reader.Worker)
+	}
+}
+
 func TestE2EAssignmentRouting(t *testing.T) {
 	type delivery struct{ name, prompt string }
 	deliveries := make(chan delivery, 20)
@@ -39,7 +64,7 @@ func TestE2EAssignmentRouting(t *testing.T) {
 	for _, check := range []struct {
 		got, want []string
 	}{
-		{lead.listTools(), []string{"swarm_team", "swarm_list_profiles", "swarm_create", "swarm_spawn", "swarm_status", "swarm_board", "swarm_post", "swarm_wait", "swarm_manage"}},
+		{lead.listTools(), []string{"swarm_team", "swarm_list_profiles", "swarm_set_profile", "swarm_create", "swarm_spawn", "swarm_status", "swarm_board", "swarm_post", "swarm_wait", "swarm_manage"}},
 		{aliceMCP.listTools(), []string{"worker_post", "worker_submit", "worker_verdict", "worker_ask_lead", "worker_read_board", "worker_diff"}},
 	} {
 		slices.Sort(check.got)

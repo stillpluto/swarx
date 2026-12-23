@@ -134,6 +134,8 @@ func recheckAdvice(t protocol.Task, deliveries []protocol.Delivery, old, last *p
 }
 
 func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
+	c.checkoutMu.RLock()
+	defer c.checkoutMu.RUnlock()
 	t, ws, err := c.loadTaskWorkspace(ctx, id)
 	if err != nil || t.Status == protocol.TaskCompleted {
 		return t, err
@@ -184,6 +186,8 @@ func deliveryHandle(d protocol.Delivery) WorktreeHandle {
 }
 
 func (c *Coordinator) CancelTask(ctx context.Context, id string, req protocol.CancelTaskRequest) (protocol.Task, error) {
+	c.checkoutMu.RLock()
+	defer c.checkoutMu.RUnlock()
 	post, workers, err := c.store.CancelTask(ctx, id, req.Reason)
 	if err != nil {
 		return protocol.Task{}, err
@@ -208,6 +212,8 @@ func (c *Coordinator) finishTask(ctx context.Context, id string, workers []proto
 }
 
 func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
+	c.checkoutMu.RLock()
+	defer c.checkoutMu.RUnlock()
 	var out protocol.MergeResponse
 	if !req.UserAuthorized {
 		return out, protocol.NewError(protocol.ErrMergeNotAuthorized, "confirm explicit user authorization for this target and version")

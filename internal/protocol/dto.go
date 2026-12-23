@@ -13,6 +13,7 @@ const (
 	PathProfilesAllow    = "/v2/profiles/allow"
 	PathProfilesValidate = "/v2/profiles/validate"
 	PathTasks            = "/v2/tasks"
+	PathWorktrees        = "/v2/worktrees"
 	PathEvents           = "/v2/events"
 )
 
@@ -37,13 +38,14 @@ type HealthResponse struct {
 
 // ListProfilesRequest filters authorized profiles for a repo/task context.
 type ListProfilesRequest struct {
+	Agent         string   `json:"agent,omitempty" mcp:"Limit presets and discovery to this driver." enum:"agy,codex,claude,opencode,pi"`
 	WorkspacePath string   `json:"workspace_path,omitempty" mcp:"Project root directory path."`
 	TaskID        string   `json:"task_id,omitempty" mcp:"Optional task ID to apply task-level profile allowlist."`
 	LeadAgent     string   `json:"lead_agent,omitempty" mcp:"Foreground client identifier (agy, codex, claude, pi, or opencode) to include synthesized self."`
 	TaskAllowlist []string `json:"task_allowlist,omitempty" mcp:"Optional profile ID allowlist filter."`
 	IncludeDetect bool     `json:"include_detect,omitempty" mcp:"Include locally installed CLI candidates."`
-	Refresh       bool     `json:"refresh,omitempty" mcp:"Re-query authorized drivers for model choices."`
-	IncludeModels bool     `json:"include_models,omitempty"`
+	Refresh       bool     `json:"refresh,omitempty" mcp:"Refresh model choices, implies include_models."`
+	IncludeModels bool     `json:"include_models,omitempty" mcp:"Include authorized model choices. Defaults to false."`
 }
 
 // ListProfilesResponse returns authorized profiles and detected local CLIs.
@@ -73,14 +75,14 @@ type CatalogChoice struct {
 
 // SetProfileRequest adds or updates a profile in global or repo profiles.yaml.
 type SetProfileRequest struct {
-	Scope         string `json:"scope,omitempty"` // "global" (default) or "repo"
-	WorkspacePath string `json:"workspace_path,omitempty"`
-	ID            string `json:"id"`
-	Agent         string `json:"agent"`
-	Model         string `json:"model,omitempty"`
-	Thinking      string `json:"thinking,omitempty"`
-	BestFor       string `json:"best_for,omitempty"`
-	Fallback      string `json:"fallback,omitempty"`
+	Scope         string `json:"scope,omitempty" mcp:"Where to save this preset." enum:"repo,global" required:"nonblank"`
+	WorkspacePath string `json:"workspace_path,omitempty" mcp:"For repo scope, defaults to the MCP workspace."`
+	ID            string `json:"id" mcp:"Profile ID to use with profile_id." required:"nonblank"`
+	Agent         string `json:"agent" mcp:"Worker driver." enum:"agy,codex,claude,opencode,pi" required:"nonblank"`
+	Model         string `json:"model,omitempty" mcp:"Exact model ID or omit for driver default."`
+	Thinking      string `json:"thinking,omitempty" mcp:"Thinking level."`
+	BestFor       string `json:"best_for,omitempty" mcp:"Recommended use."`
+	Fallback      string `json:"fallback,omitempty" mcp:"Fallback profile ID."`
 }
 
 // AllowProfilesRequest updates repo-level allow_profiles narrowing.
