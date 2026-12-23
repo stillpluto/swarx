@@ -237,7 +237,12 @@ func (s *Store) VisibleBoard(ctx context.Context, taskID string, q BoardQuery) (
 		args = append(args, q.Viewer, q.Viewer)
 	}
 	if q.AddressedTo != "" {
-		query += ` AND author_id!=? AND EXISTS (SELECT 1 FROM json_each(recipients_json) WHERE value IN (?, 'all'))`
+		// A failed turn may never have advanced its cursor. Keep retired
+		// instructions on the board without replaying them as new work.
+		query += ` AND author_id!=? AND EXISTS (SELECT 1 FROM json_each(recipients_json) WHERE value IN (?, 'all'))
+			AND (kind NOT IN ('assignment','revision') OR NOT EXISTS (
+				SELECT 1 FROM assignments a WHERE a.task_id=board_posts.task_id AND a.status='discard'
+				AND a.seq=CASE board_posts.kind WHEN 'assignment' THEN board_posts.seq ELSE json_extract(board_posts.metadata_json,'$.assignment_seq') END))`
 		args = append(args, q.AddressedTo, q.AddressedTo)
 	}
 	if len(q.Seqs) != 0 {
@@ -350,7 +355,14 @@ func scanAssignment(sc scanner) (protocol.Assignment, error) {
 
 const deliveryColumns = `task_id, seq, round, assignment_seq, assignment_type, author_id, author_name, verifier_id, verifier_name,
 	worktree_scope, worktree_path, branch_name, version_kind, version_ref, summary, status, verdict_seq, verdict_by, verdict_note, verified_ref, created_at, updated_at`
-const deliverySelect = "SELECT " + deliveryColumns + " FROM deliveries"
+
+// The warning records a fact at submission time. Never inspect the live
+// checkout when reading a delivery, including after a restart.
+const deliverySelect = "SELECT " + deliveryColumns + `,
+	CASE WHEN version_kind='tree' AND worktree_scope='shared' THEN COALESCE((
+		SELECT json_extract(p.metadata_json,'$.workspace_warning') FROM board_posts p
+		WHERE p.task_id=deliveries.task_id AND p.seq=deliveries.seq
+	),'') ELSE '' END FROM deliveries`
 
 func insertDeliveryTx(ctx context.Context, conn *sql.Conn, d protocol.Delivery) error {
 	_, err := conn.ExecContext(ctx,
@@ -389,7 +401,7 @@ func scanDelivery(sc scanner) (protocol.Delivery, error) {
 	if err := sc.Scan(
 		&d.TaskID, &d.Seq, &d.Round, &d.AssignmentSeq, &d.AssignmentType, &d.AuthorID, &d.AuthorName, &d.VerifierID, &d.VerifierName,
 		&d.WorktreeScope, &d.WorktreePath, &d.BranchName, &d.VersionKind, &d.VersionRef, &d.Summary, &d.Status,
-		&d.VerdictSeq, &d.VerdictBy, &d.VerdictNote, &d.VerifiedRef, &createdRaw, &updatedRaw,
+		&d.VerdictSeq, &d.VerdictBy, &d.VerdictNote, &d.VerifiedRef, &createdRaw, &updatedRaw, &d.WorkspaceWarning,
 	); err != nil {
 		return protocol.Delivery{}, err
 	}

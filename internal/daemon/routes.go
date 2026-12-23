@@ -42,6 +42,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("GET "+protocol.PathTasks, s.userAPI(s.handleListTasks))
 	mux.HandleFunc("POST "+protocol.PathTasks, userJSONHandler(s, http.StatusCreated, false, s.coord.CreateTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/wait", userJSONHandler(s, http.StatusOK, false, s.handleWaitMany))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/status", userJSONHandler(s, http.StatusOK, false, s.handleOverview))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, s.handleGetTask))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/debug/worker-usage", s.taskRoute(false, s.handleWorkerUsage))
 	mux.HandleFunc("PATCH "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, s.handleRenameTask))
@@ -155,6 +156,12 @@ func (s *Server) handleRenameTask(w http.ResponseWriter, r *http.Request, taskID
 	}
 	writeJSON(w, http.StatusOK, task)
 	return nil
+}
+
+func (s *Server) handleOverview(ctx context.Context, req protocol.OverviewRequest) (protocol.OverviewResponse, error) {
+	ctx, cancel := s.withShutdownCancel(ctx)
+	defer cancel()
+	return s.coord.Overview(ctx, req)
 }
 
 func (s *Server) handleWaitMany(ctx context.Context, req protocol.WaitManyRequest) (protocol.WaitManyResponse, error) {

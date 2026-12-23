@@ -154,6 +154,7 @@ func TestLeadModeTools(t *testing.T) {
 		{"swarm_manage", `{"task_id":"t","worker_id":"a","action":"switch_profile","profile_id":"b"}`, "/v2/tasks/t/workers/a/switch-profile", "profile_id", "b"},
 		{"swarm_manage", `{"task_id":"t","action":"accept","delivery_seq":2,"summary":"checked"}`, "/v2/tasks/t/verdict", "result", "pass"},
 		{"swarm_manage", `{"task_id":"t","action":"discard","assignment_seq":1,"summary":"draft only"}`, "/v2/tasks/t/verdict", "assignment_seq", "1"},
+		{"swarm_manage", `{"task_id":"t","action":"discard","assignment_seq":3,"replacement_seq":11,"summary":"review replaced"}`, "/v2/tasks/t/verdict", "replacement_seq", "11"},
 		{"swarm_manage", `{"task_id":"t","action":"discard","delivery_seqs":[2,3],"summary":"not selected"}`, "/v2/tasks/t/verdict", "result", "discard"},
 		{"swarm_manage", `{"task_id":"t","action":"merge","worker_id":"w","target_branch":"main","expected_sha":"abc","user_authorized":true}`, "/v2/tasks/t/merge", "user_authorized", "true"},
 		{"swarm_manage", `{"task_id":"t","action":"complete","summary":"done"}`, "/v2/tasks/t/complete", "summary", "done"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/daemon"
@@ -106,12 +107,26 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		}
 	})
 
+	var toolsListed func() error
+	if path := os.Getenv(protocol.EnvWorkerToolsReady); mode == mcp.ModeWorker && path != "" {
+		// The ACP launcher removes its private directory before prompting.
+		// Further tools/list requests on this binding need no acknowledgement.
+		toolsListed = sync.OnceValue(func() error {
+			err := os.Mkdir(path, 0700)
+			// A later relaunch by the client may outlive the startup check.
+			if os.IsNotExist(err) || os.IsExist(err) {
+				return nil
+			}
+			return err
+		})
+	}
 	srv, err := mcp.NewServer(cli, mcp.Config{
 		Mode: mode,
 
 		TaskID:               taskID,
 		WorkerID:             workerID,
 		WorkerToken:          token,
+		OnToolsListed:        toolsListed,
 		ContextEnabled:       mode == mcp.ModeWorker && os.Getenv(protocol.EnvContextEnabled) == "1",
 		DefaultWorkspacePath: workspace,
 		DefaultLeadAgent:     leadAgent,

@@ -151,6 +151,33 @@ func TestWorkerActivityIsolationChunkFoldingAndThrottle(t *testing.T) {
 	}
 }
 
+func TestMonitorOnlyPingsForUnreportedIdleWork(t *testing.T) {
+	ctx := t.Context()
+	c, repo, _ := newTestCoordinator(t, nil, nil, -1)
+	c.cfg.MonitorInterval = time.Nanosecond
+	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Lead reviewing", LeadAgent: "agy"}).Task.ID
+	w := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "qa", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
+	d := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: w.Worker.ID, Summary: "ready"})
+	c.checkIdleTasks()
+	if snap := mustGetTaskSnapshot(t, ctx, c, id); snap.LatestBoardSeq != d.Post.Seq {
+		t.Fatal("waiting for lead caused a silence ping")
+	}
+	next := postHandoffAssignment(t, c, w.Worker, protocol.AssignmentReview, "followup")
+	c.checkIdleTasks()
+	c.checkIdleTasks()
+	board, err := c.ReadBoard(ctx, id, "", next.Seq, 0, nil)
+	testutil.NoError(t, err)
+	if len(board.Posts) != 1 || board.Posts[0].MetaInt64("assignment_seq") != next.Seq || board.Posts[0].Kind != protocol.PostMonitorPing {
+		t.Fatalf("expected one specific reminder: %+v", board.Posts)
+	}
+	finished := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: w.Worker.ID, AssignmentSeq: next.Seq, Summary: "now finished"})
+	ev, err := c.Wait(ctx, id, &next.Seq, time.Second)
+	testutil.NoError(t, err)
+	if ev.Seq != finished.Post.Seq {
+		t.Fatal("stale stall reminder masked the new report")
+	}
+}
+
 func TestMonitorTargetsPendingVerifierWhileWriterBusy(t *testing.T) {
 	ctx := t.Context()
 	c, repo, _ := newTestCoordinator(t, nil, nil, -1)

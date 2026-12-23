@@ -164,7 +164,7 @@ func TestACPFiveDriverParityForSelfAndDirectModels(t *testing.T) {
 					probes.Add(1)
 				}
 				return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
-					Dialect: trial.dialect, OpenCodeMode: spec.Mode,
+					Dialect: trial.dialect, OpenCodeMode: spec.Mode, OnNewSession: acknowledgeWorkerTools,
 					OnTurn: func(_ context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
 						turns <- turn.Config["model"]
 						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil

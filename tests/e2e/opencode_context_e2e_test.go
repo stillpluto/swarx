@@ -49,6 +49,24 @@ func runOpenCodeFixture(t *testing.T, dir string) {
 	}
 	turn := make(chan *fakeacp.TurnContext)
 	release := make(chan struct{})
+	open := make(chan sdk.NewSessionRequest)
+	listed := make(chan struct{})
+	cfg.OnNewSession = func(ctx context.Context, req sdk.NewSessionRequest) error {
+		if len(req.McpServers) == 0 {
+			return nil // Catalog probe.
+		}
+		select {
+		case open <- req:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		select {
+		case <-listed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	cfg.OnTurn = func(ctx context.Context, tc *fakeacp.TurnContext) (sdk.PromptResponse, error) {
 		select {
 		case turn <- tc:
@@ -64,17 +82,17 @@ func runOpenCodeFixture(t *testing.T, dir string) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- fakeacp.ServeStdio(t.Context(), os.Stdin, os.Stdout, cfg) }()
-	var tc *fakeacp.TurnContext
+	var req sdk.NewSessionRequest
 	select {
 	case err := <-done:
 		testutil.NoError(t, err)
 		return // Catalog probe.
-	case tc = <-turn:
+	case req = <-open:
 	}
-	if len(tc.MCPServers) != 1 || tc.MCPServers[0].Stdio == nil {
+	if len(req.McpServers) != 1 || req.McpServers[0].Stdio == nil {
 		t.Fatal("missing worker stdio service")
 	}
-	server := tc.MCPServers[0].Stdio
+	server := req.McpServers[0].Stdio
 	cmdArgs := server.Args
 	taskFlag := slices.Index(cmdArgs, "--task")
 	if taskFlag < 0 || taskFlag+1 >= len(cmdArgs) {
@@ -83,13 +101,23 @@ func runOpenCodeFixture(t *testing.T, dir string) {
 	taskID := cmdArgs[taskFlag+1]
 	mcp := startMCPSession(t, func(ctx context.Context, in io.Reader, out io.Writer) error {
 		cmd := exec.CommandContext(ctx, server.Command, cmdArgs...)
-		cmd.Dir, cmd.Stdin, cmd.Stdout = tc.Cwd, in, out
+		cmd.Dir, cmd.Stdin, cmd.Stdout = req.Cwd, in, out
 		cmd.Env = os.Environ()
 		for _, v := range server.Env {
 			cmd.Env = append(cmd.Env, v.Name+"="+v.Value)
 		}
 		return cmd.Run()
 	})
+	if !slices.Contains(mcp.listTools(), "worker_submit") {
+		t.Fatal("worker cannot submit via the injected MCP service")
+	}
+	close(listed)
+	var tc *fakeacp.TurnContext
+	select {
+	case err := <-done:
+		t.Fatalf("worker session ended before first prompt: %v", err)
+	case tc = <-turn:
+	}
 	report := openCodeRead{PID: os.Getpid(), Cwd: tc.Cwd, Server: server.Name, Prompt: tc.PromptText, Model: tc.Config["model"], Mode: tc.Config["mode"], Tools: mcp.listTools()}
 	waitForRelease := func(phase string) {
 		path := filepath.Join(dir, taskID+"-"+phase)

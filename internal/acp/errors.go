@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
 	sdk "github.com/coder/acp-go-sdk"
 
@@ -18,6 +19,7 @@ import (
 var quotaIndicators = []string{
 	"quota_exhausted",
 	"quota exceeded",
+	"individual quota reached",
 	"exceeded your current quota",
 	"insufficient_quota",
 	"rate_limit",
@@ -31,6 +33,40 @@ var quotaIndicators = []string{
 	"out of quota",
 	"http 429",
 	"status 429",
+}
+
+// Antigravity can return an ordinary end_turn with only its quota banner,
+// sometimes repeated across chunks. Never classify arbitrary assistant prose.
+func antigravityQuota(text string) error {
+	const banner = "Individual quota reached. Please upgrade your subscription to increase your limits."
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "⚠") {
+		return nil
+	}
+	var reset time.Duration
+	for notice := range strings.SplitSeq(strings.TrimPrefix(text, "⚠"), "⚠") {
+		notice = strings.TrimSpace(strings.TrimPrefix(notice, "\ufe0f"))
+		tail, ok := strings.CutPrefix(notice, banner)
+		if !ok {
+			return nil
+		}
+		if tail = strings.TrimSpace(tail); tail != "" {
+			duration, ok := strings.CutPrefix(tail, "Resets in ")
+			if !ok {
+				return nil
+			}
+			d, err := time.ParseDuration(strings.ReplaceAll(strings.TrimSuffix(duration, "."), " ", ""))
+			if err != nil || d < 0 {
+				return nil
+			}
+			reset = d
+		}
+	}
+	msg := "provider quota exhausted"
+	if reset > 0 {
+		msg += " until " + time.Now().UTC().Add(reset).Format(time.RFC3339)
+	}
+	return protocol.NewError(protocol.ErrQuotaExhausted, msg).WithRetryable(true)
 }
 
 // ClassifyError maps an underlying ACP JSON-RPC, process, or transport error

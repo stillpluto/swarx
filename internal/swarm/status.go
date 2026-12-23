@@ -11,31 +11,11 @@ import (
 // GetTaskSnapshot never blocks on a worker, invokes Git, or consumes a
 // notification. CLI, MCP and the local viewer render this same state.
 func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.TaskSnapshot, error) {
-	var s protocol.TaskSnapshot
-	var err error
-	s.Task, s.Workspace, err = c.loadTaskWorkspace(ctx, id)
+	s, err := c.taskState(ctx, id)
 	if err != nil {
 		return s, err
 	}
-	if s.Workers, err = c.store.ListWorkers(ctx, id); err != nil {
-		return s, err
-	}
 	if s.MemberCursors, err = c.store.ListMemberCursors(ctx, id); err != nil {
-		return s, err
-	}
-	if s.Assignments, err = c.store.ListAssignments(ctx, id, s.Task.Round); err != nil {
-		return s, err
-	}
-	if s.Deliveries, err = c.store.ListDeliveries(ctx, id, s.Task.Round); err != nil {
-		return s, err
-	}
-	if s.PendingClarifications, err = c.store.PendingQuestions(ctx, id, s.Task.Round); err != nil {
-		return s, err
-	}
-	if s.WaitingMerge, err = c.store.ListWaitingMerges(ctx, id); err != nil {
-		return s, err
-	}
-	if s.LatestBoardSeq, err = c.store.LatestBoardSeq(ctx, id); err != nil {
 		return s, err
 	}
 	if s.UnreadLeadCount, err = c.store.UnreadLeadCount(ctx, s.Task); err != nil {
@@ -44,7 +24,6 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 	s.RecentActivities = c.listRecentActivities(id)
 	roster := indexWorkers(s.Workers)
 	reviewers := pendingReviewers(s.Assignments, s.Deliveries)
-	s.Verification = verificationStatus(s.Task, s.Assignments, reviewers)
 	cursors := map[string]protocol.MemberCursor{}
 	for _, cur := range s.MemberCursors {
 		cursors[cur.MemberID] = cur
@@ -80,6 +59,38 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 		}
 		s.WorkerStates = append(s.WorkerStates, state)
 	}
+	return s, nil
+}
+
+// Both status views use the same recorded checks and next action. Skip
+// activity history, member cursors and unread counts for batch summaries.
+func (c *Coordinator) taskState(ctx context.Context, id string) (protocol.TaskSnapshot, error) {
+	var s protocol.TaskSnapshot
+	var err error
+	if s.LatestBoardSeq, err = c.store.LatestBoardSeq(ctx, id); err != nil {
+		return s, err
+	}
+	s.Task, s.Workspace, err = c.loadTaskWorkspace(ctx, id)
+	if err != nil {
+		return s, err
+	}
+	if s.Workers, err = c.store.ListWorkers(ctx, id); err != nil {
+		return s, err
+	}
+	if s.Assignments, err = c.store.ListAssignments(ctx, id, s.Task.Round); err != nil {
+		return s, err
+	}
+	if s.Deliveries, err = c.store.ListDeliveries(ctx, id, s.Task.Round); err != nil {
+		return s, err
+	}
+	if s.PendingClarifications, err = c.store.PendingQuestions(ctx, id, s.Task.Round); err != nil {
+		return s, err
+	}
+	if s.WaitingMerge, err = c.store.ListWaitingMerges(ctx, id); err != nil {
+		return s, err
+	}
+	reviewers := pendingReviewers(s.Assignments, s.Deliveries)
+	s.Verification = verificationStatus(s.Task, s.Assignments, reviewers)
 	switch {
 	case len(s.WaitingMerge) > 0:
 		s.NextAction = fmt.Sprintf("Resolve the paused merge for @%s: %s. The branch is preserved.", s.WaitingMerge[0].WorkerName, s.WaitingMerge[0].Reason)
@@ -100,6 +111,7 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 			if reason != "" {
 				s.Verification = "mixed"
 			}
+			s.ReadyToComplete = reason == ""
 			s.NextAction = cmp.Or(reason, "Review the results and complete the task if the goal is met.")
 		}
 	}

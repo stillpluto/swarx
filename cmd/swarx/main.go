@@ -141,7 +141,7 @@ var commands = []struct {
 	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},
 	{"wait", "Wait for actionable events or a heartbeat on one or more tasks", (*invocation).cmdWait},
 	{"post", "Post progress, assign work or reply to a clarification", (*invocation).cmdPost},
-	{"status", "Show task snapshot (or list tasks when --task is omitted)", (*invocation).cmdStatus},
+	{"status", "Show a task, a multi-task overview or the task list", (*invocation).cmdStatus},
 	{"board", "Show task message board posts", (*invocation).cmdBoard},
 	{"diff", "Show worktree branch or workspace diffs", (*invocation).cmdDiff},
 	{"worktrees", "List worktrees or preview and apply safe cleanup (list | cleanup)", (*invocation).cmdWorktrees},

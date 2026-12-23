@@ -81,6 +81,12 @@ The equivalent MCP operation is `swarm_manage(action=merge, worker_id=..., expec
 
 ## Monitoring and recovery
 
+For parallel work start with `swarm_status({"task_ids":["a","b"]})` or `swarx --json status --task a,b`. Each task shows active or blocked members, their activity age and outstanding numbers, the next action, and up to five recent actionable updates. An `earlier` flag means the initial view omitted older notices. Start at zero for a full replay of currently actionable notices in this round.
+
+Pass the returned `next` object as `since_seqs`. For example, `swarm_status({"since_seqs":{"a":12,"b":31},"timeout_seconds":60})` waits for a board change or a change that needs attention. The CLI equivalent is `swarx --json status --since-seqs '{"a":12,"b":31}' --timeout 60`. Use the updated map each time. If any task has `more`, read the next page immediately. Closed tasks drop out of `next`. On timeout check active members and keep waiting if needed. This view leaves the separate `swarm_wait` queue intact. Use one workflow to avoid seeing the same updates twice.
+
+On failure check `error_code`, `retryable` when known, and the diagnostic. A quota reset estimate comes from the driver. Wait for reset or switch to an authorized profile. When replacing an independent reviewer, check the new report, stop the old reviewer if active, then retire its unsubmitted assignment with `swarm_manage(action=discard, assignment_seq=3, replacement_seq=11, summary="Covered by the new review")` or `swarx verdict --task ID --result discard --assignment-seq 3 --replacement-seq 11 --summary "Covered by the new review"`. The replacement number is a delivery. Its verdict stays unchanged. Omit the replacement only when withdrawing a review that is no longer needed.
+
 For concurrent tasks, call `swarm_wait` with `{"task_ids":["a","b"],"timeout_seconds":60}` or run `swarx --json wait --task a --task b`. One call waits for any listed task. A submission carries both its delivery number (`seq`) and the original `assignment_seq` for revisions. It returns one compact event per ready task in input order, or `events: []` on timeout. Only returned events advance their task cursors. Wait again for queued successors. Fetch a full post only when needed with `swarm_board` using its `task_id` and `seqs: [seq]`.
 
 Use `task_id` alone for one event summary or timeout heartbeat. MCP `swarm_wait` (single task) and `swarm_status` support `detail=true` for full results. Submission and verdict receipts identify posts by number without repeating evidence. Only single-task waits support `since_seq` for replay without advancing the cursor. Read-only `swarm_status` returns assignments, deliveries, pending clarifications, merge pauses and the suggested next action. Use `swarm_board` with `seqs` to inspect original posts. Status and board reads do not advance the wait cursor.
@@ -97,6 +103,8 @@ Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member op
 
 ## Integration verification
 
+When `workspace_warning` reports a snapshot matching HEAD, check the assigned checkout and captured tree before accepting claimed edits. Request a revision in that checkout if necessary. A no-change result is valid when the requested state already exists. When the worker has newer unfinished work, intentionally replacing an older delivery requires its `previous_delivery_seq`.
+
 A shared Git delivery refers to the tree of the entire current directory, including staged, unstaged and unignored files. Keep test artifacts in the verifier's designated directory outside the checkout. Ignored untracked files and uncommitted changes inside submodules are outside the tree contract. Non-Git folders provide manual or test conclusions without automatic version checks.
 
 To check several deliveries together, send a verifier a review assignment with their delivery numbers in `covered_submits`. For a shared checkout, choose a shared verifier to check the tree at dispatch. For an isolated branch, group only that worker's deliveries and include the latest submission. The latest tree or clean commit must still match. Resubmit earlier work at the final version if switching from tree to commit. In a private round, use the original paired verifier or have the author resubmit earlier assignments at the final version.
@@ -107,6 +115,6 @@ Test every covered requirement at the review post's `worktree_path` and `ref_sha
 
 On new tasks (`task.lead_completion=true`), collect unpaired submissions and close with `swarm_manage(action=complete, summary=...)` or `swarx complete --task ID --summary "result"`. Check `verification` separately. Unreviewed deliveries close as `unverified`. Completion never grants merge permission. Record optional checks with `action=accept` or `swarx verdict --task ID --delivery-seq NUMBER --result pass --summary "evidence"`.
 
-Older tasks keep their original verdict requirements across restarts and new rounds. Paired and combined reviews must finish. Resolve missing submissions, rework, questions, merge pauses and verification conflicts. Discard only rejected candidates. At least one result must remain, including an implementation if one was assigned.
+Older tasks keep their original verdict requirements across restarts and new rounds. Paired and combined reviews must finish. Resolve missing submissions, rework, questions, merge pauses and verification conflicts. At least one result must remain, including an implementation if one was assigned. `ready_to_complete` indicates that recorded work allows a completion attempt. Completion still checks accepted versions on disk.
 
 Only if the user explicitly ends unfinished work, run `swarx cancel --task ID --reason "reason"`. Cancellation stops workers and preserves the worktrees and verdicts. Report the task as cancelled. It cannot be completed, reopened or merged. MCP does not offer cancellation.

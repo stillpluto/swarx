@@ -36,6 +36,7 @@ type Backend interface {
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
 	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
+	Overview(ctx context.Context, req protocol.OverviewRequest) (*protocol.OverviewResponse, error)
 	SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error)
 	WaitMany(ctx context.Context, req protocol.WaitManyRequest) (*protocol.WaitManyResponse, error)
 	Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error)
@@ -64,6 +65,7 @@ type Config struct {
 	WorkerID             string
 	WorkerToken          string
 	ContextEnabled       bool
+	OnToolsListed        func() error
 	DefaultWorkspacePath string
 	DefaultLeadAgent     string
 	ServerName           string
@@ -320,6 +322,11 @@ func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
 		return okResponse(req.ID, map[string]any{}), true
 
 	case "tools/list":
+		if s.cfg.OnToolsListed != nil {
+			if err := s.cfg.OnToolsListed(); err != nil {
+				return errorResponse(req.ID, CodeInternalError, "cannot acknowledge worker tool discovery", nil), true
+			}
+		}
 		return okResponse(req.ID, ToolsListResult{Tools: s.Tools()}), true
 
 	case "tools/call":

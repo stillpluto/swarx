@@ -57,8 +57,9 @@ type Config struct {
 	PermissionCommand     string   `json:"permission_command,omitempty"`
 	PermissionCommandArgs []string `json:"permission_command_args,omitempty"`
 
-	OnTurn  func(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) `json:"-"`
-	OnSteer func(ctx context.Context, params sdk.PromptRequest) (string, error)    `json:"-"`
+	OnNewSession func(ctx context.Context, params sdk.NewSessionRequest) error          `json:"-"`
+	OnTurn       func(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) `json:"-"`
+	OnSteer      func(ctx context.Context, params sdk.PromptRequest) (string, error)    `json:"-"`
 }
 
 // TurnContext gives custom OnTurn handlers access to active session state
@@ -381,7 +382,12 @@ func (s *Server) Logout(_ context.Context, _ sdk.LogoutRequest) (sdk.LogoutRespo
 	return sdk.LogoutResponse{}, nil
 }
 
-func (s *Server) NewSession(_ context.Context, params sdk.NewSessionRequest) (sdk.NewSessionResponse, error) {
+func (s *Server) NewSession(ctx context.Context, params sdk.NewSessionRequest) (sdk.NewSessionResponse, error) {
+	if s.cfg.OnNewSession != nil {
+		if err := s.cfg.OnNewSession(ctx, params); err != nil {
+			return sdk.NewSessionResponse{}, err
+		}
+	}
 	rec := s.store.create(params.Cwd, s.defaultConfigValues(), extractMCPNames(params.McpServers))
 	s.mcpServers.Store(sdk.SessionId(rec.ID), slices.Clone(params.McpServers))
 	return sdk.NewSessionResponse{

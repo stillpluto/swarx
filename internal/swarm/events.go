@@ -18,13 +18,13 @@ const (
 )
 
 type streamSubscriber struct {
-	kind    protocol.StreamEventType // empty receives all stream events
-	taskIDs []string                 // empty subscribes to all tasks
+	kinds   []protocol.StreamEventType // empty receives all stream events
+	taskIDs []string                   // empty subscribes to all tasks
 	ch      chan protocol.StreamEvent
 }
 
 func (s *streamSubscriber) matches(id string, kind protocol.StreamEventType) bool {
-	return (s.kind == "" || s.kind == kind) && (len(s.taskIDs) == 0 || slices.Contains(s.taskIDs, id))
+	return (len(s.kinds) == 0 || slices.Contains(s.kinds, kind)) && (len(s.taskIDs) == 0 || slices.Contains(s.taskIDs, id))
 }
 
 // EventBus fans out real-time SSE StreamEvents (with Last-Event-ID replay) and
@@ -106,14 +106,14 @@ func (b *EventBus) Subscribe(taskID string, lastEventID string, bufSize int) (ch
 	if taskID != "" {
 		ids = []string{taskID}
 	}
-	return b.subscribe(ids, lastEventID, bufSize, "")
+	return b.subscribe(ids, lastEventID, bufSize)
 }
 
-func (b *EventBus) subscribe(taskIDs []string, lastEventID string, bufSize int, kind protocol.StreamEventType) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
+func (b *EventBus) subscribe(taskIDs []string, lastEventID string, bufSize int, kinds ...protocol.StreamEventType) (ch <-chan protocol.StreamEvent, replay []protocol.StreamEvent, unsubscribe func()) {
 	if bufSize <= 0 {
 		bufSize = 64
 	}
-	sub := &streamSubscriber{kind: kind, taskIDs: taskIDs, ch: make(chan protocol.StreamEvent, bufSize)}
+	sub := &streamSubscriber{kinds: kinds, taskIDs: taskIDs, ch: make(chan protocol.StreamEvent, bufSize)}
 	var afterID uint64
 	if lastEventID != "" {
 		if v, err := strconv.ParseUint(lastEventID, 10, 64); err == nil {
@@ -211,6 +211,9 @@ func submissionWaitEvent(post protocol.BoardPost, workerID, workerName, branch, 
 		HeadSHA: post.RefSHA, Merged: branch == "", Summary: summary, Changed: changed,
 	})
 	ev.AssignmentSeq = post.MetaInt64("assignment_seq")
+	if warning := post.MetaString("workspace_warning"); warning != "" {
+		ev.Summary += ". " + warning
+	}
 	return ev
 }
 
@@ -224,6 +227,13 @@ func verifiedWaitEvent(post protocol.BoardPost, workerID, workerName, branch, su
 func waitEvent(p protocol.BoardPost) protocol.WaitEvent {
 	id, name := p.MetaString("worker_id"), p.MetaString("worker_name")
 	switch p.Kind {
+	case protocol.PostEscalation:
+		ev := postWaitEvent(p, protocol.EventBoardMessage, id, name, p.Body)
+		ev.ErrorCode = protocol.ErrorCode(p.MetaString("error_code"))
+		if retry, ok := p.Metadata["retryable"].(bool); ok {
+			ev.Retryable = &retry
+		}
+		return ev
 	case protocol.PostSubmit:
 		return submissionWaitEvent(p, id, name, p.MetaString("branch_name"), p.Body, p.MetaStrings("changed_files"))
 	case protocol.PostVerdict:
@@ -246,7 +256,9 @@ func waitEvent(p protocol.BoardPost) protocol.WaitEvent {
 			ev.AssignmentSeq = p.MetaInt64("assignment_seq")
 			return ev
 		}
-		return postWaitEvent(p, protocol.EventMonitorPing, id, name, p.Body)
+		ev := postWaitEvent(p, protocol.EventMonitorPing, id, name, p.Body)
+		ev.AssignmentSeq = p.MetaInt64("assignment_seq")
+		return ev
 	}
 	return boardMessageWaitEvent(p, id)
 }

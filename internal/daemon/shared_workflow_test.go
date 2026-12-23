@@ -13,6 +13,108 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
+func TestLeadRetiresReplacedIndependentReview(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Replace unavailable reviewers", Isolated: true, WorktreeMode: protocol.WorktreeOff}).ID
+	review := func(name string) protocol.SpawnWorkerRequest {
+		return protocol.SpawnWorkerRequest{Name: name, InitialAssignment: protocol.AssignmentReview}
+	}
+	first, _, _ := h.spawnWorker(id, review("first"))
+	second, stale, _ := h.spawnWorker(id, review("second"))
+	_, author, _ := h.spawnWorker(id, review("replacement"))
+	h.waitAllIdle(id)
+	_, err := h.lead.StopWorker(ctx, id, first.Worker.ID, protocol.StopWorkerRequest{})
+	testutil.NoError(t, err)
+	d, err := author.Submit(ctx, id, protocol.SubmitRequest{Summary: "Reviewed the original inputs"})
+	testutil.NoError(t, err)
+	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("stopping a worker silently retired its assignment: %v", err)
+	}
+	req := protocol.VerdictRequest{AssignmentSeq: first.AssignmentPost.Seq, Result: protocol.VerdictDiscard,
+		ReplacementSeq: d.Post.Seq, Summary: "New report covers the same checks"}
+	if _, err := author.Verdict(ctx, id, req); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("worker retired a peer's review: %v", err)
+	}
+	revised, err := author.Submit(ctx, id, protocol.SubmitRequest{Summary: "With reproducer"})
+	testutil.NoError(t, err)
+	if _, err := h.lead.Verdict(ctx, id, req); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("accepted superseded replacement: %v", err)
+	}
+	req.ReplacementSeq = revised.Post.Seq
+	v, err := h.lead.Verdict(ctx, id, req)
+	testutil.NoError(t, err)
+	if v.Post.MetaInt64("replacement_seq") != revised.Post.Seq || v.Post.MetaInt64("assignment_seq") != first.AssignmentPost.Seq {
+		t.Fatal("missing replacement link on board")
+	}
+	req.AssignmentSeq, req.ReplacementSeq = second.AssignmentPost.Seq, 0
+	_, err = h.lead.Verdict(ctx, id, req)
+	testutil.NoError(t, err)
+	if _, err = stale.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: req.AssignmentSeq, Summary: "late"}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("accepted late report after discard: %v", err)
+	}
+	ev, err := h.lead.Wait(ctx, id, protocol.WaitRequest{TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if ev.Event.Seq != revised.Post.Seq {
+		t.Fatalf("discarded review reminder hid replacement: %+v", ev.Event)
+	}
+	_, err = h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+	s, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if s.Task.Status != protocol.TaskCompleted || s.Assignments[0].Status != protocol.DeliveryDiscard ||
+		s.Assignments[1].Status != protocol.DeliveryDiscard || s.Assignments[2].Status != protocol.DeliveryUnverified {
+		t.Fatal("retirement changed the replacement verdict or lost assignment history")
+	}
+}
+
+func TestDiscardAssignmentPreservesMandatoryWork(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Paired work", WorktreeMode: protocol.WorktreeOff}).ID
+	v, _, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "check", Role: protocol.RoleVerifier})
+	w, _, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer", Verifier: v.Worker.Name})
+	h.waitAllIdle(id)
+	for _, seq := range []int64{v.AssignmentPost.Seq, w.AssignmentPost.Seq} {
+		if _, err := h.lead.Verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: seq, Result: protocol.VerdictDiscard, Summary: "skip"}); !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("discarded mandatory assignment #%d: %v", seq, err)
+		}
+	}
+}
+
+func TestSharedSubmissionWarnsOnCleanAssignedCheckout(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.initGit()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Capture the assigned checkout", WorktreeMode: protocol.WorktreeOff}).ID
+	_, worker, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer"})
+	h.waitAllIdle(id)
+	other := filepath.Join(filepath.Dir(h.repo), "other")
+	runGitInDir(t, h.repo, "worktree", "add", "--detach", other, "HEAD")
+	h.writeFile(filepath.Join(other, "result.txt"), "only in another tree")
+	d, err := worker.Submit(ctx, id, protocol.SubmitRequest{Summary: "Added result.txt"})
+	testutil.NoError(t, err)
+	if d.RefSHA != runGitInDir(t, h.repo, "rev-parse", "HEAD^{tree}") || d.Delivery.WorkspaceWarning == "" {
+		t.Fatalf("clean checkout not identified: %+v", d.Delivery)
+	}
+	ev, err := h.lead.Wait(ctx, id, protocol.WaitRequest{TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if ev.Event.Seq != d.Post.Seq || !strings.Contains(ev.Event.Compact().Summary, "matches HEAD") {
+		t.Fatal("compact lead notice lost the checkout warning")
+	}
+	h.writeFile("result.txt", "now in the assigned checkout")
+	s, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if s.Deliveries[0].WorkspaceWarning != d.Delivery.WorkspaceWarning {
+		t.Fatal("live checkout changed the historical warning")
+	}
+	fixed, err := worker.Submit(ctx, id, protocol.SubmitRequest{Summary: "Added result.txt here"})
+	testutil.NoError(t, err)
+	if fixed.RefSHA == d.RefSHA || fixed.Delivery.WorkspaceWarning != "" || runGitInDir(t, h.repo, "diff", "--cached", "--name-only") != "" {
+		t.Fatal("new tree was not captured cleanly")
+	}
+}
+
 func TestCombinedReviewBindsTreeAndExactDeliveries(t *testing.T) {
 	ctx := t.Context()
 	h := newHarness(t, nil)

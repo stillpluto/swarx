@@ -77,8 +77,13 @@ func (s *Store) AppendQuestionOrReply(ctx context.Context, p protocol.BoardPost)
 const actionable = ` FROM board_posts WHERE task_id=? AND round=? AND seq>? AND author_id!='lead'
     AND EXISTS(SELECT 1 FROM json_each(recipients_json) WHERE value='lead')
     AND (kind!='clarification' OR ` + unanswered + `)
-    AND (kind!='escalation' OR EXISTS(SELECT 1 FROM workers w WHERE w.id=json_extract(metadata_json,'$.worker_id') AND w.status IN ('failed','quota_exhausted')))
-    AND (kind!='monitor_ping' OR COALESCE(json_extract(metadata_json,'$.reason'),'')!='idle_without_delivery' OR ` + idleNoticeCurrent + `)
+    AND (kind!='escalation' OR EXISTS(SELECT 1 FROM workers w
+        WHERE w.id=json_extract(board_posts.metadata_json,'$.worker_id') AND w.status IN ('failed','quota_exhausted')
+        AND NOT EXISTS (SELECT 1 FROM board_posts p WHERE p.task_id=board_posts.task_id AND p.round=board_posts.round
+            AND p.seq>board_posts.seq AND p.kind IN ('escalation','verdict') AND json_extract(p.metadata_json,'$.worker_id')=w.id
+            AND (p.kind='escalation' OR (p.author_id='lead' AND json_extract(p.metadata_json,'$.result')='discard'
+                AND json_extract(p.metadata_json,'$.assignment_seq')>0)))))
+    AND (kind!='monitor_ping' OR json_extract(metadata_json,'$.assignment_seq') IS NULL OR ` + idleNoticeCurrent + `)
     AND (kind!='submit' OR EXISTS(SELECT 1 FROM deliveries d WHERE d.task_id=board_posts.task_id AND d.seq=board_posts.seq AND d.status='pending'))
     AND (kind!='verdict' OR EXISTS(SELECT 1 FROM deliveries d WHERE d.task_id=board_posts.task_id AND d.verdict_seq=board_posts.seq AND d.status!='superseded'))
     AND (kind!='merge_paused' OR EXISTS(SELECT 1 FROM waiting_merges m WHERE m.task_id=board_posts.task_id AND m.worker_id=json_extract(metadata_json,'$.worker_id')
@@ -90,6 +95,21 @@ func (s *Store) NextLeadPost(ctx context.Context, taskID string, round int, sinc
 		return protocol.BoardPost{}, nil
 	}
 	return p, err
+}
+
+// LeadUpdates follows the same eligibility rules as wait, with a snapshot
+// boundary and no cursor write. Fetch the tail on first use, pages thereafter.
+func (s *Store) LeadUpdates(ctx context.Context, taskID string, round int, since, through int64, tail bool, limit int) ([]protocol.BoardPost, error) {
+	order := "ASC"
+	if tail {
+		order = "DESC"
+	}
+	// Older daemons also posted whole-task silence pings without a
+	// corresponding assignment. They cannot identify work for this view.
+	query := "SELECT " + boardPostColumns + actionable + ` AND seq<=?
+		AND (kind!='monitor_ping' OR json_extract(metadata_json,'$.assignment_seq') IS NOT NULL)
+		ORDER BY seq ` + order + " LIMIT ?"
+	return queryRows(ctx, s.db, scanBoardPost, query, taskID, round, since, through, limit)
 }
 
 // ClaimLeadPosts advances the selected cursors atomically. Overlapping waits

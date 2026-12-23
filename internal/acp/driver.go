@@ -77,15 +77,14 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "session cwd is required")
 	}
 
-	isOpenCode := d.Name() == protocol.AgentOpenCode
-	if isOpenCode {
-		var err error
-		spec, err = prepareOpenCodeSession(spec)
-		if err != nil {
-			return nil, err
-		}
+	if d.Name() == protocol.AgentOpenCode {
+		return d.openOpenCode(ctx, spec)
 	}
+	return d.openSession(ctx, spec)
+}
 
+func (d *ACPDriver) openSession(ctx context.Context, spec SessionSpec) (Session, error) {
+	isOpenCode := d.Name() == protocol.AgentOpenCode
 	transport, err := openTransport(ctx, d.Name(), d.transportFactory, spec, func() (CommandSpec, error) {
 		return d.adapter.ResolveCommand(d.lookPath)
 	}, nil)
@@ -112,7 +111,10 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 	}()
 
 	fail := func(cause error) (Session, error) {
-		_ = s.Close()
+		if closeErr := s.Close(); closeErr != nil && cause == missingOpenCodeMode {
+			// Do not automatically rebuild if the previous binding could not close.
+			return nil, errors.Join(cause, closeErr)
+		}
 		return nil, s.classifyErr(cause)
 	}
 
@@ -379,6 +381,11 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 			return PromptResult{Text: outText}, s.classifyErr(out.err)
 		}
 		s.reportPromptUsage(out.resp.Usage)
+		if _, agy := s.adapter.(*AntigravityAdapter); agy && out.resp.StopReason == sdk.StopReasonEndTurn {
+			if err := antigravityQuota(outText); err != nil {
+				return PromptResult{}, err
+			}
+		}
 		return PromptResult{StopReason: string(out.resp.StopReason), Text: outText}, nil
 	case <-ctx.Done():
 		outText := detachTurn()

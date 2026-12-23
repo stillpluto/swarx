@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,22 @@ import (
 	"github.com/stillpluto/swarx/tests/fakeacp"
 )
 
+// The in-process ACP fixture has no stdio subprocess. Mirror the listing
+// acknowledgement here. The CLI end-to-end fixture runs the actual MCP binary.
+func acknowledgeWorkerTools(_ context.Context, req sdk.NewSessionRequest) error {
+	for _, server := range req.McpServers {
+		if server.Stdio == nil {
+			continue
+		}
+		for _, entry := range server.Stdio.Env {
+			if entry.Name == protocol.EnvWorkerToolsReady {
+				return os.Mkdir(entry.Value, 0700)
+			}
+		}
+	}
+	return nil
+}
+
 func TestOpenCodeWorkerGuardAndScopedMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -26,7 +43,7 @@ func TestOpenCodeWorkerGuardAndScopedMCP(t *testing.T) {
 	var firstServer string
 	testutil.NoError(t, reg.Register(acp.NewOpenCodeDriver(acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
 		return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
-			Dialect: fakeacp.DialectOpenCode, OpenCodeMode: spec.Mode,
+			Dialect: fakeacp.DialectOpenCode, OpenCodeMode: spec.Mode, OnNewSession: acknowledgeWorkerTools,
 			OnTurn: func(ctx context.Context, tc *fakeacp.TurnContext) (sdk.PromptResponse, error) {
 				if len(tc.MCPServers) != 1 || tc.MCPServers[0].Stdio == nil || tc.Cwd != cwd {
 					return sdk.PromptResponse{}, fmt.Errorf("worker did not receive its cwd and one stdio service")

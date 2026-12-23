@@ -564,6 +564,41 @@ func TestSessionLoadResumptionAndFallbackSignal(t *testing.T) {
 	})
 }
 
+func TestQuotaBannerIsSpecificToAntigravityAndWholeTurn(t *testing.T) {
+	const banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 15s."
+	for _, tc := range []struct {
+		name    string
+		adapter acp.Adapter
+		message string
+		quota   bool
+	}{
+		{"repeated", acp.NewAntigravityAdapter(acp.AntigravityOptions{}), banner + "\n" + banner, true},
+		{"quotation", acp.NewAntigravityAdapter(acp.AntigravityOptions{}), "Test case: " + banner, false},
+		{"ordinary text", acp.NewAntigravityAdapter(acp.AntigravityOptions{}), banner + "\nThis message is now handled.", false},
+		{"another driver", acp.NewCodexAdapter(acp.CodexOptions{}), banner, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver, _ := newFakeDriver(tc.adapter, fakeacp.Config{
+				OnTurn: func(ctx context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+					turn.SendMessage(ctx, tc.message)
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+			})
+			sess, err := driver.Open(t.Context(), acp.SessionSpec{WorkerID: "worker", Cwd: t.TempDir()})
+			testutil.NoError(t, err)
+			defer sess.Close()
+			r, err := sess.Prompt(t.Context(), "review")
+			if tc.quota {
+				if !protocol.IsCode(err, protocol.ErrQuotaExhausted) {
+					t.Fatalf("expected quota error, got %v", err)
+				}
+			} else if err != nil || r.Text != tc.message {
+				t.Fatalf("normal message changed: %+v %v", r, err)
+			}
+		})
+	}
+}
+
 func TestQuotaExhaustedAndErrorClassification(t *testing.T) {
 	ctx, cwd := context.Background(), t.TempDir()
 	driver, _ := newFakeDriver(acp.NewAntigravityAdapter(acp.AntigravityOptions{}), fakeacp.Config{

@@ -10,6 +10,25 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
+func TestCompactStatusExplainsFailuresWithoutProviderDiagnostics(t *testing.T) {
+	const private = "private-provider-output"
+	s := compactStatus(&protocol.TaskSnapshot{Workers: []protocol.Worker{
+		{Status: protocol.WorkerFailed, LastError: "driver_unavailable: Unknown model ID: " + private},
+		{Status: protocol.WorkerQuotaExhausted, LastError: "quota_exhausted: " + private},
+		{Status: protocol.WorkerFailed, LastError: "driver_unavailable: OpenCode worker tools were not listed by the client"},
+		{Status: protocol.WorkerStopped, LastError: private},
+	}})
+	if !strings.Contains(s.Workers[0].LastError, "catalog") || !strings.Contains(s.Workers[1].LastError, "reset") ||
+		!strings.Contains(s.Workers[2].LastError, "MCP") || s.Workers[3].LastError != "" {
+		t.Fatalf("missing failure guidance: %+v", s.Workers)
+	}
+	out, err := json.Marshal(s)
+	testutil.NoError(t, err)
+	if strings.Contains(string(out), private) {
+		t.Fatal("raw provider diagnostics leaked into compact status")
+	}
+}
+
 func TestLeadStatusCompactAndDetail(t *testing.T) {
 	largeText := strings.Repeat("long content for board retrieval ", 1024)
 	baseSHA := strings.Repeat("a", 40)

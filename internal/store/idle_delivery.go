@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -76,16 +77,51 @@ func (s *Store) FinishWorkerTurn(ctx context.Context, w protocol.Worker, normal 
 	return notices, err
 }
 
+// RemindIdleAssignment covers stalls without a normal turn ending. Submitted
+// work already awaiting the lead, failed workers, and previously notified
+// assignments must not generate another whole-task silence notification.
+func (s *Store) RemindIdleAssignment(ctx context.Context, taskID string, round int) (protocol.BoardPost, error) {
+	var post protocol.BoardPost
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var seq int64
+		var id, name string
+		err := conn.QueryRowContext(ctx, `SELECT a.seq,w.id,w.name FROM assignments a JOIN workers w ON w.id=a.worker_id
+			JOIN tasks t ON t.id=a.task_id AND t.round=a.round AND t.status='active'
+			WHERE a.task_id=? AND a.round=? AND w.status='idle'
+			AND (a.status='fail' OR (a.status='pending' AND a.latest_submit_seq=0))
+			AND NOT (w.role='verifier' AND json_array_length(a.covered_submits_json)=0
+				AND a.seq=(SELECT min(seq) FROM assignments WHERE worker_id=w.id))
+			AND NOT EXISTS (SELECT 1 FROM board_posts p WHERE p.task_id=a.task_id AND p.round=a.round
+				AND p.kind='monitor_ping' AND json_extract(p.metadata_json,'$.assignment_seq')=a.seq
+				AND p.created_at>=a.updated_at)
+			ORDER BY a.seq LIMIT 1`, taskID, round).Scan(&seq, &id, &name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		post, err = insertBoardPostTx(ctx, conn, protocol.BoardPost{
+			TaskID: taskID, Round: round, AuthorID: protocol.MemberMonitor, Kind: protocol.PostMonitorPing,
+			Recipients: []string{protocol.MemberLead}, Body: fmt.Sprintf("Worker @%s is idle with assignment #%d still outstanding. Check progress before retrying.", name, seq),
+			Metadata: map[string]any{"worker_id": id, "worker_name": name, "assignment_seq": seq},
+		})
+		return err
+	})
+	return post, err
+}
+
 // A delivered, discarded, revised or no longer idle assignment cannot produce
 // an actionable idle reminder, including when replaying historical wait events.
 const idleNoticeCurrent = `EXISTS(SELECT 1 FROM assignments a JOIN workers w ON w.id=a.worker_id
 	WHERE a.task_id=board_posts.task_id AND a.round=board_posts.round
 	AND a.seq=json_extract(board_posts.metadata_json,'$.assignment_seq')
 	AND a.worker_id=json_extract(board_posts.metadata_json,'$.worker_id')
-	AND a.status='pending' AND a.latest_submit_seq=0 AND w.status='idle'
+	AND w.status='idle' AND ((a.status='pending' AND a.latest_submit_seq=0)
+		OR (a.status='fail' AND board_posts.created_at>=a.updated_at))
 	AND NOT EXISTS(SELECT 1 FROM board_posts r WHERE r.task_id=a.task_id AND r.round=a.round AND r.kind='revision'
 		AND json_extract(r.metadata_json,'$.assignment_seq')=a.seq
-		AND r.seq>json_extract(board_posts.metadata_json,'$.trigger_seq')))`
+		AND r.seq>board_posts.seq))`
 
 // IdleWithoutDelivery returns current reminders independently of the lead's
 // consumed notification cursor.

@@ -10,6 +10,50 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
+func TestOverviewFromLeadMCPDoesNotConsumeWait(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	a := h.createTask(protocol.CreateTaskRequest{Title: "Finished review"})
+	b := h.createTask(protocol.CreateTaskRequest{Title: "Needs a report"})
+	_, alice, _ := h.spawnWorker(a.ID, protocol.SpawnWorkerRequest{Name: "alice", InitialAssignment: protocol.AssignmentReview})
+	bob, _, _ := h.spawnWorker(b.ID, protocol.SpawnWorkerRequest{Name: "bob", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(a.ID)
+	h.waitAllIdle(b.ID)
+	report, err := alice.Submit(ctx, a.ID, protocol.SubmitRequest{Summary: "Passed repro " + strings.Repeat("evidence ", 1000)})
+	testutil.NoError(t, err)
+	if _, err := alice.Overview(ctx, protocol.OverviewRequest{TaskIDs: []string{a.ID, b.ID}}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("worker could inspect task summaries: %v", err)
+	}
+	srv, err := mcp.NewServer(h.lead, mcp.Config{Mode: mcp.ModeLead})
+	testutil.NoError(t, err)
+	var overview protocol.OverviewResponse
+	callWorkerMCP(t, srv, "swarm_status", map[string]any{"task_ids": []string{b.ID, a.ID}}, &overview)
+	if len(overview.Tasks) != 2 || overview.Tasks[0].TaskID != b.ID || overview.Next[a.ID] != report.Post.Seq {
+		t.Fatalf("lost requested order or cursor: %+v", overview)
+	}
+	waiting, ready := overview.Tasks[0], overview.Tasks[1]
+	if waiting.ReadyToComplete || len(waiting.Workers) != 1 || waiting.Workers[0].ID != bob.Worker.ID ||
+		len(waiting.Workers[0].Missing) != 1 || waiting.Workers[0].Missing[0] != bob.AssignmentPost.Seq || !strings.Contains(waiting.NextAction, "missing delivery") {
+		t.Fatalf("missing work not actionable: %+v", waiting)
+	}
+	if !ready.ReadyToComplete || len(ready.Workers) != 0 || len(ready.Updates) != 1 || ready.Updates[0].Seq != report.Post.Seq ||
+		!strings.Contains(ready.Updates[0].Summary, "Passed repro") || len(ready.Updates[0].Summary) > 240 || ready.Updates[0].Post != nil {
+		t.Fatalf("expected a compact result without idle workers: %+v", ready)
+	}
+	var incremental protocol.OverviewResponse
+	p, err := alice.PostMessage(ctx, a.ID, protocol.PostMessageRequest{Recipients: []string{protocol.MemberLead}, Body: "one new update"})
+	testutil.NoError(t, err)
+	callWorkerMCP(t, srv, "swarm_status", map[string]any{"since_seqs": overview.Next, "task_ids": []string{a.ID, b.ID}}, &incremental)
+	if len(incremental.Tasks) != 2 || len(incremental.Tasks[1].Updates) != 0 || len(incremental.Tasks[0].Updates) != 1 || incremental.Tasks[0].Updates[0].Seq != p.Post.Seq {
+		t.Fatalf("repeated or missing updates: %+v", incremental)
+	}
+	queued, err := h.lead.WaitMany(ctx, protocol.WaitManyRequest{TaskIDs: []string{a.ID, b.ID}, TimeoutSeconds: 1})
+	testutil.NoError(t, err)
+	if len(queued.Events) != 2 || queued.Events[0].Seq != report.Post.Seq || queued.Events[1].Type != protocol.EventIdleWithoutDelivery {
+		t.Fatalf("overview consumed wait queue: %+v", queued)
+	}
+}
+
 func TestMultiWaitFromLeadMCP(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := t.Context()

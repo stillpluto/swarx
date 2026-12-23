@@ -12,6 +12,30 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
+func TestSubmitDoesNotOverwriteEarlierAssignmentByMistake(t *testing.T) {
+	ctx := t.Context()
+	c, repo, _ := newTestCoordinator(t, nil, nil, -1)
+	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Two checks", LeadAgent: "codex"}).Task.ID
+	spawn := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "qa", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
+	request := protocol.SubmitRequest{WorkerID: spawn.Worker.ID, AssignmentSeq: spawn.AssignmentPost.Seq, Summary: "first check"}
+	first := mustSubmit(t, ctx, c, id, request)
+	second := postHandoffAssignment(t, c, spawn.Worker, protocol.AssignmentReview, "second check")
+	request.Summary = "new result"
+	if _, err := c.Submit(ctx, id, request); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), fmt.Sprintf("assignment_seq=%d", second.Seq)) {
+		t.Fatalf("missing correction for misdirected report: %v", err)
+	}
+	s := mustGetTaskSnapshot(t, ctx, c, id)
+	if len(s.Deliveries) != 1 || s.Deliveries[0].Status != protocol.DeliveryPending || s.LatestBoardSeq != second.Seq {
+		t.Fatal("rejected submission superseded the old report or added a post")
+	}
+	request.PreviousDeliverySeq = first.Post.Seq
+	mustSubmit(t, ctx, c, id, request)
+	if _, err := c.Submit(ctx, id, request); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("replaced a newer report with a stale confirmation: %v", err)
+	}
+	mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: spawn.Worker.ID, AssignmentSeq: second.Seq, Summary: "second check"})
+}
+
 func TestRevisionReopensVerifiedAssignment(t *testing.T) {
 	ctx := t.Context()
 	wt := newStubWorktree()

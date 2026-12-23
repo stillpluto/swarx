@@ -59,6 +59,9 @@ func outstanding(task protocol.Task, workers []protocol.Worker, assignments []pr
 				return fmt.Sprintf("Review delivery #%d from @%s and accept or discard it.", a.LatestSubmit, a.WorkerName)
 			}
 			if !workerStatusRoutable(v.Status) {
+				if v.Status == protocol.WorkerQuotaExhausted {
+					return fmt.Sprintf("@%s cannot check delivery #%d. %s", v.Name, a.LatestSubmit, v.FailureSummary())
+				}
 				return fmt.Sprintf("Retry @%s to check delivery #%d.", v.Name, a.LatestSubmit)
 			}
 			waiting = fmt.Sprintf("Wait for @%s to check delivery #%d.", v.Name, a.LatestSubmit)
@@ -70,7 +73,14 @@ func outstanding(task protocol.Task, workers []protocol.Worker, assignments []pr
 				waiting = cmp.Or(waiting, fmt.Sprintf("Retry @%s or switch profile for assignment #%d.", w.Name, a.Seq))
 				continue
 			}
-			return fmt.Sprintf("Retry @%s or switch profile for assignment #%d.", w.Name, a.Seq)
+			action := fmt.Sprintf("Retry @%s or switch profile for assignment #%d.", w.Name, a.Seq)
+			if w.Status == protocol.WorkerQuotaExhausted {
+				action = fmt.Sprintf("@%s cannot finish assignment #%d. %s", w.Name, a.Seq, w.FailureSummary())
+			}
+			if a.Type == protocol.AssignmentReview && w.Role != protocol.RoleVerifier && len(a.CoveredSubmits) == 0 {
+				action += " If replaced, discard this assignment with the replacement_seq of the new review."
+			}
+			return action
 		}
 		if w := roster.byID[a.WorkerID]; w != nil && w.Status == protocol.WorkerIdle && idleWithoutDelivery[a.Seq] {
 			return fmt.Sprintf("Ask @%s for the missing delivery on assignment #%d, or clarify the assignment.", a.WorkerName, a.Seq)

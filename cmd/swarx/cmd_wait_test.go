@@ -4,12 +4,37 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
 )
+
+func TestStatusOverviewCLI(t *testing.T) {
+	t.Setenv("SWARX_TASK_ID", "unrelated")
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if r.Method != "POST" || r.URL.Path != "/v2/tasks/status" {
+			t.Errorf("unexpected route %s %s", r.Method, r.URL.Path)
+		}
+		testutil.WriteJSON(w, http.StatusOK, protocol.OverviewResponse{Tasks: []protocol.TaskOverview{{TaskID: "a", Title: "Ready", ReadyToComplete: true, NextAction: "Inspect the report."}}, Next: map[string]int64{"a": 4, "b": 7}})
+	})
+	out := runAppOK(t, md.sock, "status", "--task", "a", "--task", "b")
+	if !strings.Contains(out, "Inspect the report.") || !strings.Contains(out, `--since-seqs '{"a":4,"b":7}'`) || !reflect.DeepEqual(md.Last().Body["task_ids"], []any{"a", "b"}) {
+		t.Fatalf("wrong overview output or task set: %s", out)
+	}
+	resp := runAppJSON[protocol.OverviewResponse](t, md.sock, "--json", "status", "--since-seqs", `{"a":4,"b":7}`, "--timeout", "30")
+	if resp.Next["b"] != 7 || md.Last().Body["task_ids"] != nil || md.Last().Body["timeout_seconds"] != float64(30) {
+		t.Fatal("continuation lost cursors or included unrelated context")
+	}
+	for _, args := range [][]string{{"--task", "a,a"}, {"--task", "a,b", "--since-seqs", `{"c":2}`}, {"--since-seqs", `{"a":-1}`}, {"--task", "a,b", "--timeout", "10"}} {
+		runAppErr(t, md.sock, protocol.ErrInvalidArgument, append([]string{"--json", "status"}, args...)...)
+	}
+	if md.Count() != 2 {
+		t.Fatal("invalid overview started a request")
+	}
+}
 
 func TestWaitManyCLI(t *testing.T) {
 	t.Setenv("SWARX_TASK_ID", "unrelated")

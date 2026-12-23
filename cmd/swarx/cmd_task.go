@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -383,7 +384,8 @@ func (a *invocation) cmdVerdict(ctx context.Context, args []string) int {
 	req := protocol.VerdictRequest{ActorID: protocol.MemberLead}
 	var taskID, result string
 	fs := a.taskFlagSet("verdict", &taskID)
-	fs.Int64Var(&req.AssignmentSeq, "assignment-seq", 0, "Discard an unsubmitted isolated candidate by assignment number")
+	fs.Int64Var(&req.AssignmentSeq, "assignment-seq", 0, "Discard an unsubmitted independent review or isolated candidate by assignment number")
+	fs.Int64Var(&req.ReplacementSeq, "replacement-seq", 0, "Optional delivery number of the review replacing a discarded assignment")
 	fs.Int64Var(&req.DeliverySeq, "delivery-seq", 0, "Delivery number")
 	fs.Func("delivery-seqs", "Comma-separated delivery numbers for a group discard", func(raw string) error {
 		seqs, err := parseBoardSeqs(raw)
@@ -409,29 +411,47 @@ func (a *invocation) cmdVerdict(ctx context.Context, args []string) int {
 
 func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 	var (
-		taskID    string
+		batch     protocol.OverviewRequest
 		workspace string
 		statusStr string
 	)
 	fs := a.newFlagSet("status")
-	fs.StringVar(&taskID, "task", "", "Task ID (defaults to the current task context when no filters are given)")
+	fs.Func("task", "Task ID (repeat or comma-separate for an overview)", func(raw string) error {
+		for _, id := range strings.Split(raw, ",") {
+			batch.TaskIDs = append(batch.TaskIDs, strings.TrimSpace(id))
+		}
+		return nil
+	})
+	overview := fs.Bool("overview", false, "Show a compact overview even for a single task")
+	fs.Func("since-seqs", "JSON object mapping task IDs to board positions (use next from the last overview)", func(raw string) error {
+		return json.Unmarshal([]byte(raw), &batch.SinceSeqs)
+	})
+	fs.IntVar(&batch.TimeoutSeconds, "timeout", 0, "With --since-seqs, wait for a board or worker state change")
 	fs.StringVar(&workspace, "workspace", "", "Filter task list by workspace root path")
 	fs.StringVar(&statusStr, "status", "", "Filter task list by status")
 
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	if taskID == "" && fs.NArg() > 0 {
-		taskID = fs.Arg(0)
+	if len(batch.TaskIDs) == 0 && fs.NArg() > 0 {
+		batch.TaskIDs = fs.Args()
 	}
-	if taskID == "" && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
-		taskID, _ = a.resolveTaskIDFlag(ctx, "")
+	if len(batch.TaskIDs) == 0 && batch.SinceSeqs == nil && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
+		if id, _ := a.resolveTaskIDFlag(ctx, ""); id != "" {
+			batch.TaskIDs = []string{id}
+		}
 	}
 
 	cli := a.client()
-
-	if taskID != "" {
-		snap, err := cli.GetTask(ctx, taskID)
+	if *overview || len(batch.TaskIDs) > 1 || batch.SinceSeqs != nil || batch.TimeoutSeconds != 0 {
+		if workspace != "" || statusStr != "" {
+			return a.failArg("an overview takes explicit tasks, not list filters")
+		}
+		resp, err := cli.Overview(ctx, batch)
+		return a.result(resp, err, func(w io.Writer) { printOverview(w, resp) })
+	}
+	if len(batch.TaskIDs) == 1 {
+		snap, err := cli.GetTask(ctx, batch.TaskIDs[0])
 		return a.result(snap, err, func(w io.Writer) {
 			printSnapshot(w, snap)
 		})
@@ -733,6 +753,44 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+func printOverview(w io.Writer, overview *protocol.OverviewResponse) {
+	for _, t := range overview.Tasks {
+		fmt.Fprintf(w, "%s [%s, round %d, %s] %s\n", t.TaskID, t.Status, t.Round, t.Verification, t.Title)
+		for _, worker := range t.Workers {
+			fmt.Fprintf(w, "  @%s (%s) %s, last active %ds ago", worker.Name, worker.ID, worker.Status, worker.SecondsSinceActivity)
+			if worker.Activity != "" {
+				fmt.Fprint(w, " ", worker.Activity)
+			}
+			if len(worker.Missing) > 0 {
+				fmt.Fprint(w, " assignments=", worker.Missing)
+			}
+			if len(worker.Checking) > 0 {
+				fmt.Fprint(w, " checking=", worker.Checking)
+			}
+			if worker.LastError != "" {
+				fmt.Fprint(w, " ", worker.LastError)
+			}
+			fmt.Fprintln(w)
+		}
+		if t.Earlier {
+			fmt.Fprintln(w, "  Earlier notices omitted. Use --since-seqs with 0 to replay.")
+		}
+		for _, e := range t.Updates {
+			fmt.Fprintf(w, "  #%d %s\n", e.Seq, e.Summary)
+		}
+		if t.More {
+			fmt.Fprintln(w, "  More updates available.")
+		}
+		if t.NextAction != "" {
+			fmt.Fprintln(w, "  Next:", t.NextAction)
+		}
+	}
+	if len(overview.Next) > 0 {
+		next, _ := json.Marshal(overview.Next)
+		fmt.Fprintf(w, "--since-seqs '%s'\n", next)
+	}
+}
+
 func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
 	fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
 	fmt.Fprintf(w, "  Status: %s | Round: %d | Isolated: %v | BoardSeq: %d\n", snap.Task.Status, snap.Task.Round, snap.Task.Isolated, snap.LatestBoardSeq)
@@ -749,6 +807,9 @@ func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
 			fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
 				wk.Name, wk.ID, wk.Role, wk.SelectionLabel(), wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
 			printWorkerWorkspace(w, "      ", wk)
+			if issue := wk.FailureSummary(); issue != "" {
+				fmt.Fprintln(w, "      "+issue)
+			}
 			if st, ok := stateByWorker[wk.ID]; ok {
 				lastAct := "-"
 				if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
@@ -773,6 +834,9 @@ func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
 	}
 	for _, d := range snap.Deliveries {
 		fmt.Fprintf(w, "  Delivery #%d from %s [%s %s %s]: %s\n", d.Seq, fallback(d.AuthorName, d.AuthorID), d.Status, d.VersionKind, d.VersionRef, d.Summary)
+		if d.WorkspaceWarning != "" {
+			fmt.Fprintf(w, "    %s (%s)\n", d.WorkspaceWarning, d.WorktreePath)
+		}
 		if d.VerifiedRef != "" && d.VerifiedRef != d.VersionRef {
 			fmt.Fprintf(w, "    Verified %s: %s\n", d.VersionKind, d.VerifiedRef)
 		}

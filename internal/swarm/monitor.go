@@ -218,13 +218,11 @@ func (c *Coordinator) checkIdleTasks() {
 		// 2) Check whole-task silence only when no worker is active/blocked and no
 		// targeted verifier ping was emitted in this round.
 		anyBusy := false
-		var summaryParts []string
 		for _, w := range workers {
 			if w.Status.Active() || w.Status.Blocked() {
 				anyBusy = true
 				break
 			}
-			summaryParts = append(summaryParts, fmt.Sprintf("%s=%s", w.Name, w.Status))
 		}
 		if anyBusy {
 			c.touchTaskActivity(task.ID)
@@ -251,15 +249,7 @@ func (c *Coordinator) checkIdleTasks() {
 		c.monitorPinged[task.ID] = true
 		c.mu.Unlock()
 
-		body := fmt.Sprintf("Task %q is active but all members have been silent for %s (%s). Check status to proceed or complete.",
-			task.Title, c.cfg.MonitorInterval.Round(time.Millisecond), strings.Join(summaryParts, ", "))
-		post, err := c.store.AppendRoundPost(ctx, protocol.BoardPost{
-			TaskID:     task.ID,
-			AuthorID:   protocol.MemberMonitor,
-			Kind:       protocol.PostMonitorPing,
-			Recipients: []string{protocol.MemberLead},
-			Body:       body,
-		}, task.Round)
+		post, err := c.store.RemindIdleAssignment(ctx, task.ID, task.Round)
 		if err != nil {
 			log.Printf("monitor idle reminder: %v", err)
 			c.mu.Lock()
@@ -267,8 +257,10 @@ func (c *Coordinator) checkIdleTasks() {
 			c.mu.Unlock()
 			continue
 		}
-		c.events.PublishStream(protocol.StreamBoardPosted, task.ID, post)
-		c.events.PublishStream(protocol.StreamWaitEvent, task.ID, waitEvent(post))
+		if post.Seq > 0 {
+			c.events.PublishStream(protocol.StreamBoardPosted, task.ID, post)
+			c.events.PublishStream(protocol.StreamWaitEvent, task.ID, waitEvent(post))
+		}
 	}
 }
 

@@ -112,7 +112,7 @@ func (s *Server) registerLeadTools() {
 
 	registerTool(s, "swarm_wait", "Wait instead of polling. Use task_ids to get one summary per ready task (events: [] on timeout), or task_id for a single summary. Each task resumes from its own cursor.", s.wait)
 
-	registerTaskTool(s, "swarm_status", "Fetch compact task status, including numbered assignments, deliveries, verification, pending clarifications, merge pauses and next action. Use swarm_board with seqs for original posts, or detail=true for the full snapshot.", s.status)
+	registerTool(s, "swarm_status", "Read one task by task_id, or use task_ids for a compact overview of workers, missing work, blockers and recent updates. For incremental updates pass next back as since_seqs, optionally with timeout_seconds. Never consumes wait notifications.", s.status)
 
 	registerTaskTool(s, "swarm_board", "Read append-only message board posts for a task without advancing the lead's read cursor.",
 		func(ctx context.Context, taskID string, q boardQuery) (*protocol.ListBoardResponse, error) {
@@ -161,19 +161,23 @@ func (s *Server) wait(ctx context.Context, args waitArgs) (any, error) {
 }
 
 type manageArgs struct {
-	AssignmentSeq int64   `json:"assignment_seq" mcp:"Use instead of delivery_seq to discard an unsubmitted isolated candidate. Stop an active candidate first."`
-	Action        string  `json:"action" mcp:"Operation to perform." enum:"stop,retry,switch_profile,accept,discard,merge,complete" required:"nonblank"`
-	ProfileID     string  `json:"profile_id" mcp:"New profile for switch_profile."`
-	Prompt        string  `json:"prompt" mcp:"Optional retry prompt."`
-	DeliverySeq   int64   `json:"delivery_seq" mcp:"Delivery number for accept or discard."`
-	DeliverySeqs  []int64 `json:"delivery_seqs" mcp:"Candidate delivery numbers for a group discard."`
-	RefSHA        string  `json:"ref_sha" mcp:"Verified version for accept."`
-	Summary       string  `json:"summary" mcp:"Required evidence for accept, reason for discard, or optional completion summary."`
-	Reason        string  `json:"reason" mcp:"Reason for stopping a worker or changing profile."`
+	AssignmentSeq  int64   `json:"assignment_seq" mcp:"Discard an unsubmitted independent review or isolated candidate. Stop an active worker first."`
+	ReplacementSeq int64   `json:"replacement_seq" mcp:"Optional delivery number of the review replacing a discarded assignment."`
+	Action         string  `json:"action" mcp:"Operation to perform." enum:"stop,retry,switch_profile,accept,discard,merge,complete" required:"nonblank"`
+	ProfileID      string  `json:"profile_id" mcp:"New profile for switch_profile."`
+	Prompt         string  `json:"prompt" mcp:"Optional retry prompt."`
+	DeliverySeq    int64   `json:"delivery_seq" mcp:"Delivery number for accept or discard."`
+	DeliverySeqs   []int64 `json:"delivery_seqs" mcp:"Candidate delivery numbers for a group discard."`
+	RefSHA         string  `json:"ref_sha" mcp:"Verified version for accept."`
+	Summary        string  `json:"summary" mcp:"Required evidence for accept, reason for discard, or optional completion summary."`
+	Reason         string  `json:"reason" mcp:"Reason for stopping a worker or changing profile."`
 	protocol.MergeRequest
 }
 
 func (s *Server) manage(ctx context.Context, id string, args manageArgs) (any, error) {
+	if args.ReplacementSeq != 0 && args.Action != "discard" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "replacement_seq requires discard")
+	}
 	switch args.Action {
 	case "stop":
 		return s.backend.StopWorker(ctx, id, args.WorkerID, protocol.StopWorkerRequest{Reason: args.Reason})
@@ -192,7 +196,7 @@ func (s *Server) manage(ctx context.Context, id string, args manageArgs) (any, e
 		if args.Action == "discard" {
 			result = protocol.VerdictDiscard
 		}
-		return s.verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: args.AssignmentSeq, ActorID: protocol.MemberLead, DeliverySeq: args.DeliverySeq, DeliverySeqs: args.DeliverySeqs, RefSHA: args.RefSHA, Result: result, Summary: args.Summary})
+		return s.verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: args.AssignmentSeq, ReplacementSeq: args.ReplacementSeq, ActorID: protocol.MemberLead, DeliverySeq: args.DeliverySeq, DeliverySeqs: args.DeliverySeqs, RefSHA: args.RefSHA, Result: result, Summary: args.Summary})
 	case "merge":
 		return s.backend.Merge(ctx, id, args.MergeRequest)
 	case "complete":

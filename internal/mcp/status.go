@@ -7,10 +7,22 @@ import (
 )
 
 type statusArgs struct {
-	Detail bool `json:"detail,omitempty" mcp:"Return the full task snapshot. Defaults to compact status."`
+	TaskID string `json:"task_id,omitempty" mcp:"Single task ID. Omit for a multi-task overview."`
+	Detail bool   `json:"detail,omitempty" mcp:"Return the full single-task snapshot. Defaults to compact status."`
+	protocol.OverviewRequest
 }
 
-func (s *Server) status(ctx context.Context, taskID string, args statusArgs) (any, error) {
+func (s *Server) status(ctx context.Context, args statusArgs) (any, error) {
+	if args.TaskIDs != nil || args.SinceSeqs != nil || args.TimeoutSeconds != 0 {
+		if args.TaskID != "" || args.Detail {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id and detail are for single-task status only")
+		}
+		return s.backend.Overview(ctx, args.OverviewRequest)
+	}
+	taskID := s.resolveMCPTaskID(args.TaskID)
+	if taskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide task_id or task_ids")
+	}
 	snapshot, err := s.backend.GetTask(ctx, taskID)
 	if err != nil || args.Detail {
 		return snapshot, err
@@ -40,6 +52,7 @@ type taskStatus struct {
 	PendingClarifications []clarificationStatus        `json:"pending_clarifications,omitempty"`
 	WaitingMerge          []protocol.MergeConflictInfo `json:"waiting_merge,omitempty"`
 	Verification          string                       `json:"verification"`
+	ReadyToComplete       bool                         `json:"ready_to_complete,omitempty"`
 	LatestBoardSeq        int64                        `json:"latest_board_seq"`
 	UnreadLeadCount       int                          `json:"unread_lead_count"`
 	NextAction            string                       `json:"next_action,omitempty"`
@@ -50,6 +63,7 @@ type workerStatus struct {
 	Name             string                `json:"name"`
 	Role             protocol.WorkerRole   `json:"role"`
 	Status           protocol.WorkerStatus `json:"status"`
+	LastError        string                `json:"last_error,omitempty"`
 	WaitingOn        string                `json:"waiting_on,omitempty"`
 	AssignedVerifier string                `json:"assigned_verifier,omitempty"`
 	WorktreePath     string                `json:"worktree_path,omitempty"`
@@ -70,6 +84,8 @@ type assignmentStatus struct {
 }
 
 type deliveryStatus struct {
+	WorkspaceWarning string `json:"workspace_warning,omitempty"`
+
 	Seq           int64                   `json:"seq"`
 	AssignmentSeq int64                   `json:"assignment_seq"`
 	AuthorID      string                  `json:"author_id"`
@@ -92,6 +108,7 @@ func compactStatus(s *protocol.TaskSnapshot) taskStatus {
 	out := taskStatus{
 		Workers:         make([]workerStatus, 0, len(s.Workers)),
 		Verification:    s.Verification,
+		ReadyToComplete: s.ReadyToComplete,
 		LatestBoardSeq:  s.LatestBoardSeq,
 		UnreadLeadCount: s.UnreadLeadCount,
 		NextAction:      s.NextAction,
@@ -111,7 +128,7 @@ func compactStatus(s *protocol.TaskSnapshot) taskStatus {
 	for _, w := range s.Workers {
 		out.Workers = append(out.Workers, workerStatus{
 			ID: w.ID, Name: w.Name, Role: w.Role,
-			Status: w.Status, WaitingOn: waitingOn[w.ID], AssignedVerifier: w.AssignedVerifier,
+			Status: w.Status, LastError: w.FailureSummary(), WaitingOn: waitingOn[w.ID], AssignedVerifier: w.AssignedVerifier,
 			WorktreePath: w.WorktreePath, BranchName: w.BranchName, VerifiedSHA: w.VerifiedSHA,
 		})
 	}
@@ -146,7 +163,8 @@ func compactDelivery(d protocol.Delivery) deliveryStatus {
 		d.VerifiedRef = ""
 	}
 	return deliveryStatus{
-		Seq: d.Seq, AssignmentSeq: d.AssignmentSeq, AuthorID: d.AuthorID, VerifierID: d.VerifierID,
+		WorkspaceWarning: d.WorkspaceWarning,
+		Seq:              d.Seq, AssignmentSeq: d.AssignmentSeq, AuthorID: d.AuthorID, VerifierID: d.VerifierID,
 		VersionKind: d.VersionKind, VersionRef: d.VersionRef, VerifiedRef: d.VerifiedRef,
 		Status: d.Status, VerdictSeq: d.VerdictSeq, VerdictBy: d.VerdictBy,
 	}

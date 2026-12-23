@@ -174,6 +174,19 @@ func (s *Store) AppendDelivery(ctx context.Context, post protocol.BoardPost, d p
 			(a.VerifierID != "" && a.VerifierID != d.VerifierID) {
 			return protocol.Errorf(protocol.ErrConflict, "assignment #%d changed or is not open for this author", a.Seq)
 		}
+		// A reused worker can accidentally submit the new result under the
+		// original brief. Keep the previous report until replacement is explicit.
+		if a.LatestSubmit != 0 && a.Status != protocol.DeliveryFail && post.MetaInt64("previous_delivery_seq") != a.LatestSubmit {
+			var newer int64
+			if err := conn.QueryRowContext(ctx, `SELECT coalesce(min(seq),0) FROM assignments WHERE task_id=? AND round=? AND worker_id=?
+				AND seq>? AND status='pending' AND latest_submit_seq=0 AND json_array_length(covered_submits_json)=0`,
+				post.TaskID, round, a.WorkerID, a.Seq).Scan(&newer); err != nil {
+				return err
+			}
+			if newer != 0 {
+				return protocol.Errorf(protocol.ErrConflict, "assignment #%d already has delivery #%d. Use assignment_seq=%d for the newer assignment. To intentionally replace #%d, retry with previous_delivery_seq=%d", a.Seq, a.LatestSubmit, newer, a.LatestSubmit, a.LatestSubmit)
+			}
+		}
 		// A revision can arrive while the previous prompt is still running,
 		// even before its first submission. Bind the result to the exact
 		// instructions the worker saw, under the same writer lock.
@@ -373,9 +386,9 @@ func syncTaskStatus(ctx context.Context, conn *sql.Conn, id string) error {
 	return err
 }
 
-// DiscardDraft releases an unsubmitted candidate without inventing a delivery
-// or a commit. Once submitted, only that delivery's number can be judged.
-func (s *Store) DiscardDraft(ctx context.Context, id string, seq int64, note string) (protocol.BoardPost, error) {
+// DiscardAssignment retires an unsubmitted draft or independent review.
+// A replacement is evidence for the lead's decision, never a verdict on it.
+func (s *Store) DiscardAssignment(ctx context.Context, id string, seq, replacement int64, note string) (protocol.BoardPost, error) {
 	var post protocol.BoardPost
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		round, err := requireTaskOpenRound(ctx, conn, id)
@@ -383,19 +396,34 @@ func (s *Store) DiscardDraft(ctx context.Context, id string, seq int64, note str
 			return err
 		}
 		var workerID, name string
-		err = conn.QueryRowContext(ctx, `SELECT w.id,w.name FROM assignments a JOIN workers w ON w.id=a.worker_id
-          JOIN tasks t ON t.id=a.task_id WHERE a.task_id=? AND a.seq=? AND a.round=? AND t.isolated=1
-          AND w.worktree_scope='isolated' AND w.status IN ('idle','stopped','failed','quota_exhausted')
-          AND a.type='implementation' AND a.latest_submit_seq=0 AND a.status='pending'`, id, seq, round).Scan(&workerID, &name)
+		var kind protocol.AssignmentType
+		err = conn.QueryRowContext(ctx, `SELECT w.id,w.name,a.type FROM assignments a JOIN workers w ON w.id=a.worker_id
+          JOIN tasks t ON t.id=a.task_id WHERE a.task_id=? AND a.seq=? AND a.round=? AND w.round=a.round
+          AND w.status IN ('idle','stopped','failed','quota_exhausted') AND a.latest_submit_seq=0 AND a.status='pending'
+          AND ((a.type='implementation' AND t.isolated=1 AND w.worktree_scope='isolated')
+            OR (a.type='review' AND w.role!='verifier' AND a.verifier_id='' AND json_array_length(a.covered_submits_json)=0))`,
+			id, seq, round).Scan(&workerID, &name, &kind)
 		if errors.Is(err, sql.ErrNoRows) {
-			return protocol.NewError(protocol.ErrConflict, "choose a stopped or idle unsubmitted isolated candidate; use the delivery number for submitted work")
+			return protocol.NewError(protocol.ErrConflict, "choose an inactive, unsubmitted independent review or isolated candidate; use the delivery number for submitted work")
 		}
 		if err != nil {
 			return err
 		}
+		meta := map[string]any{"assignment_seq": seq, "worker_id": workerID, "worker_name": name,
+			"target_worker_ids": []string{workerID}, "result": string(protocol.VerdictDiscard)}
+		if replacement != 0 {
+			d, err := currentDelivery(ctx, conn, id, round, replacement)
+			if err != nil {
+				return err
+			}
+			if kind != protocol.AssignmentReview || d.AssignmentType != protocol.AssignmentReview || d.AuthorID == workerID ||
+				(d.Status != protocol.DeliveryPass && d.Status != protocol.DeliveryPending) {
+				return protocol.NewError(protocol.ErrConflict, "replacement must be a current review from another member of this round")
+			}
+			meta["replacement_seq"] = replacement
+		}
 		post, err = insertBoardPostTx(ctx, conn, protocol.BoardPost{TaskID: id, Round: round, AuthorID: protocol.MemberLead,
-			Kind: protocol.PostVerdict, Body: note, Metadata: map[string]any{"assignment_seq": seq, "worker_id": workerID, "worker_name": name,
-				"target_worker_ids": []string{workerID}, "result": string(protocol.VerdictDiscard)}})
+			Kind: protocol.PostVerdict, Body: note, Metadata: meta})
 		if err != nil {
 			return err
 		}

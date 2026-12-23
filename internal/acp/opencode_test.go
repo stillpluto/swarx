@@ -3,6 +3,7 @@ package acp_test
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,66 @@ import (
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/tests/fakeacp"
 )
+
+func TestOpenCodeRebuildsOnlyMissingStartupBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name                                 string
+		missingMode, missingTools, permanent bool
+	}{
+		{name: "mode", missingMode: true},
+		{name: "tools", missingTools: true},
+		{name: "mode still missing", missingMode: true, permanent: true},
+		{name: "tools still missing", missingTools: true, permanent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var modes, bindings []string
+			turns := make(chan string, 2)
+			driver := acp.NewOpenCodeDriver(acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+				modes = append(modes, spec.Mode)
+				bindings = append(bindings, spec.ScopedMCPServer)
+				drop := len(modes) == 1 || tc.permanent
+				mode := spec.Mode
+				if drop && tc.missingMode {
+					mode = ""
+				}
+				if !drop || !tc.missingTools {
+					if err := os.Mkdir(spec.MCPServers[0].Env[protocol.EnvWorkerToolsReady], 0700); err != nil {
+						return nil, err
+					}
+				}
+				return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
+					Dialect: fakeacp.DialectOpenCode, OpenCodeMode: mode,
+					OnTurn: func(_ context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+						turns <- turn.Config["mode"]
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					},
+				})), nil
+			}))
+			spec := acp.SessionSpec{WorkerID: "w", Cwd: t.TempDir(), ScopedMCPServer: "swarx",
+				MCPServers: []acp.MCPServerConfig{{Name: "swarx", Command: "swarx", Env: map[string]string{}}}}
+			sess, err := driver.Open(t.Context(), spec)
+			if len(modes) != 2 || modes[0] == modes[1] || bindings[0] == bindings[1] || len(turns) != 0 || len(spec.MCPServers[0].Env) != 0 {
+				t.Fatalf("expected two private startup attempts and no prompt, got %d attempts, %d turns", len(modes), len(turns))
+			}
+			if tc.permanent {
+				if sess != nil || !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
+					t.Fatalf("worker ran without its binding: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			if _, err := sess.Prompt(t.Context(), "Review once"); err != nil {
+				t.Fatal(err)
+			}
+			if len(turns) != 1 || <-turns != modes[1] {
+				t.Fatal("expected exactly one turn with the second protected mode")
+			}
+		})
+	}
+}
 
 func TestOpenCodeWorkerSelectsAdvertisedConfiguration(t *testing.T) {
 	for _, tc := range []struct {

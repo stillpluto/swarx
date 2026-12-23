@@ -26,9 +26,10 @@ For explicitly requested [evidence sharing](references/task-context.md), enable 
 ## Direct the work
 
 1. **Assign.** Give each worker a scope, result and checks. Spawn creates the first numbered assignment. Use `swarm_post(kind=assignment, assignment_type=..., to=[name])` only for a separate deliverable.
-2. **Wait.** Continue independent work. When blocked, call `swarm_wait` with all live `task_ids` or one `task_id`. For `idle_without_delivery`, check the missing assignment and ask the worker to submit or clarify the blocker. On timeout, wait again if needed. Do not poll status, logs or boards. Use `swarm_board(task_id, seqs=[seq])` for specific evidence or `swarm_status(detail=true)` for a full snapshot.
+2. **Wait.** For one task use `swarm_wait(task_id=...)`. For several tasks use [one overview](references/operations.md#monitoring-and-recovery) with `swarm_status(task_ids=[...])`. Pass its `next` map back as `since_seqs` with `timeout_seconds=60` to wait, or without a timeout to drain `more` pages. Stop when `next` is empty. Avoid per-task polling. Use `swarm_board(task_id, seqs=[seq])` for specific evidence.
 3. **Decide.** Use `swarm_post(kind=revision, assignment_seq=N, body=...)` to redirect work in flight or invalidate a delivery. The worker resubmits under N with the latest revision number. Use directed progress for live notes without requiring resubmission and reply with `reply_to_seq` for clarification. Only the lead asks the user.
-4. **Close.** When the goal is met and work is in, use `swarm_manage(action=complete, summary=...)`. On new tasks, unpaired submissions need no separate verdict. They close as unverified. Report what was actually checked. Resolve blockers instead of cancelling or discarding required work.
+4. **Recover.** For `idle_without_delivery` check the missing assignment. For quota errors wait for reset or use an authorized alternative. When an independent reviewer is replaced, check the new report, stop the old worker if active, then use `swarm_manage(action=discard, assignment_seq=OLD, replacement_seq=NEW_DELIVERY, summary=...)`. Keep mandatory checks intact.
+5. **Close.** When the goal is met and work is in, use `swarm_manage(action=complete, summary=...)`. Check any `workspace_warning` against the assigned path and tree. Unpaired submissions can close unverified on new tasks. Record actual checks with `accept`.
 
 ## Verification and authorization
 

@@ -368,7 +368,7 @@ func (c *Client) Submit(ctx context.Context, taskID string, req protocol.SubmitR
 func (c *Client) Verdict(ctx context.Context, taskID string, req protocol.VerdictRequest) (*protocol.VerdictResponse, error) {
 	if req.AssignmentSeq != 0 {
 		if req.AssignmentSeq < 0 || req.DeliverySeq != 0 || len(req.DeliverySeqs) > 0 || req.Result != protocol.VerdictDiscard {
-			return nil, protocol.NewError(protocol.ErrInvalidArgument, "assignment_seq is only for discarding an unsubmitted candidate")
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "assignment_seq is only for discarding an unsubmitted assignment")
 		}
 	} else if (req.DeliverySeq == 0) == (len(req.DeliverySeqs) == 0) || req.DeliverySeq < 0 {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide delivery_seq or delivery_seqs")
@@ -392,6 +392,13 @@ func (c *Client) Wait(ctx context.Context, taskID string, req protocol.WaitReque
 		return nil, err
 	}
 	return waitFor[protocol.WaitResponse](ctx, c, taskResource.path(taskID, "wait"), req, req.TimeoutSeconds)
+}
+
+func (c *Client) Overview(ctx context.Context, req protocol.OverviewRequest) (*protocol.OverviewResponse, error) {
+	if _, err := req.IDs(); err != nil {
+		return nil, err
+	}
+	return waitFor[protocol.OverviewResponse](ctx, c, protocol.PathTasks+"/status", req, req.TimeoutSeconds)
 }
 
 func (c *Client) WaitMany(ctx context.Context, req protocol.WaitManyRequest) (*protocol.WaitManyResponse, error) {

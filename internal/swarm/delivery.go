@@ -99,6 +99,12 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 	}
 	meta := map[string]any{"worker_id": w.ID, "worker_name": w.Name, "assignment_seq": a.Seq, "assignment_type": string(a.Type),
 		"worktree_path": w.WorktreePath, "branch_name": w.BranchName, "verify_commands": req.VerifyCommands, "sample_paths": req.SamplePaths}
+	if req.PreviousDeliverySeq != 0 {
+		if req.PreviousDeliverySeq != a.LatestSubmit {
+			return out, protocol.NewError(protocol.ErrConflict, "previous_delivery_seq does not match the current delivery")
+		}
+		meta["previous_delivery_seq"] = req.PreviousDeliverySeq
+	}
 	if req.RevisionSeq != 0 {
 		meta["revision_seq"] = req.RevisionSeq
 	}
@@ -115,6 +121,12 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 			return out, protocol.NewError(protocol.ErrConflict, "workspace is no longer available for versioned submission")
 		}
 		meta["changed_files"], meta["patch_summary"] = anchor.ChangedFiles, cmp.Or(req.PatchSummary, anchor.PatchSummary)
+		if d.WorktreeScope == protocol.WorktreeShared && d.VersionKind == protocol.VersionTree && !anchor.HasChanges {
+			// A shared implementation can legitimately have nothing to edit.
+			// Keep the actual tree, but surface exactly what was captured.
+			d.WorkspaceWarning = "Snapshot matches HEAD. If edits were expected, check the assigned worktree_path before accepting."
+			meta["workspace_warning"] = d.WorkspaceWarning
+		}
 	}
 	if req.RefSHA != "" && req.RefSHA != d.VersionRef {
 		return out, protocol.NewError(protocol.ErrSHADrift, "supplied revision does not match the submitted version")
@@ -158,14 +170,14 @@ func (c *Coordinator) Verdict(ctx context.Context, id string, req protocol.Verdi
 	if !req.Result.Valid() || req.Summary == "" {
 		return out, protocol.NewError(protocol.ErrInvalidArgument, "provide a verdict and summary")
 	}
-	if req.AssignmentSeq != 0 {
+	if req.AssignmentSeq != 0 || req.ReplacementSeq != 0 {
 		if req.ActorID != "" && req.ActorID != protocol.MemberLead {
-			return out, protocol.NewError(protocol.ErrForbidden, "only lead can discard a candidate")
+			return out, protocol.NewError(protocol.ErrForbidden, "only lead can discard an assignment")
 		}
-		if req.Result != protocol.VerdictDiscard || req.AssignmentSeq < 0 || req.DeliverySeq != 0 || len(req.DeliverySeqs) > 0 || req.ReviewAssignmentSeq != 0 || req.RefSHA != "" {
-			return out, protocol.NewError(protocol.ErrInvalidArgument, "use assignment_seq only to discard an unsubmitted candidate")
+		if req.Result != protocol.VerdictDiscard || req.AssignmentSeq <= 0 || req.ReplacementSeq < 0 || req.DeliverySeq != 0 || len(req.DeliverySeqs) > 0 || req.ReviewAssignmentSeq != 0 || req.RefSHA != "" {
+			return out, protocol.NewError(protocol.ErrInvalidArgument, "use assignment_seq only to discard an unsubmitted assignment")
 		}
-		post, err := c.store.DiscardDraft(ctx, id, req.AssignmentSeq, req.Summary)
+		post, err := c.store.DiscardAssignment(ctx, id, req.AssignmentSeq, req.ReplacementSeq, req.Summary)
 		if err != nil {
 			return out, err
 		}

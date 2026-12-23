@@ -218,6 +218,48 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 	}
 }
 
+func TestAntigravityQuotaMessageReachesLead(t *testing.T) {
+	ctx := t.Context()
+	reg := acp.NewRegistry()
+	testutil.NoError(t, reg.Register(acp.NewACPDriver(acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+			return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
+				Dialect: fakeacp.DialectAntigravity,
+				OnTurn: func(ctx context.Context, tc *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+					tc.SendMessage(ctx, "⚠ Individual quota reached. Please upgrade your ")
+					tc.SendMessage(ctx, "subscription to increase your limits. Resets in 15s.\n")
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+			})), nil
+		}))))
+	h := newHarness(t, func(cfg *Config) {
+		cfg.Runtime = nil
+		cfg.ACPPool = acp.NewClientPool(reg)
+	})
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Quota notice"}).ID
+	w, err := h.lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "check", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
+	testutil.NoError(t, err)
+	r, err := h.lead.Wait(ctx, id, protocol.WaitRequest{TimeoutSeconds: 3})
+	testutil.NoError(t, err)
+	ev := r.Event
+	if ev.WorkerID != w.Worker.ID || ev.WorkerName != "check" || ev.Post == nil || ev.Post.Kind != protocol.PostEscalation ||
+		ev.ErrorCode != protocol.ErrQuotaExhausted || ev.Retryable == nil || !*ev.Retryable || !strings.Contains(ev.Compact().Summary, "Retry after 20") {
+		t.Fatalf("want a quota escalation with reset time, got %+v", ev)
+	}
+	s, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if s.Workers[0].Status != protocol.WorkerQuotaExhausted || !strings.Contains(s.NextAction, "Quota exhausted") || s.UnreadLeadCount != 0 {
+		t.Fatalf("unexpected worker status or extra reminder: %s %q unread=%d", s.Workers[0].Status, s.NextAction, s.UnreadLeadCount)
+	}
+	_, err = h.lead.Verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: w.AssignmentPost.Seq, Result: protocol.VerdictDiscard, Summary: "Withdraw unavailable review"})
+	testutil.NoError(t, err)
+	overview, err := h.lead.Overview(ctx, protocol.OverviewRequest{SinceSeqs: map[string]int64{id: 0}})
+	testutil.NoError(t, err)
+	if len(overview.Tasks[0].Updates) != 0 || len(overview.Tasks[0].Workers) != 0 || overview.Tasks[0].ReadyToComplete {
+		t.Fatal("withdrawn review caused another quota alert or counted as a result")
+	}
+}
+
 func TestDaemonSynthesizedCodexSelfUsesForegroundModel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

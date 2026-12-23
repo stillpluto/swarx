@@ -160,6 +160,7 @@ type WorkerRuntimeState struct {
 // TaskSnapshot is the single server-authoritative status view consumed by CLI,
 // MCP (`swarm_status`), and the local read-only web viewer.
 type TaskSnapshot struct {
+	ReadyToComplete       bool                  `json:"ready_to_complete,omitempty"`
 	Verification          string                `json:"verification"`
 	Task                  Task                  `json:"task"`
 	Workspace             Workspace             `json:"workspace"`
@@ -264,10 +265,11 @@ type ListBoardResponse struct {
 
 // SubmitRequest is used by `worker_submit` to deliver code changes or a review/investigation report.
 type SubmitRequest struct {
-	RevisionSeq   int64  `json:"revision_seq,omitempty" mcp:"After a revision, include its latest post number for this assignment. Otherwise omit."`
-	WorkerID      string `json:"worker_id,omitempty"`
-	AssignmentSeq int64  `json:"assignment_seq,omitempty" mcp:"Board sequence of the assignment being delivered (may be omitted if only one open assignment exists in this round)."`
-	Summary       string `json:"summary" mcp:"Summary of changes, findings, and checks run." required:"nonblank"`
+	PreviousDeliverySeq int64  `json:"previous_delivery_seq,omitempty" mcp:"Only to intentionally replace an existing delivery while a newer assignment awaits a first submission. Provide the delivery being replaced."`
+	RevisionSeq         int64  `json:"revision_seq,omitempty" mcp:"After a revision, include its latest post number for this assignment. Otherwise omit."`
+	WorkerID            string `json:"worker_id,omitempty"`
+	AssignmentSeq       int64  `json:"assignment_seq,omitempty" mcp:"Board sequence of the assignment being delivered (may be omitted if only one open assignment exists in this round)."`
+	Summary             string `json:"summary" mcp:"Summary of changes, findings, and checks run." required:"nonblank"`
 
 	Verifiers      []string `json:"verifiers,omitempty" mcp:"Optional single verifier. Cannot override a paired verifier. Defaults to the paired verifier or lead."`
 	RefSHA         string   `json:"ref_sha,omitempty" mcp:"Optional pre-committed HEAD SHA anchor."`
@@ -287,6 +289,7 @@ type SubmitResponse struct {
 // VerdictRequest records a unified verdict (`pass`, `fail`, or `discard`) on one
 // or more deliveries. Shared by `worker_verdict` and lead `swarm_manage`.
 type VerdictRequest struct {
+	ReplacementSeq      int64   `json:"replacement_seq,omitempty"`
 	ReviewAssignmentSeq int64   `json:"review_assignment_seq,omitempty" mcp:"For delivery_seqs, the exact review assignment number that dispatched this combined check."`
 	AssignmentSeq       int64   `json:"assignment_seq,omitempty"`
 	ActorID             string  `json:"actor_id,omitempty"`

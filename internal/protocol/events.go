@@ -15,6 +15,8 @@ type WaitEvent struct {
 	AssignmentSeq int64                 `json:"assignment_seq,omitempty"`
 	Timestamp     time.Time             `json:"timestamp"`
 	Summary       string                `json:"summary,omitempty"`
+	ErrorCode     ErrorCode             `json:"error_code,omitempty"`
+	Retryable     *bool                 `json:"retryable,omitempty"`
 	WorkerID      string                `json:"worker_id,omitempty"`
 	WorkerName    string                `json:"worker_name,omitempty"`
 	Post          *BoardPost            `json:"post,omitempty"`

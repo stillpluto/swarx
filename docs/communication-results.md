@@ -49,6 +49,25 @@ swarx post --task TASK --to trace,probe --body "请讨论换行字段的预期�
 - **等待。** `status`、`board` 和 `view` 不消费待办。`wait` 默认从服务端等待游标继续。`wait --since-seq 0` 从本轮开头重放仍有效的事件，不推进默认游标。按页读板时，用返回的 `latest_seq` 获取下一页。
 - **多任务等待。** 用 `swarm_wait` 传入 `{"task_ids":["a","b"]}`，或执行 `swarx --json wait --task a --task b`。任一任务有待办即返回，每个就绪任务按输入顺序各返回一条摘要，只推进相应任务的游标。超时返回 `events: []`。再次等待可取下一条。需要原文时，按返回的 `task_id` 和 `seq` 调用 `swarm_board`，将编号放入 `seqs`。重放请单独使用 `task_id` 和 `since_seq`。
 
+## 多任务总览和异常恢复
+
+前台第一次调用 `swarm_status({"task_ids":["A","B"]})`，一次查看两个任务的待办、缺交编号、成员最近活动和每项任务最近五条有效通知。需要原文时按任务和帖号读板。继续等待时，把返回的 `next` 原样传给 `since_seqs`，例如 `swarm_status({"since_seqs":{"A":12,"B":31},"timeout_seconds":60})`。终端用法如下。
+
+```sh
+swarx --json status --task A,B
+swarx --json status --since-seqs '{"A":12,"B":31}' --timeout 60
+```
+
+首次查询的 `earlier` 表示还有更早的通知，可从序号 0 重读。本轮增量按时间顺序返回，遇到 `more` 立即用新的 `next` 续读。任务关闭后自动退出 `next`。总览不会消费 `wait` 队列，建议选一种方式持续跟进，避免重复处理。出现 `ready_to_complete` 时仍须核对实际目标，结单时还会复查已验收版本。
+
+收到额度提示后，等待恢复或切换到获准的配置。若新成员的报告 #11 已覆盖旧的独立审查指派 #3，先核对报告并停止仍在执行的旧成员，再执行以下操作。
+
+```sh
+swarx verdict --task A --result discard --assignment-seq 3 --replacement-seq 11 --summary "替代报告覆盖相同检查"
+```
+
+独立审查不再需要时可省略替代编号。已交付的工作仍按交付编号裁决。不能借此跳过配对验收或整体验收。若成员把新结果误交到已有报告的旧指派，按错误提示改用新编号。确需替换旧报告时，用 `previous_delivery_seq` 确认要替换的交付。
+
 ## 自动复验
 
 ```sh

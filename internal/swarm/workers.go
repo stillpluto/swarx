@@ -214,7 +214,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 		if preOpened != nil {
 			err = errors.Join(err, preOpened.Close())
 		}
-		err = errors.Join(err, c.setWorkerStatus(context.WithoutCancel(ctx), task.ID, worker.ID, protocol.WorkerFailed, err.Error()))
+		err = errors.Join(err, c.setWorkerStatus(context.WithoutCancel(ctx), task.ID, worker.ID, failureStatus(err), err.Error()))
 	}()
 	var resumeID string
 	var restored bool
@@ -653,19 +653,31 @@ func (r *workerRunner) run() {
 	}
 }
 
+func failureStatus(err error) protocol.WorkerStatus {
+	if protocol.IsCode(err, protocol.ErrQuotaExhausted) {
+		return protocol.WorkerQuotaExhausted
+	}
+	return protocol.WorkerFailed
+}
+
 func (r *workerRunner) handleTurnError(err error) {
 	if r.ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	status := protocol.WorkerFailed
-	if protocol.IsCode(err, protocol.ErrQuotaExhausted) {
-		status = protocol.WorkerQuotaExhausted
-	}
+	status := failureStatus(err)
 	if saveErr := r.coord.setWorkerStatus(context.Background(), r.taskID, r.workerID, status, err.Error()); saveErr != nil {
 		log.Printf("record worker failure: %v", saveErr)
 		return
 	}
-	p, postErr := r.coord.store.AppendRoundPost(context.Background(), protocol.BoardPost{TaskID: r.taskID, AuthorID: protocol.MemberMonitor, Kind: protocol.PostEscalation, Recipients: []string{protocol.MemberLead}, Body: fmt.Sprintf("Worker @%s %s. Check status and retry or switch profile.", r.name, status), Metadata: map[string]any{"worker_id": r.workerID, "worker_name": r.name}}, r.round)
+	failed := protocol.Worker{Status: status, LastError: err.Error()}
+	meta := map[string]any{"worker_id": r.workerID, "worker_name": r.name, "error_code": string(protocol.CodeOf(err))}
+	if pe, ok := errors.AsType[*protocol.Error](err); ok {
+		meta["retryable"] = pe.Retryable
+	}
+	p, postErr := r.coord.store.AppendRoundPost(context.Background(), protocol.BoardPost{
+		TaskID: r.taskID, AuthorID: protocol.MemberMonitor, Kind: protocol.PostEscalation, Recipients: []string{protocol.MemberLead},
+		Body: fmt.Sprintf("Worker @%s failed. %s", r.name, failed.FailureSummary()), Metadata: meta,
+	}, r.round)
 	if postErr != nil {
 		log.Printf("record worker failure event: %v", postErr)
 		return

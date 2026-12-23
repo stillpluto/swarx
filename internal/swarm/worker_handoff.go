@@ -28,6 +28,9 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker, 
 	}
 	b.WriteString("worker_post(to) for useful updates only. End turn to wait. No polling.\n")
 	b.WriteString("Independent review/investigation (read-only) or implementation: worker_submit(assignment_seq) once per assignment. Rework: same ID, changes only.\n")
+	if w.Driver == protocol.AgentOpenCode {
+		b.WriteString("In OpenCode Code Mode search for worker_submit and call the returned path under this session's swarx-prefixed server. Never guess a server name or use a shell to submit.\n")
+	}
 	b.WriteString("Target checks. Report outcome, evidence paths and risks (simple work ≤500 chars). Never repeat the report in progress or final text.\n")
 	if w.Role == protocol.RoleVerifier {
 		b.WriteString("Paired check: await and test exact worktree_path/ref_sha. Use worker_verdict(delivery_seq, result=pass/fail, summary). Combined check: test all requirements at assigned path/ref. Send review_assignment_seq and all delivery_seqs from covered_submits. On drift ask lead to reassign. No second report.\n")
@@ -35,7 +38,7 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker, 
 		if w.BranchName != "" {
 			fmt.Fprintf(b, "Branch %s: submit uncommitted edits as a tree. Commit only if explicitly authorized.\n", w.BranchName)
 		} else {
-			b.WriteString("Keep shared edits uncommitted and unstaged; preserve others' changes.\n")
+			b.WriteString("Keep shared edits uncommitted and unstaged; preserve others' changes. Only this checkout is captured. If another worktree is needed, ask lead before editing.\n")
 		}
 	}
 }
@@ -104,6 +107,9 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 	var b strings.Builder
 	for _, p := range posts {
 		fmt.Fprintf(&b, "#%d [%s] @%s: %s\n", p.Seq, p.Kind, p.AuthorID, truncatePromptBlock(p.Body, 4096))
+		if p.Kind == protocol.PostAssignment && p.Metadata["covered_submits"] == nil {
+			fmt.Fprintf(&b, "assignment_seq=%d\n", p.Seq)
+		}
 		if p.Kind == protocol.PostRevision {
 			assignmentSeq := p.MetaInt64("assignment_seq")
 			fmt.Fprintf(&b, "This updates assignment #%d.", assignmentSeq)

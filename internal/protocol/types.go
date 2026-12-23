@@ -5,6 +5,10 @@ import (
 	"time"
 )
 
+// EnvWorkerToolsReady is a per-launch acknowledgement path for the scoped
+// OpenCode MCP process. It carries no credentials.
+const EnvWorkerToolsReady = "SWARX_WORKER_TOOLS_READY"
+
 // MCPServerConfig describes a stdio MCP server injected into a worker session.
 type MCPServerConfig struct {
 	Name    string            `json:"name"`
@@ -72,6 +76,36 @@ type Worker struct {
 	LastError             string          `json:"last_error,omitempty"`
 	LastActivityAt        *time.Time      `json:"last_activity_at,omitempty"`
 	UpdatedAt             time.Time       `json:"updated_at"`
+}
+
+// FailureSummary is safe to include in compact status and durable notices.
+// Never forward arbitrary driver output, RPC data or a stop reason.
+func (w Worker) FailureSummary() string {
+	if w.Status == WorkerQuotaExhausted {
+		if raw, ok := strings.CutPrefix(w.LastError, "quota_exhausted: provider quota exhausted until "); ok {
+			if reset, err := time.Parse(time.RFC3339, raw); err == nil {
+				return "Quota exhausted. Retry after " + reset.UTC().Format(time.RFC3339) + " or switch profile."
+			}
+		}
+		return "Quota exhausted. Retry after reset or switch profile."
+	}
+	if w.Status != WorkerFailed {
+		return ""
+	}
+	switch {
+	case strings.Contains(w.LastError, "Unknown model ID:"):
+		return "Driver rejected the model. Refresh the catalog or switch profile."
+	case strings.Contains(w.LastError, "OpenCode worker mode"):
+		return "OpenCode worker mode unavailable. Check the client configuration and retry."
+	case strings.Contains(w.LastError, "OpenCode worker tools"):
+		return "OpenCode worker tools unavailable. Check MCP startup and retry."
+	case strings.HasPrefix(w.LastError, "unauthorized:"):
+		return "Check driver authentication before retrying."
+	case strings.HasPrefix(w.LastError, "timeout:"):
+		return "Driver timed out. Check status before retrying."
+	default:
+		return "Check detailed status before retrying or switching profile."
+	}
 }
 
 // WorkspaceScope returns the effective working directory scope for a worker.
@@ -158,6 +192,8 @@ func (p *BoardPost) MetaStrings(key string) []string {
 
 // Delivery is the materialized state of a worker submission and its latest verdict.
 type Delivery struct {
+	WorkspaceWarning string `json:"workspace_warning,omitempty"`
+
 	VerifiedRef    string         `json:"verified_ref,omitempty"` // a combined check can verify a later tree or commit
 	Seq            int64          `json:"seq"`
 	TaskID         string         `json:"task_id"`

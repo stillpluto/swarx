@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -18,12 +19,62 @@ import (
 
 const openCodeConfigContent = "OPENCODE_CONFIG_CONTENT"
 
+var (
+	missingOpenCodeMode  = protocol.NewError(protocol.ErrDriverUnavailable, "OpenCode worker mode was not advertised").WithRetryable(true)
+	missingOpenCodeTools = protocol.NewError(protocol.ErrDriverUnavailable, "OpenCode worker tools were not listed by the client").WithRetryable(true)
+)
+
 // NewOpenCodeDriver uses OpenCode's native stdio ACP entry point.
 func NewOpenCodeDriver(opts ...ACPDriverOption) *ACPDriver {
 	return NewACPDriver(NewCustomAdapter(CustomAdapterConfig{
 		Name: protocol.AgentOpenCode, Binary: "opencode", Args: []string{"acp"},
 		ModelConfigID: "model", ThoughtConfigID: "effort",
 	}), opts...)
+}
+
+// Retry only a missing startup binding, never a prompt or an authorization
+// failure. A failed load already has a fresh-session fallback in the runner.
+func (d *ACPDriver) openOpenCode(ctx context.Context, spec SessionSpec) (Session, error) {
+	session, err := d.openOpenCodeOnce(ctx, spec)
+	if (err == missingOpenCodeMode || err == missingOpenCodeTools) && spec.ResumeSessionID == "" && ctx.Err() == nil {
+		return d.openOpenCodeOnce(ctx, spec)
+	}
+	return session, err
+}
+
+func (d *ACPDriver) openOpenCodeOnce(ctx context.Context, input SessionSpec) (Session, error) {
+	spec, err := prepareOpenCodeSession(input)
+	if err != nil {
+		return nil, err
+	}
+	if spec.ScopedMCPServer == "" || spec.WorkerID == "" {
+		return d.openSession(ctx, spec)
+	}
+	// session/new can succeed even when the injected stdio service never
+	// starts. Require this launch's tools/list before spending a worker turn.
+	dir, err := os.MkdirTemp("", "swarx-mcp-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	ready := filepath.Join(dir, "listed")
+	env := make(map[string]string, len(spec.MCPServers[0].Env)+1)
+	maps.Copy(env, spec.MCPServers[0].Env)
+	env[protocol.EnvWorkerToolsReady] = ready
+	spec.MCPServers[0].Env = env
+	session, err := d.openSession(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(ready); err == nil && info.IsDir() {
+		return session, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.Join(err, session.Close())
+	}
+	if err := session.Close(); err != nil {
+		return nil, errors.Join(missingOpenCodeTools, err)
+	}
+	return nil, missingOpenCodeTools
 }
 
 func prepareOpenCodeSession(spec SessionSpec) (SessionSpec, error) {
@@ -126,6 +177,9 @@ func prepareOpenCodeSession(spec SessionSpec) (SessionSpec, error) {
 func (s *ACPSession) setOpenCodeOption(ctx context.Context, category, id, value string) error {
 	option, found := s.findConfigOption(category, id)
 	if !found || !choiceSupported(option.Choices, value) {
+		if id == "mode" {
+			return missingOpenCodeMode
+		}
 		return protocol.Errorf(protocol.ErrInvalidArgument, "OpenCode does not advertise %s option value %q", id, value)
 	}
 	opts, err := s.setConfigOption(ctx, option.ID, value)
