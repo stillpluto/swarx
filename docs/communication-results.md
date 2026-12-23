@@ -38,7 +38,7 @@ swarx post --task TASK --to trace,probe --body "请讨论换行字段的预期�
 
 ## 派工、验收与等待
 
-- **派工。** `spawn` 一次生成一张带编号的指派。修改原任务用 `post --kind revision --assignment-seq 1 --body "补查空输入"`。发出补充要求后，原交付立即失效，历史可查。原成员沿用编号 1 重交。新增独立工作用 `post --kind assignment --assignment-type implementation --to NAME --body "…"`。调查和评审使用 `review`。
+- **派工。** `spawn` 一次生成一张带编号的指派。修改原任务用 `post --kind revision --assignment-seq 1 --body "补查空输入"`。发出补充要求后，原交付立即失效，历史可查。若最新修订是看板第 7 条，原成员用 `assignment_seq=1, revision_seq=7` 重交，漏填或填旧编号都会被拒绝。无修订时省略 `revision_seq`。修订可调整正在进行的工作，普通 `progress` 留到下次收信。新增独立工作用 `post --kind assignment --assignment-type implementation --to NAME --body "…"`。调查和评审使用 `review`。
 - **澄清。** 成员调用 `worker_ask_lead` 提出问题。负责人用 `post --kind reply --reply-to-seq NUMBER --body "…"` 回答。所有问题都已回复后，成员才继续工作。
 - **送验。** 配对验证员停止时，送验保留给原成员。重试后验证员收到原编号和证据。`fail` 把问题发回原作者，返工沿用指派编号，产生新交付编号。旧裁决不能覆盖新交付。
 - **整体验收。** 负责人向验证员发出 `review` 指派，用 `--covered-submits 5,8` 指定交付编号。共享目录由共享验证员检查派验时的 Git 树。独立分支只允许合并检查同一作者在该分支上的交付，须包含最终提交的送验编号。验证员在派验帖的 `worktree_path` 上按 `ref_sha` 检查全部要求，用 `worker_verdict` 提供 `review_assignment_seq`、完整的 `delivery_seqs`、结论和证据。重新派验后必须使用新指派编号。独立消息轮次仍限原配对验证员，无法统一派验时请作者在最终版本上重新送验旧指派。

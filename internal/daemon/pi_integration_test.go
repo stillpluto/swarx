@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -162,5 +163,72 @@ func TestPiNativeDriverSelfCatalogGuardAndSwitch(t *testing.T) {
 	}
 	if obs2.ResumeID != "" || obs2.Model != "ollama/default-a" || obs2.Thinking != "medium" {
 		t.Fatalf("expected reverted self to run fresh with driver defaults, got %+v", obs2)
+	}
+}
+
+func TestPiSteeringThroughPool(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	prompts := make(chan fakepi.Turn, 2)
+	updates := make(chan string, 2)
+	reg := acp.NewRegistry()
+	testutil.NoError(t, reg.Register(acp.NewPiDriver(acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+		return (fakepi.Config{
+			InitialState: fakepi.State{Model: fakepi.Model{Provider: "ollama", ID: "test", Name: "test"}, Thinking: "medium", SessionID: "steering", SessionFile: filepath.Join(spec.Env["SWARX_PI_SESSION_DIR"], "steering.jsonl")},
+			OnPrompt:     func(turn fakepi.Turn) { prompts <- turn },
+			OnSteer: func(turn fakepi.Turn, text string) {
+				turn.Send(map[string]any{"type": "message_end", "message": map[string]any{"role": "user", "content": []map[string]string{{"type": "text", "text": text}}}})
+				updates <- text
+			},
+		}).Open(ctx, spec)
+	}))))
+	_, cli, repo := startTestDaemon(t, func(cfg *Config) {
+		cfg.Runtime = nil
+		cfg.ACPPool = acp.NewClientPool(reg)
+		cfg.LookPath = fakeLookPath(map[string]string{"pi": "/fake/pi"})
+	})
+	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Review", LeadAgent: "pi", WorktreeMode: protocol.WorktreeOff})
+	testutil.NoError(t, err)
+	id := task.Task.ID
+	w, err := cli.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "reader", ProfileID: "self", InitialAssignment: protocol.AssignmentReview, Brief: "review inputs"})
+	testutil.NoError(t, err)
+	var original fakepi.Turn
+	select {
+	case original = <-prompts:
+	case <-ctx.Done():
+		t.Fatal("missing initial turn")
+	}
+	var seq int64
+	for _, body := range []string{"include empty", "include missing"} {
+		revision, err := cli.PostMessage(ctx, id, protocol.PostMessageRequest{AssignmentSeq: w.AssignmentPost.Seq, Kind: protocol.PostRevision, Body: body})
+		testutil.NoError(t, err)
+		seq = revision.Post.Seq
+		select {
+		case update := <-updates:
+			if !strings.Contains(update, body) {
+				t.Fatalf("wrong steering message: %q", update)
+			}
+		case <-prompts:
+			t.Fatal("steering started another prompt")
+		case <-ctx.Done():
+			t.Fatal("missing native steering")
+		}
+	}
+	original.Complete("done")
+	for {
+		snap, err := cli.GetTask(ctx, id)
+		testutil.NoError(t, err)
+		if snap.Workers[0].Status == protocol.WorkerIdle && snap.WorkerStates[0].Cursor.LastProcessedSeq == seq {
+			break
+		}
+		if snap.Workers[0].Status == protocol.WorkerFailed {
+			t.Fatal(snap.Workers[0].LastError)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-prompts:
+		t.Fatal("replayed acknowledged revisions in an extra turn")
+	default:
 	}
 }

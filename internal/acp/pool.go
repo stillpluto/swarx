@@ -100,6 +100,20 @@ type pooledSession struct {
 	closedCh  chan struct{}
 }
 
+// Steer forwards a revision only to drivers that support acknowledged input
+// during a prompt. A false result without an error leaves the input queued.
+func Steer(ctx context.Context, session Session, text string) (bool, error) {
+	if p, ok := session.(*pooledSession); ok {
+		session = p.Session
+	}
+	if s, ok := session.(interface {
+		Steer(context.Context, string) (bool, error)
+	}); ok {
+		return s.Steer(ctx, text)
+	}
+	return false, errors.ErrUnsupported
+}
+
 func (s *pooledSession) Close() error {
 	s.closeOnce.Do(func() {
 		done := make(chan struct{})

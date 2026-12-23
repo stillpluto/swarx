@@ -117,6 +117,9 @@ func TestOpenCodeCancelReleasesPendingPermissionAndTransport(t *testing.T) {
 	driver := acp.NewOpenCodeDriver(acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
 		server = fakeacp.NewServer(fakeacp.Config{
 			Dialect: fakeacp.DialectOpenCode, OpenCodeMode: spec.Mode,
+			OnSteer: func(context.Context, sdk.PromptRequest) (string, error) {
+				return "injected", nil
+			},
 			OnTurn: func(ctx context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
 				defer close(turnDone)
 				_, _ = turn.RequestPermission(ctx, "pending", "", sdk.ToolKindOther, "external_tool", map[string]string{})
@@ -152,6 +155,12 @@ func TestOpenCodeCancelReleasesPendingPermissionAndTransport(t *testing.T) {
 	case <-permissionStarted:
 	case <-ctx.Done():
 		t.Fatal("worker did not reach pending permission")
+	}
+	if _, err := acp.Steer(ctx, sess, " /reset"); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("steering bypassed the OpenCode prompt guard: %v", err)
+	}
+	if ok, err := acp.Steer(ctx, sess, "Check empty input too"); err != nil || !ok {
+		t.Fatalf("steering during permission request: %v, %v", ok, err)
 	}
 	if err := sess.Cancel(ctx); err != nil {
 		t.Fatal(err)

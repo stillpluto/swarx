@@ -45,6 +45,7 @@ type Config struct {
 	OmitAbortSettled bool
 	OnCommand        func(string)
 	OnPrompt         func(Turn)
+	OnSteer          func(Turn, string)
 }
 
 // Turn contains a snapshot of the connection state when Pi accepted a prompt.
@@ -221,6 +222,13 @@ func (c Config) serve(p *pipe, nonce string) {
 				const greeting = "hello from pi"
 				send(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": greeting}})
 				turn.Complete(greeting)
+			}
+		case "steer":
+			reply(map[string]any{"disposition": "queued"})
+			if c.OnSteer != nil {
+				turn := Turn{State: state, Nonce: nonce, Send: send, ReceiveUI: readUI}
+				message, _ := req["message"].(string)
+				go c.OnSteer(turn, message)
 			}
 		case "abort":
 			reply(nil)

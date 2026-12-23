@@ -172,6 +172,21 @@ func (s *Store) AppendDelivery(ctx context.Context, post protocol.BoardPost, d p
 			(a.VerifierID != "" && a.VerifierID != d.VerifierID) {
 			return protocol.Errorf(protocol.ErrConflict, "assignment #%d changed or is not open for this author", a.Seq)
 		}
+		// A revision can arrive while the previous prompt is still running,
+		// even before its first submission. Bind the result to the exact
+		// instructions the worker saw, under the same writer lock.
+		var revision int64
+		if err := conn.QueryRowContext(ctx, `SELECT coalesce(max(seq),0) FROM board_posts
+			WHERE task_id=? AND round=? AND kind='revision' AND seq>?
+			AND json_extract(metadata_json,'$.assignment_seq')=?`, post.TaskID, round, a.Seq, a.Seq).Scan(&revision); err != nil {
+			return err
+		}
+		if post.MetaInt64("revision_seq") != revision {
+			if revision == 0 {
+				return protocol.Errorf(protocol.ErrConflict, "assignment #%d has no revision. Omit revision_seq", a.Seq)
+			}
+			return protocol.Errorf(protocol.ErrConflict, "apply revision #%d to assignment #%d before resubmitting with revision_seq=%d", revision, a.Seq, revision)
+		}
 		inserted, err = insertBoardPostTx(ctx, conn, post)
 		if err != nil {
 			return err

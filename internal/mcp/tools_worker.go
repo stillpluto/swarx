@@ -9,7 +9,7 @@ import (
 )
 
 func (s *Server) registerWorkerTools() {
-	registerTool(s, "worker_post", "Post a progress update. Use to for direct recipients. Route user-facing messages through lead.",
+	registerTool(s, "worker_post", "Post useful interim progress. Use to for direct recipients. Route user-facing messages through lead.",
 		func(ctx context.Context, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress
@@ -22,8 +22,8 @@ func (s *Server) registerWorkerTools() {
 			return s.backend.PostMessage(ctx, s.cfg.TaskID, req)
 		})
 
-	registerTool(s, "worker_submit", "Deliver a report or implementation for an assignment. For an isolated branch this checks an existing committed HEAD and never commits changes. Without commit permission, keep the draft and report it to lead via worker_post for comparison.", s.submit)
-	registerTool(s, "worker_verdict", "Pass or fail the exact delivery tested. For a combined check send the exact review_assignment_seq and all delivery_seqs from that assignment.",
+	registerTool(s, "worker_submit", "Deliver an independent report or implementation by assignment_seq. Isolated implementations require a clean existing commit; submission never commits. Without commit permission keep the draft and report to lead via worker_post.", s.submit)
+	registerTool(s, "worker_verdict", "Pass or fail an assigned delivery or combined check. For a combined check give its review_assignment_seq and all delivery_seqs.",
 		func(ctx context.Context, req protocol.VerdictRequest) (verdictReceipt, error) {
 			if req.Result != protocol.VerdictPass && req.Result != protocol.VerdictFail {
 				return verdictReceipt{}, protocol.NewError(protocol.ErrInvalidArgument, "result must be pass or fail")

@@ -27,7 +27,7 @@ For explicitly requested [evidence sharing](references/task-context.md), enable 
 
 1. **Assign.** Give each worker a scope, result and checks. Spawn creates the first numbered assignment. Use `swarm_post(kind=assignment, assignment_type=..., to=[name])` only for a separate deliverable.
 2. **Wait.** Continue independent work. When blocked, call `swarm_wait` with all live `task_ids` or one `task_id`. Process the summaries. On timeout, wait again if needed. Do not poll status, logs or boards. Use `swarm_board(task_id, seqs=[seq])` for specific evidence or `swarm_status(detail=true)` for a full snapshot.
-3. **Decide.** For a change to existing work, send `swarm_post(kind=revision, assignment_seq=N, body=...)`. Swarx notifies the original member and invalidates the earlier delivery. The worker resubmits under N. Use progress for notes and reply with `reply_to_seq` for clarification. Only the lead asks the user.
+3. **Decide.** Use `swarm_post(kind=revision, assignment_seq=N, body=...)` to redirect work in flight or invalidate a delivery. The worker resubmits under N with the latest revision number. Use progress for non-interrupting notes and reply with `reply_to_seq` for clarification. Only the lead asks the user.
 4. **Close.** When the goal is met and work is in, use `swarm_manage(action=complete, summary=...)`. On new tasks, unpaired submissions need no separate verdict. They close as unverified. Report what was actually checked. Resolve blockers instead of cancelling or discarding required work.
 
 ## Verification and authorization

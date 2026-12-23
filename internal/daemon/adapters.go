@@ -137,6 +137,10 @@ type acpSessionAdapter struct {
 	acp.Session
 }
 
+func (s *acpSessionAdapter) Steer(ctx context.Context, text string) (bool, error) {
+	return acp.Steer(ctx, s.Session, text)
+}
+
 func (s *acpSessionAdapter) Prompt(ctx context.Context, text string) (swarm.TurnResult, error) {
 	res, err := s.Session.Prompt(ctx, text)
 	if err != nil {

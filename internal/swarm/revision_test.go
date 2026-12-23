@@ -19,14 +19,14 @@ func TestRevisionReopensVerifiedAssignment(t *testing.T) {
 	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Revise changes", LeadAgent: "codex", WorktreeMode: protocol.WorktreeOn}).Task.ID
 	w := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Brief: "Original requirements"})
 	assignment := w.AssignmentPost.Seq
-	submit := func(summary string) protocol.SubmitResponse {
-		return mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: w.Worker.ID, AssignmentSeq: assignment, Summary: summary})
+	submit := func(summary string, revision int64) protocol.SubmitResponse {
+		return mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: w.Worker.ID, AssignmentSeq: assignment, RevisionSeq: revision, Summary: summary})
 	}
 	pass := func(seq int64) error {
 		_, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: seq, Result: protocol.VerdictPass, Summary: "Verified"})
 		return err
 	}
-	first := submit("Original changes")
+	first := submit("Original changes", 0)
 	testutil.NoError(t, pass(first.Post.Seq))
 	merge := protocol.MergeRequest{WorkerID: w.Worker.ID, ExpectedSHA: first.RefSHA, TargetBranch: "main", UserAuthorized: true}
 	wt.mergeErr = "non_fast_forward"
@@ -62,7 +62,7 @@ func TestRevisionReopensVerifiedAssignment(t *testing.T) {
 		t.Fatalf("revised assignment completed prematurely: %v", err)
 	}
 	wt.headByWorker[w.Worker.Name] = "revised-version"
-	next := submit("Handled empty input")
+	next := submit("Handled empty input", revision.Post.Seq)
 	if next.RefSHA == first.RefSHA || next.Post.Seq == first.Post.Seq || next.Delivery.AssignmentSeq != assignment {
 		t.Fatalf("replacement did not keep assignment and change delivery: %+v", next)
 	}
@@ -173,7 +173,7 @@ func TestRevisionWakesOnlyOriginalWorkerAndRejectsInvalidRequests(t *testing.T) 
 		t.Fatalf("unexpected additional notification: %+v", event)
 	default:
 	}
-	targetReport := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: target.Worker.ID, AssignmentSeq: request.AssignmentSeq, Summary: "Amended report"})
+	targetReport := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: target.Worker.ID, AssignmentSeq: request.AssignmentSeq, RevisionSeq: revision.Post.Seq, Summary: "Amended report"})
 	request.Body = "Include evidence from a second example"
 	secondRevision := mustPostMessage(t, ctx, c, id, request)
 	event = recvWithin(t, prompts, time.Second, "second revision notification")
@@ -184,7 +184,10 @@ func TestRevisionWakesOnlyOriginalWorkerAndRejectsInvalidRequests(t *testing.T) 
 	if _, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: targetReport.Post.Seq, Result: protocol.VerdictPass, Summary: "Stale acceptance"}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("outdated pending report was accepted: %v", err)
 	}
-	targetReport = mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: target.Worker.ID, AssignmentSeq: request.AssignmentSeq, Summary: "Added second example"})
+	if _, err := c.Submit(ctx, id, protocol.SubmitRequest{WorkerID: target.Worker.ID, AssignmentSeq: request.AssignmentSeq, RevisionSeq: revision.Post.Seq, Summary: "obsolete"}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("accepted stale revision: %v", err)
+	}
+	targetReport = mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: target.Worker.ID, AssignmentSeq: request.AssignmentSeq, RevisionSeq: secondRevision.Post.Seq, Summary: "Added second example"})
 	_, err = c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: targetReport.Post.Seq, Result: protocol.VerdictDiscard, Summary: "Rejected candidate"})
 	testutil.NoError(t, err)
 	if _, err := c.PostMessage(ctx, id, request); !protocol.IsCode(err, protocol.ErrConflict) {

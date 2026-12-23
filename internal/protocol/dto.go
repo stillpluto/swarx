@@ -262,6 +262,7 @@ type ListBoardResponse struct {
 
 // SubmitRequest is used by `worker_submit` to deliver code changes or a review/investigation report.
 type SubmitRequest struct {
+	RevisionSeq   int64  `json:"revision_seq,omitempty" mcp:"After a revision, include its latest post number for this assignment. Otherwise omit."`
 	WorkerID      string `json:"worker_id,omitempty"`
 	AssignmentSeq int64  `json:"assignment_seq,omitempty" mcp:"Board sequence of the assignment being delivered (may be omitted if only one open assignment exists in this round)."`
 	Summary       string `json:"summary" mcp:"Summary of changes, findings, and checks run." required:"nonblank"`

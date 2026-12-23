@@ -99,6 +99,9 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 	}
 	meta := map[string]any{"worker_id": w.ID, "worker_name": w.Name, "assignment_seq": a.Seq, "assignment_type": string(a.Type),
 		"worktree_path": w.WorktreePath, "branch_name": w.BranchName, "verify_commands": req.VerifyCommands, "sample_paths": req.SamplePaths}
+	if req.RevisionSeq != 0 {
+		meta["revision_seq"] = req.RevisionSeq
+	}
 	if d.VerifierID != "" {
 		meta["verifier_id"] = d.VerifierID
 	}

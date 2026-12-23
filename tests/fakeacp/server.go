@@ -57,7 +57,8 @@ type Config struct {
 	PermissionCommand     string   `json:"permission_command,omitempty"`
 	PermissionCommandArgs []string `json:"permission_command_args,omitempty"`
 
-	OnTurn func(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) `json:"-"`
+	OnTurn  func(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) `json:"-"`
+	OnSteer func(ctx context.Context, params sdk.PromptRequest) (string, error)    `json:"-"`
 }
 
 // TurnContext gives custom OnTurn handlers access to active session state
@@ -345,12 +346,31 @@ func (s *Server) Initialize(_ context.Context, _ sdk.InitializeRequest) (sdk.Ini
 	if !s.cfg.DisableLoadSession {
 		caps.SessionCapabilities.Resume = &sdk.SessionResumeCapabilities{}
 	}
-	return sdk.InitializeResponse{
+	res := sdk.InitializeResponse{
 		ProtocolVersion:   sdk.ProtocolVersionNumber,
 		AgentCapabilities: caps,
 		AgentInfo:         &sdk.Implementation{Name: "fakeacp-" + string(s.cfg.Dialect), Version: "1.0.0"},
 		AuthMethods:       []sdk.AuthMethod{},
-	}, nil
+	}
+	if s.cfg.OnSteer != nil {
+		res.Meta = sdk.Meta{"steering": json.RawMessage(`{"supported":true}`)}
+	}
+	return res, nil
+}
+
+func (s *Server) HandleExtensionMethod(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if method != "_session/steering" || s.cfg.OnSteer == nil {
+		return nil, sdk.NewMethodNotFound(method)
+	}
+	var req sdk.PromptRequest
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, sdk.NewInvalidParams(err.Error())
+	}
+	outcome, err := s.cfg.OnSteer(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"outcome": outcome}, nil
 }
 
 func (s *Server) Authenticate(_ context.Context, _ sdk.AuthenticateRequest) (sdk.AuthenticateResponse, error) {

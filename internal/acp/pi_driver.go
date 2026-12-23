@@ -537,9 +537,17 @@ type piTurnState struct {
 	aborted         bool
 	settled         chan struct{}
 	settleOnce      sync.Once
+	promptReady     chan struct{}
+	steeringText    string
+	steeringReceipt chan struct{}
 }
 
-func newPiTurnState() *piTurnState { return &piTurnState{settled: make(chan struct{})} }
+func newPiTurnState() *piTurnState {
+	return &piTurnState{
+		settled:     make(chan struct{}),
+		promptReady: make(chan struct{}),
+	}
+}
 
 func (t *piTurnState) markSettled(aborted bool) {
 	if aborted {
@@ -967,6 +975,7 @@ func (s *PiSession) Prompt(ctx context.Context, text string) (PromptResult, erro
 	s.activeTurn = turn
 	s.mu.Unlock()
 	defer func() {
+		turn.markSettled(false) // Also release steering waits if setup failed.
 		s.mu.Lock()
 		if s.activeTurn == turn {
 			s.activeTurn = nil
@@ -1010,6 +1019,7 @@ func (s *PiSession) Prompt(ctx context.Context, text string) (PromptResult, erro
 	if promptData.Disposition == "handled" {
 		return PromptResult{}, s.classifyErr(errors.New("pi prompt was handled without starting a model run"))
 	}
+	close(turn.promptReady)
 
 	select {
 	case <-turn.settled:
@@ -1033,6 +1043,91 @@ func (s *PiSession) Prompt(ctx context.Context, text string) (PromptResult, erro
 		return PromptResult{Text: outText}, s.classifyErr(errors.New(msg))
 	}
 	return PromptResult{StopReason: cmp.Or(stopReason, "end_turn"), Text: outText}, nil
+}
+
+// Steer queues an instruction during the current Prompt and waits for Pi to
+// consume that exact user message. The RPC response alone only confirms enqueue.
+func (s *PiSession) Steer(ctx context.Context, text string) (bool, error) {
+	if strings.TrimSpace(text) == "" || strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return false, protocol.NewError(protocol.ErrInvalidArgument, "pi steering requires non-command text")
+	}
+	turn := s.currentTurn()
+	if turn == nil {
+		return false, nil
+	}
+
+	select {
+	case <-turn.promptReady:
+	case <-turn.settled:
+		return false, nil
+	case <-s.done:
+		return false, s.classifyErr(io.EOF)
+	case <-ctx.Done():
+		return false, s.classifyErr(ctx.Err())
+	}
+	select {
+	case <-turn.settled:
+		return false, nil
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return false, s.classifyErr(err)
+	}
+
+	receipt := make(chan struct{})
+	turn.mu.Lock()
+	if turn.steeringText != "" {
+		turn.mu.Unlock()
+		return false, protocol.NewError(protocol.ErrDriverUnavailable, "pi already has pending steering")
+	}
+	turn.steeringText, turn.steeringReceipt = text, receipt
+	turn.mu.Unlock()
+	defer func() {
+		turn.mu.Lock()
+		turn.steeringText, turn.steeringReceipt = "", nil
+		turn.mu.Unlock()
+	}()
+
+	// Pi accepts steer while idle, too. If delivery cannot be confirmed,
+	// discard the process so its possibly queued input cannot leak to a later
+	// Prompt. clear_queue cannot retract an already drained message.
+	unconfirmed := func(cause error) error {
+		return fmt.Errorf("pi steering delivery unconfirmed, session closed: %w", errors.Join(cause, s.Close()))
+	}
+
+	resp, err := s.callRPC(ctx, map[string]any{"type": "steer", "message": text})
+	if err != nil {
+		return false, unconfirmed(err)
+	}
+	if !resp.Success {
+		return false, unconfirmed(fmt.Errorf("pi steer failed: %s", resp.Error))
+	}
+	var data struct {
+		Disposition string `json:"disposition"`
+	}
+	if err := json.Unmarshal(resp.Data, &data); err != nil || data.Disposition != "queued" {
+		return false, unconfirmed(fmt.Errorf("pi steer did not confirm enqueue (disposition=%q)", data.Disposition))
+	}
+
+	// Only the RPC has a command timeout. Delivery can wait for a long tool.
+	select {
+	case <-receipt:
+		return true, nil
+	case <-turn.settled:
+		err = errors.New("pi prompt settled before consuming steering")
+	case <-s.done:
+		err = io.EOF
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	// The read loop may have consumed the matching message just before
+	// reporting settlement. Prefer that receipt over the terminal signal.
+	select {
+	case <-receipt:
+		return true, nil
+	default:
+		return false, unconfirmed(err)
+	}
 }
 
 func (t *piTurnState) resultText() string {
@@ -1281,7 +1376,21 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 				} `json:"content"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(raw, &ev) != nil || ev.Message.Role != "assistant" {
+		if json.Unmarshal(raw, &ev) != nil {
+			return
+		}
+		if ev.Message.Role == "user" {
+			if turn := s.currentTurn(); turn != nil && len(ev.Message.Content) == 1 && ev.Message.Content[0].Type == "text" {
+				turn.mu.Lock()
+				if turn.steeringReceipt != nil && turn.steeringText == ev.Message.Content[0].Text {
+					close(turn.steeringReceipt)
+					turn.steeringReceipt = nil
+				}
+				turn.mu.Unlock()
+			}
+			return
+		}
+		if ev.Message.Role != "assistant" {
 			return
 		}
 		var parts []string

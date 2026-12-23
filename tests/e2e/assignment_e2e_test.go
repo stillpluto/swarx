@@ -231,13 +231,13 @@ func TestE2ELeadCompletionAfterRevision(t *testing.T) {
 	assignment := spawn.AssignmentPost.Seq
 	first := reader.submit("first report", assignment)
 	lead.expectToolError("swarm_manage", map[string]any{"task_id": id, "action": "complete", "interrupt": true})
-	callMCP[protocol.PostMessageResponse](lead, "swarm_post", map[string]any{
+	revision := callMCP[protocol.PostMessageResponse](lead, "swarm_post", map[string]any{
 		"task_id": id, "kind": "revision", "assignment_seq": assignment, "body": "Check empty input too",
 	})
 	rig.waitForIdle(t.Context(), id, "revision", spawn.Worker.ID)
 	lead.expectToolError("swarm_manage", map[string]any{"task_id": id, "action": "complete"})
 	report := strings.Repeat("边界检查通过。", 500)
-	last := reader.submit(report, 0)
+	last := callMCP[protocol.SubmitResponse](reader, "worker_submit", map[string]any{"summary": report, "revision_seq": revision.Post.Seq})
 	if last.Delivery.AssignmentSeq != assignment || last.Post.Seq <= first.Post.Seq || last.Post.Body != "" || last.Delivery.Summary != "" {
 		t.Fatalf("revision was not submitted against the original assignment: %+v", last.Delivery)
 	}

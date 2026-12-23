@@ -86,6 +86,63 @@ func requireHandoffText(t *testing.T, prompt string, expected ...string) {
 		}
 	}
 }
+
+func TestInitialWorkerPromptGoalDeduplication(t *testing.T) {
+	task := protocol.Task{Title: "CSV export", Goal: "Fix CSV quoting", Round: 1}
+	worker := protocol.Worker{Name: "reviewer", Role: protocol.RoleGeneral, WorktreePath: "/repo"}
+	for _, tc := range []struct {
+		name, brief string
+	}{
+		{"same", task.Goal},
+		{"contains goal", task.Goal + " and check empty records"},
+		{"narrow scope", "CSV quoting"},
+		{"different", "Check empty records"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assignment := protocol.BoardPost{Seq: 1, Body: tc.brief, Metadata: map[string]any{"assignment_type": "review"}}
+			prompt := buildInitialWorkerPrompt(task, worker, assignment, nil)
+			t.Logf("initial prompt length: %d characters", utf8.RuneCountInString(prompt))
+			requireHandoffText(t, prompt, task.Goal, "Assignment #1 (review):\n"+tc.brief)
+			if strings.Count(prompt, task.Goal) != 1 {
+				t.Fatalf("goal repeated in initial prompt:\n%s", prompt)
+			}
+		})
+	}
+}
+
+func TestHandoffGoalDeduplication(t *testing.T) {
+	for _, tc := range []struct {
+		name, brief string
+	}{
+		{"goal included", "Continue current work; check empty records"},
+		{"goal in truncated tail", "Check empty records " + strings.Repeat("中", 1500) + " Continue current work"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, task, prompts := newHandoffTask(t)
+			worker, _ := spawnHandoffWorker(t, c, task.ID, tc.brief)
+			result, err := c.RetryWorker(t.Context(), task.ID, worker.ID, protocol.RetryWorkerRequest{})
+			if err != nil || result.Handoff != "context_injection" {
+				t.Fatalf("fallback: %+v %v", result, err)
+			}
+			prompt := receiveHandoffPrompt(t, prompts)
+			t.Logf("handoff prompt length: %d characters", utf8.RuneCountInString(prompt))
+			requireHandoffText(t, prompt, task.Goal, "[assignment]", "empty records")
+			if strings.Count(prompt, task.Goal) != 1 {
+				t.Fatalf("goal repeated in handoff prompt:\n%s", prompt)
+			}
+		})
+	}
+}
+
+func TestVerifierPromptDistinguishesReportsFromVerdicts(t *testing.T) {
+	task := protocol.Task{Title: "CSV export", Goal: "Fix CSV quoting", Round: 1}
+	worker := protocol.Worker{Name: "check", Role: protocol.RoleVerifier, WorktreePath: "/repo"}
+	assignment := protocol.BoardPost{Seq: 1, Body: task.Goal, Metadata: map[string]any{"assignment_type": "review"}}
+	prompt := buildInitialWorkerPrompt(task, worker, assignment, nil)
+	requireHandoffText(t, prompt, "Independent review/investigation (read-only)", "worker_submit(assignment_seq)",
+		"Paired check:", "worker_verdict(delivery_seq", "Combined check:", "review_assignment_seq", "delivery_seqs from covered_submits")
+}
+
 func TestSessionLoadFallbackCarriesOnlyAssignedCurrentWork(t *testing.T) {
 	ctx := t.Context()
 	c, task, prompts := newHandoffTask(t)

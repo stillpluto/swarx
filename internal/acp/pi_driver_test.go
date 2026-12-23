@@ -91,6 +91,116 @@ func assistantMsg(stopReason, errMsg, text string) map[string]any {
 	return map[string]any{"type": "message_end", "message": msg}
 }
 
+func piUserMessage(event, text string) map[string]any {
+	return map[string]any{
+		"type": event,
+		"message": map[string]any{
+			"role":    "user",
+			"content": []map[string]any{{"type": "text", "text": text}},
+		},
+	}
+}
+
+func TestPiDriverSteering(t *testing.T) {
+	t.Run("consumes ordered steering messages in a single prompt", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		promptStarted := make(chan fakepi.Turn, 1)
+		received := make(chan string, 2)
+		sess, commands := openFakePi(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) { promptStarted <- turn },
+			OnSteer: func(turn fakepi.Turn, text string) {
+				received <- text
+				turn.Send(piUserMessage("message_end", text))
+			},
+		}, acp.SessionSpec{})
+		pi := sess.(*acp.PiSession)
+		if ok, err := pi.Steer(ctx, "#1 before prompt"); err != nil || ok {
+			t.Fatalf("steering without an active prompt = %v, %v", ok, err)
+		}
+		promptDone := make(chan error, 1)
+		go func() {
+			_, err := sess.Prompt(ctx, "initial task")
+			promptDone <- err
+		}()
+		var turn fakepi.Turn
+		select {
+		case turn = <-promptStarted:
+		case <-ctx.Done():
+			t.Fatal("prompt did not start")
+		}
+		for _, text := range []string{"#2 revise\nUse the second method", "#3 revise\n/skill:literal-text"} {
+			ok, err := pi.Steer(ctx, text)
+			testutil.NoError(t, err, "Steer")
+			if !ok {
+				t.Fatal("active Pi prompt did not accept steering")
+			}
+			if got := <-received; got != text {
+				t.Fatalf("steer text = %q, want %q", got, text)
+			}
+		}
+		turn.Complete("revised task done")
+		testutil.NoError(t, <-promptDone, "Prompt")
+		var turnCommands []string
+		for _, command := range commands() {
+			if command == "prompt" || command == "steer" {
+				turnCommands = append(turnCommands, command)
+			}
+		}
+		if !slices.Equal(turnCommands, []string{"prompt", "steer", "steer"}) {
+			t.Fatalf("unexpected turn commands: %v", turnCommands)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		onSteer func(fakepi.Turn, string)
+	}{
+		{"prompt settles before exact message_end", func(turn fakepi.Turn, text string) {
+			turn.Send(piUserMessage("message_end", "different user message"))
+			turn.Send(piUserMessage("message_start", text))
+			turn.Complete("ended before consuming steer")
+		}},
+		{"queued response only", func(fakepi.Turn, string) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			promptStarted := make(chan struct{}, 1)
+			sess, commands := openFakePi(t, fakepi.Config{
+				OnPrompt: func(fakepi.Turn) { promptStarted <- struct{}{} },
+				OnSteer:  tc.onSteer,
+			}, acp.SessionSpec{})
+			promptDone := make(chan error, 1)
+			go func() {
+				_, err := sess.Prompt(ctx, "initial task")
+				promptDone <- err
+			}()
+			select {
+			case <-promptStarted:
+			case <-ctx.Done():
+				t.Fatal("prompt did not start")
+			}
+			steerCtx, stopSteer := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer stopSteer()
+			if _, err := sess.(*acp.PiSession).Steer(steerCtx, "#1 revise"); err == nil {
+				t.Fatal("steer acknowledged without consumption")
+			} else if !strings.Contains(err.Error(), "steering delivery unconfirmed") {
+				t.Fatalf("unexpected steering error: %v", err)
+			}
+			if !slices.Contains(commands(), "steer") {
+				t.Fatal("steer RPC was not sent")
+			}
+			select {
+			case <-sess.Done():
+			default:
+				t.Fatal("unconfirmed steering left the session open")
+			}
+			<-promptDone
+		})
+	}
+}
+
 func timeoutPi() fakepi.Config {
 	return fakepi.Config{
 		InitialState:   fakepi.State{Model: fakepi.Model{Provider: "ollama", ID: "default-a"}, Thinking: "medium", SessionID: "s1"},

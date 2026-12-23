@@ -12,10 +12,13 @@ import (
 	"github.com/stillpluto/swarx/internal/store"
 )
 
-const workerCommunicationRule = "Route user decisions through worker_ask_lead. Do not spawn private subagents, merge, push, rewrite history, or delete worktrees."
+const workerCommunicationRule = "Use worker_ask_lead for decisions. No delegation, merge, push, history rewrite or worktree deletion."
 
-func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker) {
-	fmt.Fprintf(b, "You are background worker @%s (%s) in Swarx task %q, round %d.\nGoal: %s\nWorkspace: %s\n", w.Name, w.Role, t.Title, t.Round, t.Goal, w.WorktreePath)
+func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker, goalCovered bool) {
+	fmt.Fprintf(b, "Swarx worker @%s (%s), task %q, round %d.\nWorkspace: %s\n", w.Name, w.Role, t.Title, t.Round, w.WorktreePath)
+	if !goalCovered && strings.TrimSpace(t.Goal) != "" {
+		fmt.Fprintf(b, "Goal: %s\n", t.Goal)
+	}
 	for _, rule := range t.Conventions {
 		fmt.Fprintf(b, "- %s\n", rule)
 	}
@@ -23,22 +26,23 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker) 
 	if t.Isolated {
 		b.WriteString("Independent round. Keep findings private. Address ordinary messages only to lead.\n")
 	}
-	b.WriteString("Use worker_post for progress. Use to for explicit recipients. Mentions in text do not wake anyone. Read evidence with worker_read_board by seq or cursor, and inspect changes with worker_diff. Do not poll. End your turn when waiting.\n")
+	b.WriteString("worker_post(to) for useful updates only. End turn to wait. No polling.\n")
+	b.WriteString("Independent review/investigation (read-only) or implementation: worker_submit(assignment_seq) once per assignment. Rework: same ID, changes only.\n")
+	b.WriteString("Target checks. Report outcome, evidence paths and risks (simple work ≤500 chars). Never repeat the report in progress or final text.\n")
 	if w.Role == protocol.RoleVerifier {
-		b.WriteString("Wait for an assigned delivery. Independently check its exact version in the submitted worktree_path. Use worker_verdict with delivery_seq, result pass or fail, and a summary of evidence. For a combined check, test all covered requirements at the review post's worktree_path and ref_sha (shared tree or isolated commit). Send review_assignment_seq equal to the review post number and delivery_seqs from covered_submits. If inputs changed, ask lead to reassign. A verdict completes your paired check.\n")
+		b.WriteString("Paired check: await and test exact worktree_path/ref_sha. Use worker_verdict(delivery_seq, result=pass/fail, summary). Combined check: test all requirements at assigned path/ref. Send review_assignment_seq and all delivery_seqs from covered_submits. On drift ask lead to reassign. No second report.\n")
 	} else {
-		b.WriteString("For review or investigation, stay read-only. Deliver reports and implementations with worker_submit using assignment_seq and a summary of evidence. On fail or revision, repair and submit again under the same assignment. Each submission gets a new delivery number.\n")
 		if w.BranchName != "" {
-			fmt.Fprintf(b, "Your branch is %s. Before submitting code it must contain a clean new commit. Commit only if explicitly authorized. For comparison without commit permission, keep the draft uncommitted. Use worker_post with to=[\"lead\"] to report the assignment number, changed files and checks. End the turn without submitting an old HEAD.\n", w.BranchName)
+			fmt.Fprintf(b, "Branch %s: submit only a clean new commit. Commit only if explicitly authorized. Otherwise keep draft and worker_post to=[\"lead\"] with assignment, files and checks.\n", w.BranchName)
 		} else {
-			b.WriteString("Keep shared changes uncommitted and preserve others' edits. Do not stage files.\n")
+			b.WriteString("Keep shared edits uncommitted and unstaged; preserve others' changes.\n")
 		}
 	}
 }
 
 func buildInitialWorkerPrompt(task protocol.Task, w protocol.Worker, assignment protocol.BoardPost, roster []protocol.Worker) string {
 	var b strings.Builder
-	writeWorkerContext(&b, task, w)
+	writeWorkerContext(&b, task, w, strings.Contains(assignment.Body, strings.TrimSpace(task.Goal)))
 	if !task.Isolated {
 		b.WriteString("Team: @lead")
 		for _, m := range roster {
@@ -53,7 +57,6 @@ func buildInitialWorkerPrompt(task protocol.Task, w protocol.Worker, assignment 
 func (c *Coordinator) buildHandoffPrompt(ctx context.Context, t protocol.Task, w protocol.Worker, reason, extra string) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Context handoff (%s).\n", reason)
-	writeWorkerContext(&b, t, w)
 	cur, err := c.store.GetMemberCursor(ctx, t.ID, w.ID)
 	if err != nil {
 		return "", err
@@ -65,6 +68,7 @@ func (c *Coordinator) buildHandoffPrompt(ctx context.Context, t protocol.Task, w
 		return "", err
 	}
 	var history []protocol.BoardPost
+	goalCovered := false
 	for _, p := range posts {
 		addressed := store.IsAddressedTo(p.Recipients, w.Name)
 		ownVerdict := p.Kind == protocol.PostVerdict && slices.Contains(p.MetaStrings("target_worker_ids"), w.ID)
@@ -74,9 +78,13 @@ func (c *Coordinator) buildHandoffPrompt(ctx context.Context, t protocol.Task, w
 		if p.AuthorID == w.Name || addressed || ownVerdict {
 			if p.Kind != protocol.PostProgress && p.Kind != protocol.PostMonitorPing {
 				history = append(history, p)
+				if p.Kind == protocol.PostAssignment && strings.Contains(truncatePromptBlock(p.Body, 4096), strings.TrimSpace(t.Goal)) {
+					goalCovered = true
+				}
 			}
 		}
 	}
+	writeWorkerContext(&b, t, w, goalCovered)
 	if len(history) > 0 {
 		b.WriteString("Prior assignments and outcomes:\n" + formatPostsForPrompt(history))
 	}
@@ -87,11 +95,25 @@ func (c *Coordinator) buildHandoffPrompt(ctx context.Context, t protocol.Task, w
 }
 
 func formatPostsForPrompt(posts []protocol.BoardPost) string {
+	latest := make(map[int64]int64)
+	for _, p := range posts {
+		if p.Kind == protocol.PostRevision {
+			latest[p.MetaInt64("assignment_seq")] = p.Seq
+		}
+	}
 	var b strings.Builder
 	for _, p := range posts {
 		fmt.Fprintf(&b, "#%d [%s] @%s: %s\n", p.Seq, p.Kind, p.AuthorID, truncatePromptBlock(p.Body, 4096))
 		if p.Kind == protocol.PostRevision {
-			fmt.Fprintf(&b, "This updates assignment #%d. Reuse that assignment_seq.\n", p.MetaInt64("assignment_seq"))
+			assignmentSeq := p.MetaInt64("assignment_seq")
+			fmt.Fprintf(&b, "This updates assignment #%d.", assignmentSeq)
+			if len(strings.TrimSpace(p.Body)) > 4096 {
+				fmt.Fprintf(&b, " Read full post via worker_read_board(seqs=[%d]).", p.Seq)
+			}
+			if latest[assignmentSeq] == p.Seq {
+				fmt.Fprintf(&b, " Resubmit with assignment_seq=%d, revision_seq=%d.", assignmentSeq, p.Seq)
+			}
+			b.WriteByte('\n')
 			continue
 		}
 		if p.RefSHA != "" {

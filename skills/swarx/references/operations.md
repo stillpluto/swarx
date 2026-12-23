@@ -47,7 +47,7 @@ Project and task allowlists restrict both discovery and dispatch. A restricted p
 
 Read-only review members can use the shared directory without a writer slot. A non-Git directory cannot be isolated into branches. Serialize its write assignments.
 
-`swarm_spawn` persists a numbered initial assignment. Use `initial_assignment=review` for independent investigations and `implementation` for edits. Register any paired verifier first and pass its name in `verifier` when spawning the writer. For a correction, send `swarm_post` with `{"task_id":"T","kind":"revision","assignment_seq":1,"body":"Check empty inputs too"}` or run `swarx post --task T --kind revision --assignment-seq 1 --body "Check empty inputs too"`. The original assignee gets the note. Resubmit under the same assignment number. The old result remains in history and loses its verification and merge eligibility. Only create another assignment for an independent deliverable.
+`swarm_spawn` persists a numbered initial assignment. Use `initial_assignment=review` for independent investigations and `implementation` for edits. Register any paired verifier first and pass its name in `verifier` when spawning the writer. For a correction, send `swarm_post` with `{"task_id":"T","kind":"revision","assignment_seq":1,"body":"Check empty inputs too"}` or run `swarx post --task T --kind revision --assignment-seq 1 --body "Check empty inputs too"`. This steers the original assignee, who resubmits with the same `assignment_seq` and the latest revision post number as `revision_seq`. The old result remains in history and loses its verification and merge eligibility. Only create another assignment for an independent deliverable.
 
 | Work issued | Required response |
 | --- | --- |

@@ -45,13 +45,16 @@ type workerRunner struct {
 	name     string
 	round    int
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wakeCh chan struct{}
-	done   chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wakeCh     chan struct{}
+	revisionCh chan struct{}
+	done       chan struct{}
 
 	mu                      sync.Mutex
 	session                 WorkerSession
+	tools                   map[string]bool
+	revisionWaiting         bool
 	initPrompt              string
 	initBriefSeq            int64
 	profile                 profile.Profile
@@ -309,6 +312,7 @@ func (c *Coordinator) launchWorkerRunner(
 		ctx:                     rctx,
 		cancel:                  cancel,
 		wakeCh:                  make(chan struct{}, 1),
+		revisionCh:              make(chan struct{}, 1),
 		done:                    make(chan struct{}),
 		session:                 preOpened,
 		initPrompt:              initPrompt,
@@ -404,6 +408,14 @@ func (c *Coordinator) openSessionForWorker(
 				ev.Timestamp = time.Now().UTC()
 			}
 			c.touchWorkerActivity(worker.TaskID, worker.ID, ev.Timestamp, !isStreamingChunkActivity(ev.Kind))
+			if ev.Kind == "tool_call" || ev.Kind == "tool_call_update" {
+				c.mu.Lock()
+				runner := c.runners[worker.ID]
+				c.mu.Unlock()
+				if runner != nil && runner.grant.token == grant.token {
+					runner.trackTool(ev)
+				}
+			}
 			c.recordWorkerActivity(worker.TaskID, ev)
 			c.events.PublishStream(protocol.StreamWorkerActivity, worker.TaskID, ev)
 		},
@@ -585,7 +597,7 @@ func (r *workerRunner) run() {
 			return
 		}
 
-		_, err = sess.Prompt(r.ctx, promptText)
+		maxSeq, err = r.prompt(sess, promptText, maxSeq)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
@@ -673,6 +685,9 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, post protocol.Bo
 		runner := c.runners[w.ID]
 		c.mu.Unlock()
 		if runner != nil {
+			if post.Kind == protocol.PostRevision {
+				runner.revise()
+			}
 			runner.wake()
 			continue
 		}

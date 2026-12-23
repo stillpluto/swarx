@@ -58,6 +58,7 @@ type e2eRigOptions struct {
 	SkipGitInit     bool
 	MonitorInterval time.Duration
 	Handlers        map[string]e2eWorkerHandler // keyed by worker Name (or "*")
+	OnSteer         func(context.Context, sdk.PromptRequest) (string, error)
 }
 
 func newE2ERig(t *testing.T, opts e2eRigOptions) *e2eRig {
@@ -113,6 +114,7 @@ func newE2ERig(t *testing.T, opts e2eRigOptions) *e2eRig {
 			acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
 				fs := fakeacp.NewServer(fakeacp.Config{
 					Dialect: dialect,
+					OnSteer: opts.OnSteer,
 					OnTurn: func(ctx context.Context, tc *fakeacp.TurnContext) (sdk.PromptResponse, error) {
 						return rig.dispatchTurn(ctx, spec.WorkerID, tc)
 					},

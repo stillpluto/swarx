@@ -3,6 +3,7 @@ package acp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -123,6 +124,10 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		return fail(err)
 	}
 
+	var steering struct {
+		Supported bool `json:"supported"`
+	}
+	s.steering = initResp.Meta.Get("steering", &steering) == nil && steering.Supported
 	caps := SessionCapabilities{
 		LoadSession:   initResp.AgentCapabilities.LoadSession,
 		ResumeSession: initResp.AgentCapabilities.SessionCapabilities.Resume != nil,
@@ -241,6 +246,7 @@ type ACPSession struct {
 	adapter   Adapter
 	conn      *sdk.ClientSideConnection
 	sessionID sdk.SessionId
+	steering  bool
 
 	promptMu        sync.Mutex
 	turnBuf         *strings.Builder
@@ -255,17 +261,73 @@ type ACPSession struct {
 
 func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
 
-// Prompt sends one user turn to the ACP session and returns the stop reason
-// plus accumulated streamed agent text.
-func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, error) {
+func (s *ACPSession) checkPrompt(text string) error {
 	if s.driverName == protocol.AgentOpenCode {
 		mode, _ := s.findConfigOption("mode", "mode")
 		if !s.workerReady.Load() || mode.CurrentValue != s.openCodeWorkerMode {
-			return PromptResult{}, protocol.NewError(protocol.ErrForbidden, "OpenCode prompts require a protected worker session")
+			return protocol.NewError(protocol.ErrForbidden, "OpenCode prompts require a protected worker session")
 		}
 		if strings.HasPrefix(strings.TrimSpace(text), "/") {
-			return PromptResult{}, protocol.NewError(protocol.ErrInvalidArgument, "OpenCode worker prompts cannot begin with a slash command")
+			return protocol.NewError(protocol.ErrInvalidArgument, "OpenCode worker prompts cannot begin with a slash command")
 		}
+	}
+	return nil
+}
+
+// Steer never starts a turn. When the agent has no running turn it must
+// leave the input to the runner, which owns the next session/prompt.
+func (s *ACPSession) Steer(ctx context.Context, text string) (bool, error) {
+	s.mu.RLock()
+	supported, active := s.steering, s.turnBuf != nil
+	s.mu.RUnlock()
+	if !supported {
+		return false, errors.ErrUnsupported
+	}
+	if !active {
+		return false, nil
+	}
+	if err := s.checkPrompt(text); err != nil {
+		return false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	raw, err := s.conn.CallExtension(ctx, "_session/steering", sdk.PromptRequest{
+		SessionId: s.sessionID,
+		Prompt:    []sdk.ContentBlock{sdk.TextBlock(text)},
+		Meta:      sdk.Meta{"steering": json.RawMessage(`{"idleBehavior":"promptRequired"}`)},
+	})
+	if err != nil {
+		var rpcErr *sdk.RequestError
+		if errors.As(err, &rpcErr) && rpcErr.Code == -32601 { // Method not found.
+			s.mu.Lock()
+			s.steering = false
+			s.mu.Unlock()
+			return false, errors.ErrUnsupported
+		}
+		return false, s.classifyErr(err)
+	}
+	var result struct {
+		Outcome string `json:"outcome"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return false, fmt.Errorf("invalid ACP steering response: %w", err)
+	}
+	switch result.Outcome {
+	case "injected":
+		return true, nil
+	case "promptRequired":
+		return false, nil
+	default:
+		// Even a legacy startedNewTurn may already have consumed the input.
+		return false, errors.New("ACP steering delivery unconfirmed, revision left pending")
+	}
+}
+
+// Prompt sends one user turn to the ACP session and returns the stop reason
+// plus accumulated streamed agent text.
+func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, error) {
+	if err := s.checkPrompt(text); err != nil {
+		return PromptResult{}, err
 	}
 
 	s.promptMu.Lock()
