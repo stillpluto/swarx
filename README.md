@@ -27,7 +27,7 @@ swarx team --agent codex --fix "Fix CSV exports. Names with commas, quotes and n
 - **Selection** uses `--profile <preset>` for both members and an optional `--reviewer <preset>` for the second reviewer or verifier. Synthesized `self` uses driver defaults unless you supply a model. Use `--foreground-model current` in supported clients to inherit the active model. All five drivers support synthesized `self` and direct model discovery. Set the full model ID in that profile to pin the model. Preview checks configuration and executable availability. Model availability, login and quota are checked at launch.
 - **Follow** shows the current server snapshot and refreshes it as work progresses. Ctrl+C detaches. Resume with `swarx team --task <id>` from any foreground conversation. Use `--detach` for background work or `swarx --json team --task <id>` for a single report. Handle questions in the original conversation.
 
-Before accepting reports, check the numbered assignments, deliveries and verdicts in status and the board. An idle worker alone cannot satisfy an assignment.
+On new tasks, the lead can close after collecting unpaired submissions. Verification is optional unless assigned. Unverified work has no merge approval. Request changes with `swarx post --task ID --kind revision --assignment-seq N --body "Check empty inputs"`. Older tasks retain their verdict requirements.
 
 ## Four collaboration workflows
 

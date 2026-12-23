@@ -90,7 +90,10 @@ func TestSessionLoadFallbackCarriesOnlyAssignedCurrentWork(t *testing.T) {
 	ctx := t.Context()
 	c, task, prompts := newHandoffTask(t)
 	old, _ := spawnHandoffWorker(t, c, task.ID, "prior round brief")
-	_, err := c.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{Interrupt: true, Reason: "replace scope"})
+	previous := mustSubmit(t, ctx, c, task.ID, protocol.SubmitRequest{WorkerID: old.ID, Summary: "prior round delivery"})
+	_, err := c.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: previous.Post.Seq, Result: protocol.VerdictPass, Summary: "prior round accepted"})
+	testutil.NoError(t, err)
+	_, err = c.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{Summary: "prior round completed"})
 	testutil.NoError(t, err)
 	isolated := true
 	_, err = c.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{Isolated: &isolated})
@@ -117,7 +120,7 @@ func TestSessionLoadFallbackCarriesOnlyAssignedCurrentWork(t *testing.T) {
 	if !utf8.ValidString(prompt) {
 		t.Fatal("truncated across a UTF-8 boundary")
 	}
-	for _, excluded := range []string{"prior round brief", "secret findings", "secret brief", "hidden tail", "Unrelated traffic"} {
+	for _, excluded := range []string{"prior round brief", "prior round delivery", "prior round accepted", "secret findings", "secret brief", "hidden tail", "Unrelated traffic"} {
 		if strings.Contains(prompt, excluded) {
 			t.Fatalf("handoff exposed %q", excluded)
 		}

@@ -218,3 +218,47 @@ func TestE2EBlindReviewReopenAndReadOnlyNotificationCursor(t *testing.T) {
 		t.Fatalf("round two did not receive explicitly forwarded discussion: %+v", posts)
 	}
 }
+
+func TestE2ELeadCompletionAfterRevision(t *testing.T) {
+	rig := newE2ERig(t, e2eRigOptions{})
+	lead := rig.newLeadMCP()
+	defer lead.close()
+	id := rig.createTask(lead, "Review", "Check edge cases", nil)
+	spawn := lead.spawn(id, e2eAssignment{name: "reader", role: protocol.RoleGeneral, initial: protocol.AssignmentReview, brief: "Review input"})
+	rig.waitForIdle(t.Context(), id, "initial review", spawn.Worker.ID)
+	reader := rig.workerMCP(spawn.Worker)
+	defer reader.close()
+	assignment := spawn.AssignmentPost.Seq
+	first := reader.submit("first report", assignment)
+	lead.expectToolError("swarm_manage", map[string]any{"task_id": id, "action": "complete", "interrupt": true})
+	callMCP[protocol.PostMessageResponse](lead, "swarm_post", map[string]any{
+		"task_id": id, "kind": "revision", "assignment_seq": assignment, "body": "Check empty input too",
+	})
+	rig.waitForIdle(t.Context(), id, "revision", spawn.Worker.ID)
+	lead.expectToolError("swarm_manage", map[string]any{"task_id": id, "action": "complete"})
+	report := strings.Repeat("边界检查通过。", 500)
+	last := reader.submit(report, 0)
+	if last.Delivery.AssignmentSeq != assignment || last.Post.Seq <= first.Post.Seq || last.Post.Body != "" || last.Delivery.Summary != "" {
+		t.Fatalf("revision was not submitted against the original assignment: %+v", last.Delivery)
+	}
+	got := callMCP[protocol.WaitResponse](lead, "swarm_wait", map[string]any{"task_id": id, "timeout_seconds": 1}).Event
+	if got.Seq != last.Post.Seq || got.AssignmentSeq != assignment || got.Post != nil || got.Ready != nil || len(got.Summary) > 240 || !strings.Contains(got.Summary, "边界检查通过") {
+		t.Fatalf("expected a single compact, current result: %+v", got)
+	}
+	replay := callMCP[protocol.WaitResponse](lead, "swarm_wait", map[string]any{"task_id": id, "since_seq": 0, "timeout_seconds": 1, "detail": true}).Event
+	if replay.Post == nil || replay.Post.Body != report {
+		t.Fatal("full evidence was not retrievable")
+	}
+	current := callMCP[protocol.TaskSnapshot](lead, "swarm_status", map[string]any{"task_id": id})
+	if !current.Task.LeadCompletion || len(current.Assignments) != 1 || len(current.Deliveries) != 1 || current.Verification != "unverified" || !strings.Contains(current.NextAction, "complete") {
+		t.Fatalf("unexpected completion guidance: %+v", current)
+	}
+	if done := lead.completeTask(id, "Read the report"); done.Status != protocol.TaskCompleted {
+		t.Fatalf("unpaired delivery required a verdict: %v", done.Status)
+	}
+	full := callMCP[protocol.TaskSnapshot](lead, "swarm_status", map[string]any{"task_id": id, "detail": true})
+	if full.Verification != "unverified" || len(full.Deliveries) != 2 || full.Deliveries[0].Status != protocol.DeliverySuperseded ||
+		full.Deliveries[1].Status != protocol.DeliveryUnverified || full.Deliveries[1].VerdictSeq != 0 || full.Deliveries[1].Summary != report {
+		t.Fatalf("closure lost evidence or invented a verdict: %+v", full.Deliveries)
+	}
+}

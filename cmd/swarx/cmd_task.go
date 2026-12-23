@@ -344,7 +344,8 @@ func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 	var req protocol.PostMessageRequest
 	var taskID, kind, assignment string
 	fs := a.taskFlagSet("post", &taskID)
-	fs.StringVar(&kind, "kind", "progress", "progress, assignment or reply")
+	fs.StringVar(&kind, "kind", "progress", "progress, assignment, revision or reply")
+	fs.Int64Var(&req.AssignmentSeq, "assignment-seq", 0, "Original assignment number for --kind revision")
 	fs.StringVar(&assignment, "assignment-type", "", "Required for assignment: implementation or review")
 	fs.Var((*stringSliceFlag)(&req.Recipients), "to", "Direct recipients. Repeat or comma-separate. @names in body are plain text.")
 	fs.StringVar(&req.RefSHA, "ref-sha", "", "Git revision reference")
@@ -371,7 +372,7 @@ func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 	req.AuthorID = protocol.MemberLead
 	req.Kind = protocol.PostKind(kind)
 	req.AssignmentType = protocol.AssignmentType(assignment)
-	if req.Kind != protocol.PostProgress && req.Kind != protocol.PostAssignment && req.Kind != protocol.PostReply {
+	if req.Kind != protocol.PostProgress && req.Kind != protocol.PostAssignment && req.Kind != protocol.PostRevision && req.Kind != protocol.PostReply {
 		return a.failArg("invalid --kind %q", kind)
 	}
 	resp, err := a.client().PostMessage(ctx, taskID, req)
@@ -674,8 +675,6 @@ func (a *invocation) cmdComplete(ctx context.Context, args []string) int {
 	var taskID string
 	fs := a.taskFlagSet("complete", &taskID)
 	fs.StringVar(&req.Summary, "summary", "", "Final completion summary")
-	fs.BoolVar(&req.Interrupt, "interrupt", false, "Explicitly interrupt members or leave submissions unresolved (requires --reason)")
-	fs.StringVar(&req.Reason, "reason", "", "Reason for interrupting completion")
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
@@ -683,6 +682,23 @@ func (a *invocation) cmdComplete(ctx context.Context, args []string) int {
 	task, err := a.client().CompleteTask(ctx, taskID, req)
 	return a.result(task, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Completed task %s (status=%s)\n", task.ID, task.Status)
+	})
+}
+
+func (a *invocation) cmdCancel(ctx context.Context, args []string) int {
+	var req protocol.CancelTaskRequest
+	var taskID string
+	fs := a.taskFlagSet("cancel", &taskID)
+	fs.StringVar(&req.Reason, "reason", "", "Required reason for permanently cancelling the task")
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
+		return code
+	}
+	if code, ok := a.requireNonEmpty("reason", req.Reason); !ok {
+		return code
+	}
+	task, err := a.client().CancelTask(ctx, taskID, req)
+	return a.result(task, err, func(w io.Writer) {
+		fmt.Fprintf(w, "Cancelled task %s (status=%s)\n", task.ID, task.Status)
 	})
 }
 
@@ -720,6 +736,9 @@ func shortSHA(sha string) string {
 func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
 	fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
 	fmt.Fprintf(w, "  Status: %s | Round: %d | Isolated: %v | BoardSeq: %d\n", snap.Task.Status, snap.Task.Round, snap.Task.Isolated, snap.LatestBoardSeq)
+	if snap.Verification != "" {
+		fmt.Fprintln(w, "  Verification:", snap.Verification)
+	}
 	if len(snap.Workers) > 0 {
 		stateByWorker := make(map[string]protocol.WorkerRuntimeState, len(snap.WorkerStates))
 		for _, st := range snap.WorkerStates {

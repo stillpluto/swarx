@@ -136,9 +136,9 @@ func TestWorkerActivityIsolationChunkFoldingAndThrottle(t *testing.T) {
 		t.Fatalf("expected persistNow=true to persist immediately (%v), got %v", tTool, dbW.LastActivityAt)
 	}
 
-	// Completing task clears activity tracking buffers and timestamps.
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Interrupt: true, Reason: "stop collecting"}); err != nil {
-		t.Fatalf("CompleteTask: %v", err)
+	// Cancelling the task clears activity tracking buffers and timestamps.
+	if _, err := coord.CancelTask(ctx, taskID, protocol.CancelTaskRequest{Reason: "stop collecting"}); err != nil {
+		t.Fatalf("CancelTask: %v", err)
 	}
 	if acts := coord.listRecentActivities(taskID); len(acts) != 0 {
 		t.Fatalf("expected clearTaskTracking to purge workerActivities, got %d", len(acts))

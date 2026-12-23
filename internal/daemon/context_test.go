@@ -316,7 +316,11 @@ func TestContextReopenCannotResumePriorRoundEvidence(t *testing.T) {
 				}
 				oldObservationID = result.Results[0].ID
 			}
-			_, err := h.lead.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{Summary: "Review finished", Interrupt: true, Reason: "The fixture closes the round without a delivery."})
+			report, err := old.Submit(ctx, task.ID, protocol.SubmitRequest{AssignmentSeq: resp.AssignmentPost.Seq, Summary: "Reviewed the available evidence"})
+			testutil.NoError(t, err)
+			_, err = h.lead.Verdict(ctx, task.ID, protocol.VerdictRequest{DeliverySeq: report.Post.Seq, Result: protocol.VerdictPass, Summary: "Review accepted"})
+			testutil.NoError(t, err)
+			_, err = h.lead.CompleteTask(ctx, task.ID, protocol.CompleteTaskRequest{Summary: "Review finished"})
 			testutil.NoError(t, err)
 			if name == "cleared" {
 				_, err = h.lead.ControlContext(ctx, task.ID, protocol.ContextControlRequest{Action: "clear"})

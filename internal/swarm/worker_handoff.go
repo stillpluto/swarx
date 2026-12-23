@@ -27,7 +27,7 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker) 
 	if w.Role == protocol.RoleVerifier {
 		b.WriteString("Wait for an assigned delivery. Independently check its exact version in the submitted worktree_path. Use worker_verdict with delivery_seq, result pass or fail, and a summary of evidence. For a combined check, test all covered requirements at the review post's worktree_path and ref_sha (shared tree or isolated commit). Send review_assignment_seq equal to the review post number and delivery_seqs from covered_submits. If inputs changed, ask lead to reassign. A verdict completes your paired check.\n")
 	} else {
-		b.WriteString("For review or investigation, stay read-only. Deliver reports and implementations with worker_submit using assignment_seq and a summary of evidence. On fail, repair and submit again under the same assignment. Each submission gets a new delivery number.\n")
+		b.WriteString("For review or investigation, stay read-only. Deliver reports and implementations with worker_submit using assignment_seq and a summary of evidence. On fail or revision, repair and submit again under the same assignment. Each submission gets a new delivery number.\n")
 		if w.BranchName != "" {
 			fmt.Fprintf(b, "Your branch is %s. Before submitting code it must contain a clean new commit. Commit only if explicitly authorized. For comparison without commit permission, keep the draft uncommitted. Use worker_post with to=[\"lead\"] to report the assignment number, changed files and checks. End the turn without submitting an old HEAD.\n", w.BranchName)
 		} else {
@@ -90,6 +90,10 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 	var b strings.Builder
 	for _, p := range posts {
 		fmt.Fprintf(&b, "#%d [%s] @%s: %s\n", p.Seq, p.Kind, p.AuthorID, truncatePromptBlock(p.Body, 4096))
+		if p.Kind == protocol.PostRevision {
+			fmt.Fprintf(&b, "This updates assignment #%d. Reuse that assignment_seq.\n", p.MetaInt64("assignment_seq"))
+			continue
+		}
 		if p.RefSHA != "" {
 			fmt.Fprintf(&b, "ref_sha: %s\n", p.RefSHA)
 		}

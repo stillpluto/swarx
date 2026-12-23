@@ -203,6 +203,7 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 		"GET /v2/tasks/t-1/diff":                        {http.StatusOK, protocol.DiffResponse{TaskID: "t-1", Diffs: []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}}}},
 		"POST /v2/tasks/t-1/merge":                      {http.StatusOK, protocol.MergeResponse{Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999"}},
 		"POST /v2/tasks/t-1/workers/w-1/switch-profile": {http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection"}},
+		"POST /v2/tasks/t-2/cancel":                     {http.StatusOK, protocol.Task{ID: "t-2", Status: protocol.TaskCancelled}},
 		"POST /v2/tasks/t-1/complete":                   {http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted}},
 	}
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
@@ -255,6 +256,17 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	}
 	runJSON("--json", "switch", "--task", "t-1", "--worker", "w-1", "--profile", "codex-v", "--reason", "quota")
 	runJSON("--json", "complete", "--task", "t-1", "--summary", "done")
+
+	before = md.Count()
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "complete", "--task", "t-2", "--interrupt", "--reason", "skip")
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "cancel", "--task", "t-2", "--reason", "  ")
+	if md.Count() != before {
+		t.Fatal("invalid task closure reached daemon")
+	}
+	runJSON("--json", "cancel", "--task", "t-2", "--reason", "scope withdrawn")
+	if req := md.Last(); req.Path != "/v2/tasks/t-2/cancel" || req.Body["reason"] != "scope withdrawn" {
+		t.Fatalf("unexpected cancellation: %+v", req)
+	}
 
 	// Also verify human-readable output works cleanly on status & board & diff.
 	app, stdout, stderr := newTestApp(md.sock, nil)
@@ -456,9 +468,14 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 		len(postBody.Recipients) != 1 || postBody.Recipients[0] != "w-9" {
 		t.Fatalf("assign did not send the assignment fields: %+v", postBody)
 	}
+	postBody = protocol.PostMessageRequest{}
+	runJSON("--json", "post", "--kind", "revision", "--assignment-seq", "3", "--body", "Handle empty input")
+	if postBody.Kind != protocol.PostRevision || postBody.AssignmentSeq != 3 || len(postBody.Recipients) != 0 {
+		t.Fatalf("revision should route by original assignment: %+v", postBody)
+	}
 	runJSON("--json", "status")
 	runJSON("--json", "complete", "--summary", "done")
-	if len(seenPaths) != 7 {
+	if len(seenPaths) != 8 {
 		t.Fatalf("unexpected CLI paths hit: %+v", seenPaths)
 	}
 }

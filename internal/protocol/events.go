@@ -2,23 +2,40 @@ package protocol
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
 // WaitEvent is the structured event returned by swarm_wait when an actionable
 // condition occurs or the wait interval times out with a heartbeat.
 type WaitEvent struct {
-	Type       WaitEventType         `json:"type"`
-	TaskID     string                `json:"task_id"`
-	Seq        int64                 `json:"seq,omitempty"`
-	Timestamp  time.Time             `json:"timestamp"`
-	Summary    string                `json:"summary,omitempty"`
-	WorkerID   string                `json:"worker_id,omitempty"`
-	WorkerName string                `json:"worker_name,omitempty"`
-	Post       *BoardPost            `json:"post,omitempty"`
-	Rework     *ReworkEscalationInfo `json:"rework,omitempty"`
-	Merge      *MergeConflictInfo    `json:"merge,omitempty"`
-	Ready      *ReadyForLeadInfo     `json:"ready,omitempty"`
+	Type          WaitEventType         `json:"type"`
+	TaskID        string                `json:"task_id"`
+	Seq           int64                 `json:"seq,omitempty"`
+	AssignmentSeq int64                 `json:"assignment_seq,omitempty"`
+	Timestamp     time.Time             `json:"timestamp"`
+	Summary       string                `json:"summary,omitempty"`
+	WorkerID      string                `json:"worker_id,omitempty"`
+	WorkerName    string                `json:"worker_name,omitempty"`
+	Post          *BoardPost            `json:"post,omitempty"`
+	Rework        *ReworkEscalationInfo `json:"rework,omitempty"`
+	Merge         *MergeConflictInfo    `json:"merge,omitempty"`
+	Ready         *ReadyForLeadInfo     `json:"ready,omitempty"`
+}
+
+// Compact keeps a bounded preview and the original board address. The full
+// evidence stays on the board even if the caller has consumed the notification.
+func (ev WaitEvent) Compact() WaitEvent {
+	if ev.Ready != nil {
+		ev.Summary += ": " + ev.Ready.Summary
+	}
+	const limit = 240
+	if len(ev.Summary) > limit {
+		ev.Summary = strings.ToValidUTF8(ev.Summary[:limit-3], "") + "..."
+	}
+	ev.Summary = strings.Join(strings.Fields(ev.Summary), " ")
+	ev.Post, ev.Merge, ev.Rework, ev.Ready = nil, nil, nil, nil
+	return ev
 }
 
 // ReworkEscalationInfo carries structured context when verification failures

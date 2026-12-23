@@ -413,6 +413,7 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		task.UpdatedAt = time.Now().UTC()
 		task, err = c.store.UpdateTaskOnReuse(ctx, task, req.Reopen)
 	} else {
+		task.LeadCompletion = true
 		task, err = c.store.CreateTask(ctx, task)
 	}
 	if err != nil {

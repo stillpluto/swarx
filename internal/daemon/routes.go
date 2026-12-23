@@ -45,7 +45,7 @@ func (s *Server) buildHandler() http.Handler {
 
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/complete", taskJSONHandler(s, http.StatusOK, true, s.coord.CompleteTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/reopen", taskJSONHandler(s, http.StatusOK, true, s.coord.ReopenTask))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/cancel", taskJSONHandler(s, http.StatusOK, true, s.coord.CancelTask))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/cancel", taskJSONHandler(s, http.StatusOK, false, s.coord.CancelTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/merge", taskJSONHandler(s, http.StatusOK, true, s.coord.MergeWorker))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/wait", s.taskRoute(false, s.handleTaskWait))
 	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/diff", s.taskRoute(true, s.handleTaskDiff))

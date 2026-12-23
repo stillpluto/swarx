@@ -258,7 +258,56 @@ func TestStatusUsesActualDeliveryReviewer(t *testing.T) {
 	testutil.NoError(t, err)
 	s, err := h.lead.GetTask(ctx, id)
 	testutil.NoError(t, err)
-	if !strings.Contains(s.NextAction, fmt.Sprintf("Retry @checker to check delivery #%d", d.Post.Seq)) {
+	if s.Verification != "pending" || !strings.Contains(s.NextAction, fmt.Sprintf("Retry @checker to check delivery #%d", d.Post.Seq)) {
 		t.Fatalf("snapshot does not identify the stopped recipient and its queued submission: %s", s.NextAction)
+	}
+	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "Retry @checker") {
+		t.Fatalf("assigned review was treated as optional: %v", err)
+	}
+}
+
+func TestCancellationPreservesUnreviewedWorkWithoutCompletion(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Unfinished review"}).ID
+	_, worker, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(id)
+	report, err := worker.Submit(ctx, id, protocol.SubmitRequest{Summary: "requires review"})
+	testutil.NoError(t, err)
+	cancel := protocol.CancelTaskRequest{Reason: "Scope withdrawn"}
+	if _, err := worker.CancelTask(ctx, id, cancel); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("worker cancellation: %v", err)
+	}
+	if _, err := h.lead.CancelTask(ctx, id, protocol.CancelTaskRequest{Reason: "  "}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("cancelled without reason: %v", err)
+	}
+	_, err = h.lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Recipients: []string{"reader"}, Body: "Additional review"})
+	testutil.NoError(t, err)
+	h.waitAllIdle(id)
+	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: "done"}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("missing submission marked complete: %v", err)
+	}
+	task, err := h.lead.CancelTask(ctx, id, cancel)
+	testutil.NoError(t, err)
+	if task.Status != protocol.TaskCancelled {
+		t.Fatalf("wrong cancellation status: %s", task.Status)
+	}
+	h.restart(nil)
+	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("cancellation converted to completion: %v", err)
+	}
+	if _, err := h.lead.ReopenTask(ctx, id, protocol.ReopenTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("cancelled work reopened: %v", err)
+	}
+	snap, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if snap.Task.Status != protocol.TaskCancelled || len(snap.Workers) != 1 || snap.Workers[0].Status != protocol.WorkerStopped ||
+		len(snap.Deliveries) != 1 || snap.Deliveries[0].Status != protocol.DeliveryPending {
+		t.Fatalf("cancellation changed review state: %+v", snap)
+	}
+	board, err := h.lead.ListBoard(ctx, id, client.ListBoardOptions{SinceSeq: report.Post.Seq})
+	testutil.NoError(t, err)
+	if len(board.Posts) != 2 || board.Posts[0].Kind != protocol.PostAssignment || board.Posts[1].Kind != protocol.PostTaskCancelled || board.Posts[1].Body != cancel.Reason {
+		t.Fatalf("expected the outstanding assignment followed by cancellation, got %+v", board.Posts)
 	}
 }

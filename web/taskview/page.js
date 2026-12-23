@@ -6,6 +6,7 @@ const labels = {
   completed: "Completed", failed: "Failed", cancelled: "Cancelled", starting: "Starting",
   running: "Running", idle: "Idle", waiting_clarification: "Awaiting clarification",
   quota_exhausted: "Quota exceeded", stopped: "Stopped", pending: "Pending review",
+  unverified: "Unverified", mixed: "Mixed results", passed: "Passed",
   open: "Awaiting submission", pass: "Approved", fail: "Changes requested",
   discard: "Discarded", superseded: "Superseded", fixer: "Implementer",
   verifier: "Reviewer", general: "Generalist", review: "Review", implementation: "Execution",
@@ -102,8 +103,8 @@ function prose(text) {
 }
 
 const kinds = {
-  assignment: "Assignment", progress: "Update", submit: "Submission", verdict: "Review decision",
-  task_completed: "Task completed", task_reopened: "Task reopened", clarification: "Clarification request",
+  assignment: "Assignment", revision: "Revision", progress: "Update", submit: "Submission", verdict: "Review decision",
+  task_completed: "Task completed", task_cancelled: "Task cancelled", task_reopened: "Task reopened", clarification: "Clarification request",
   reply: "Reply", escalation: "Escalation", monitor_ping: "Reminder", merge_paused: "Merge paused",
 };
 const names = { lead: "Lead", all: "Everyone", monitor: "System", user: "User" };
@@ -140,7 +141,7 @@ function jumpTo(seq) {
 
 function references(kind, meta) {
   if (kind === "reply") return ["In reply to", [meta.reply_to_seq]];
-  if (kind === "submit") return ["Assignment", [meta.assignment_seq]];
+  if (kind === "submit" || kind === "revision") return ["Assignment", [meta.assignment_seq]];
   if (kind === "assignment") return ["Review scope", meta.covered_submits];
   if (kind === "verdict") {
     const seqs = meta.delivery_seqs?.length ? meta.delivery_seqs : [meta.delivery_seq];
@@ -174,8 +175,9 @@ function appendMessage(post) {
     heading.append(target);
   }
   const result = kind === "verdict" && metadata.result;
-  const action = result ? label(result) : kinds[kind] || kind;
-  heading.append(el("span", action, result || kind), timestamp(post.created_at), el("span", "#" + seq));
+  const interrupted = kind === "task_completed" && metadata.interrupted;
+  const action = interrupted ? "Task interrupted" : result ? label(result) : kinds[kind] || kind;
+  heading.append(el("span", action, interrupted ? "task_cancelled" : result || kind), timestamp(post.created_at), el("span", "#" + seq));
   const bubble = el("div", "", "bubble");
   const link = references(kind, metadata);
   if (Array.isArray(link?.[1])) {
@@ -192,7 +194,7 @@ function appendMessage(post) {
   const message = prose(body);
   const toggle = el("button", "Show more", "expand");
   bubble.append(message, toggle);
-  if (typeof reason === "string" && reason) bubble.append(el("b", "Completion notes"), prose(reason));
+  if (typeof reason === "string" && reason) bubble.append(el("b", interrupted ? "Interruption reason" : "Completion notes"), prose(reason));
   content.append(heading, bubble);
   row.append(avatar(sender), content);
   chat.append(row);
@@ -343,7 +345,7 @@ function renderRecord(a, deliveries, status) {
     if (details.open && details.getBoundingClientRect().top < 0) details.scrollIntoView();
   };
   const head = el("span", "", "record-head");
-  const latest = deliveries[0];
+  const latest = deliveries.find(d => d.seq === a.latest_submit_seq);
   head.append(el("b", a.worker_name || a.worker_id), el("span", label(a.type) + " #" + a.seq));
   if (latest) head.append(el("span", "Submission #" + latest.seq, "submission"));
   if (a.covered_submits?.length) head.append(el("span", countLabel(a.covered_submits.length, "submission"), "submission"));
@@ -390,7 +392,7 @@ function renderRecords(assignments, deliveries) {
   $("#records").replaceChildren(...records.map(r => r.node));
   const filters = $("#filters");
   filters.replaceChildren();
-  for (const key of ["all", "open", "pending", "pass", "fail", "discard", "superseded"]) {
+  for (const key of ["all", "open", "pending", "unverified", "pass", "fail", "discard", "superseded"]) {
     const button = el("button", key === "all" ? "All" : label(key));
     button.id = "filter-" + key;
     button.dataset.status = key;
@@ -462,7 +464,9 @@ function render(snapshot) {
   $("#status").className = "state " + task.status;
   $("#goal").replaceChildren(prose(task.goal));
   $("#status").hidden = false;
-  $("#meta").textContent = [task.id, "Round " + task.round, task.isolated ? "Isolated messaging" : "Shared messaging"].join(" · ");
+  const meta = [task.id, "Round " + task.round, task.isolated ? "Isolated messaging" : "Shared messaging"];
+  if (snapshot.verification) meta.push("Verification: " + label(snapshot.verification));
+  $("#meta").textContent = meta.join(" · ");
   $("#work-tab span").textContent = assignments.length;
   renderTeam(workers || [], assignments);
   renderRecords(assignments, deliveries);

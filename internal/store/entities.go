@@ -132,11 +132,11 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 	}
 	task.UpdatedAt = task.CreatedAt
 
-	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		task.ID, task.WorkspaceID, task.Title, task.Goal, encodeStringSlice(task.Conventions), encodeStringSlice(task.AllowedProfiles),
 		task.LeadAgent, task.LeadProfile,
 		string(task.Status), task.Round, task.Isolated, string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
-		formatTime(task.CreatedAt), formatTime(task.UpdatedAt))
+		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadCompletion)
 	if err != nil {
 		return protocol.Task{}, err
 	}
@@ -145,7 +145,7 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 
 const taskColumns = `id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
        lead_agent, lead_profile,
-       status, round, isolated, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at`
+       status, round, isolated, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_completion`
 const taskSelect = "SELECT " + taskColumns + " FROM tasks"
 
 func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
@@ -344,7 +344,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
 		&t.LeadAgent, &t.LeadProfile,
-		&t.Status, &t.Round, &t.Isolated, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw,
+		&t.Status, &t.Round, &t.Isolated, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadCompletion,
 	); err != nil {
 		return protocol.Task{}, err
 	}
@@ -598,9 +598,27 @@ func (s *Store) StopOrphanedWorkers(ctx context.Context) error {
             AND tasks.status IN ('active','waiting_merge','waiting_confirmation'))`)
 }
 
-func (s *Store) CancelTask(ctx context.Context, id, reason string) error {
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+// CancelTask records why this round stopped without issuing a completion or
+// changing any assignment or delivery verdict.
+func (s *Store) CancelTask(ctx context.Context, id, reason string) (protocol.BoardPost, []protocol.Worker, error) {
+	var post protocol.BoardPost
+	var workers []protocol.Worker
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return post, nil, protocol.NewError(protocol.ErrInvalidArgument, "a cancellation reason is required")
+	}
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		round, err := requireTaskOpenRound(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		workers, err = listWorkers(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		post, err = insertBoardPostTx(ctx, conn, protocol.BoardPost{
+			TaskID: id, Round: round, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCancelled, Body: reason,
+		})
 		if err != nil {
 			return err
 		}
@@ -610,8 +628,9 @@ func (s *Store) CancelTask(ctx context.Context, id, reason string) error {
 		if _, err = conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id=?", id); err != nil {
 			return err
 		}
-		return execExisting(ctx, conn, "task", id, "UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", formatTime(time.Now().UTC()), id)
+		return execExisting(ctx, conn, "task", id, "UPDATE tasks SET status='cancelled',updated_at=? WHERE id=?", formatTime(post.CreatedAt), id)
 	})
+	return post, workers, err
 }
 
 // CheckSharedWriter reports whether a different open task owns the prospective

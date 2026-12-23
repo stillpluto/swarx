@@ -214,7 +214,7 @@ func TestIsolatedRoundVisibilityAndReopen(t *testing.T) {
 		return worker, assignment
 	}
 	wA, initial := addReviewer("a", 1)
-	wB, _ := addReviewer("b", 1)
+	wB, second := addReviewer("b", 1)
 
 	// Peer-to-peer message in isolated round is rejected.
 	if _, err := s.AppendRoundPost(ctx, protocol.BoardPost{
@@ -224,7 +224,7 @@ func TestIsolatedRoundVisibilityAndReopen(t *testing.T) {
 	}
 
 	// A submits report to lead; B cannot see it even by explicit seq.
-	postA, _, err := s.AppendDelivery(ctx, protocol.BoardPost{
+	postA, reportA, err := s.AppendDelivery(ctx, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "a", Kind: protocol.PostSubmit, Recipients: []string{protocol.MemberLead}, Body: "report A",
 	}, protocol.Delivery{AssignmentSeq: initial.Seq, AssignmentType: protocol.AssignmentReview, AuthorID: wA.ID, AuthorName: wA.Name, VersionKind: protocol.VersionReport, Summary: "report A"}, 0)
 	testutil.NoError(t, err, "post A")
@@ -246,7 +246,26 @@ func TestIsolatedRoundVisibilityAndReopen(t *testing.T) {
 	}
 
 	// Complete and reopen into round 2 (shared by default); round 2 same-name worker "b" still cannot see round 1 isolated postA.
-	_, _, err = s.CompleteTask(ctx, protocol.BoardPost{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted, Body: "done", Metadata: map[string]any{"interrupted": true, "reason": "start a new review"}}, nil)
+	done := protocol.BoardPost{TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted, Body: "done"}
+	if _, _, err = s.CompleteTask(ctx, done, nil); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("assigned work completed without checks: %v", err)
+	}
+	_, reportB, err := s.AppendDelivery(ctx, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "b", Kind: protocol.PostSubmit, Recipients: []string{protocol.MemberLead}, Body: "report B",
+	}, protocol.Delivery{AssignmentSeq: second.Seq, AssignmentType: protocol.AssignmentReview, AuthorID: wB.ID, AuthorName: wB.Name, VersionKind: protocol.VersionReport, Summary: "report B"}, 0)
+	testutil.NoError(t, err)
+	for _, report := range []protocol.Delivery{reportA, reportB} {
+		_, _, _, err = s.AppendVerdict(ctx, protocol.BoardPost{
+			TaskID: task.ID, AuthorID: protocol.MemberLead, Kind: protocol.PostVerdict, Body: "reviewed",
+		}, []protocol.Delivery{report}, protocol.VerdictPass, protocol.MemberLead, 0)
+		testutil.NoError(t, err)
+	}
+	_, _, err = s.CompleteTask(ctx, done, func(_ int, _ []protocol.Worker, _ []protocol.Assignment, deliveries []protocol.Delivery) error {
+		if len(deliveries) != 2 || deliveries[0].Status != protocol.DeliveryPass || deliveries[1].Status != protocol.DeliveryPass {
+			return fmt.Errorf("expected two accepted reports, got %+v", deliveries)
+		}
+		return nil
+	})
 	testutil.NoError(t, err, "CompleteTask")
 	reopened, err := s.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{Reason: "round 2"})
 	testutil.NoError(t, err, "ReopenTask")

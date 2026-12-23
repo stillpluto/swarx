@@ -587,7 +587,7 @@ func TestCreateTaskReuseUpgradesEmptySessionInPlace(t *testing.T) {
 			t.Fatalf("reuse %s: %v", tc.id, err)
 		}
 	}
-	if _, err := coord.CancelTask(ctx, upgraded.Task.ID, protocol.CancelTaskRequest{}); err != nil {
+	if _, err := coord.CancelTask(ctx, upgraded.Task.ID, protocol.CancelTaskRequest{Reason: "end the trial conversation"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repoDir, Title: "New task", ReuseTaskID: upgraded.Task.ID}); !protocol.IsCode(err, protocol.ErrConflict) {
@@ -707,10 +707,10 @@ func TestStoppedAndQuotaExhaustedReviveOnDirectMentionOnly(t *testing.T) {
 	})
 
 	// Terminal task: direct @w-stopped MUST NOT revive!
-	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Interrupt: true, Reason: "stop the work"}); err != nil {
-		t.Fatalf("CompleteTask: %v", err)
+	if _, err := coord.CancelTask(ctx, taskID, protocol.CancelTaskRequest{Reason: "stop the work"}); err != nil {
+		t.Fatalf("CancelTask: %v", err)
 	}
-	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Recipients: []string{"w-stopped"}, Body: "post after completion"}); err == nil {
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Recipients: []string{"w-stopped"}, Body: "post after cancellation"}); err == nil {
 		t.Fatal("closed task accepted a new post")
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -913,6 +913,11 @@ func TestPairedReworkEscalatesOnceAndResetsOnPass(t *testing.T) {
 		}
 		result, err := c.Verdict(ctx, id, req)
 		testutil.NoError(t, err)
+		if n == 1 {
+			if _, err := c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || mustGetTaskSnapshot(t, ctx, c, id).Verification != "failed" {
+				t.Fatalf("rejected work must be corrected before completion: %v", err)
+			}
+		}
 		if _, err := c.Verdict(ctx, id, req); !protocol.IsCode(err, protocol.ErrConflict) {
 			t.Fatalf("duplicate verdict: %v", err)
 		}

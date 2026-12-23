@@ -59,8 +59,12 @@ func (c *Coordinator) PostMessage(ctx context.Context, id string, req protocol.P
 		}
 		author = w.Name
 	}
-	if kind != protocol.PostAssignment && (req.AssignmentType != "" || len(req.CoveredSubmits) > 0) || kind != protocol.PostReply && req.ReplyToSeq != 0 {
-		return out, protocol.NewError(protocol.ErrInvalidArgument, "assignment and reply fields require the corresponding post kind")
+	if kind != protocol.PostAssignment && (req.AssignmentType != "" || len(req.CoveredSubmits) > 0) ||
+		kind != protocol.PostReply && req.ReplyToSeq != 0 || kind != protocol.PostRevision && req.AssignmentSeq != 0 {
+		return out, protocol.NewError(protocol.ErrInvalidArgument, "assignment, revision and reply fields require the corresponding post kind")
+	}
+	if kind == protocol.PostRevision && (req.AssignmentSeq <= 0 || len(req.Recipients) != 0 || req.RefSHA != "") {
+		return out, protocol.NewError(protocol.ErrInvalidArgument, "revision requires assignment_seq only; the original assignment determines the recipient")
 	}
 	to, err := canonicalizeRecipients(roster, author, req.Recipients)
 	if err != nil {
@@ -76,6 +80,10 @@ func (c *Coordinator) PostMessage(ctx context.Context, id string, req protocol.P
 		}
 		p.Metadata = map[string]any{"reply_to_seq": req.ReplyToSeq}
 		out.Post, err = c.store.AppendQuestionOrReply(ctx, p)
+	case protocol.PostRevision:
+		c.mergeMu.Lock()
+		out.Post, err = c.store.AppendRevision(ctx, p, req.AssignmentSeq)
+		c.mergeMu.Unlock()
 	case protocol.PostAssignment:
 		if len(to) != 1 || !req.AssignmentType.Valid() {
 			return out, protocol.NewError(protocol.ErrInvalidArgument, "assignment requires one worker and an assignment_type")

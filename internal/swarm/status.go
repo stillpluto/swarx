@@ -44,6 +44,7 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 	s.RecentActivities = c.listRecentActivities(id)
 	roster := indexWorkers(s.Workers)
 	reviewers := pendingReviewers(s.Assignments, s.Deliveries)
+	s.Verification = verificationStatus(s.Task, s.Assignments, reviewers)
 	cursors := map[string]protocol.MemberCursor{}
 	for _, cur := range s.MemberCursors {
 		cursors[cur.MemberID] = cur
@@ -68,9 +69,10 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 		}
 		if d, ok := pending[w.ID]; ok {
 			state.UnverifiedSubmitSeq, state.UnverifiedSubmitSHA = d.Seq, d.VersionRef
-			state.WaitingOn = protocol.MemberLead
 			if v := roster.byID[reviewers[d.Seq]]; v != nil {
 				state.WaitingOn = v.Name
+			} else if !s.Task.LeadCompletion || reviewers[d.Seq] != "" {
+				state.WaitingOn = protocol.MemberLead
 			}
 		}
 		if w.Status.Blocked() {
@@ -88,11 +90,45 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, id string) (protocol.
 	case len(s.Workers) == 0:
 		s.NextAction = "Spawn a member with a numbered assignment."
 	default:
-		s.NextAction = outstanding(s.Workers, s.Assignments, reviewers)
+		s.NextAction = outstanding(s.Task, s.Workers, s.Assignments, reviewers)
 		if s.NextAction == "" {
 			_, reason := verifiedCheckouts(s.Task, s.Deliveries)
-			s.NextAction = cmp.Or(reason, "Review the accepted results and complete the task. Merge only with explicit user authorization.")
+			if reason != "" {
+				s.Verification = "mixed"
+			}
+			s.NextAction = cmp.Or(reason, "Review the results and complete the task if the goal is met.")
 		}
 	}
 	return s, nil
+}
+
+// Describe recorded evidence without probing Git or treating closure as a pass.
+func verificationStatus(task protocol.Task, assignments []protocol.Assignment, reviewers map[int64]string) string {
+	var passed, pending, unverified bool
+	for _, a := range assignments {
+		switch a.Status {
+		case protocol.DeliveryFail:
+			return "failed"
+		case protocol.DeliveryPass:
+			passed = passed || a.LatestSubmit > 0
+		case protocol.DeliveryPending:
+			if len(a.CoveredSubmits) > 0 || a.LatestSubmit > 0 && (!task.LeadCompletion || reviewers[a.LatestSubmit] != "") {
+				pending = true
+			} else {
+				unverified = true
+			}
+		case protocol.DeliveryUnverified:
+			unverified = true
+		}
+	}
+	switch {
+	case pending:
+		return "pending"
+	case passed && unverified:
+		return "mixed"
+	case passed:
+		return "passed"
+	default:
+		return "unverified"
+	}
 }

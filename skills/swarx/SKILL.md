@@ -25,16 +25,13 @@ For explicitly requested [evidence sharing](references/task-context.md), enable 
 
 ## Direct the work
 
-Each spawn persists the initial assignment. Give the worker a unique name, role, brief, scope and acceptance checks. For additional formal work, use `swarm_post` with `kind=assignment`, `assignment_type` and one explicit recipient in `to`. Ordinary progress uses `kind=progress`. Workers submit with `worker_submit` using the assignment number, or record a paired verification result with `worker_verdict` on the delivery number.
+1. **Assign.** Give each worker a scope, result and checks. Spawn creates the first numbered assignment. Use `swarm_post(kind=assignment, assignment_type=..., to=[name])` only for a separate deliverable.
+2. **Wait.** Continue independent work. When blocked, call `swarm_wait` with all live `task_ids` or one `task_id`. Process the summaries. On timeout, wait again if needed. Do not poll status, logs or boards. Use `swarm_board(task_id, seqs=[seq])` for specific evidence or `swarm_status(detail=true)` for a full snapshot.
+3. **Decide.** For a change to existing work, send `swarm_post(kind=revision, assignment_seq=N, body=...)`. Swarx notifies the original member and invalidates the earlier delivery. The worker resubmits under N. Use progress for notes and reply with `reply_to_seq` for clarification. Only the lead asks the user.
+4. **Close.** When the goal is met and work is in, use `swarm_manage(action=complete, summary=...)`. On new tasks, unpaired submissions need no separate verdict. They close as unverified. Report what was actually checked. Resolve blockers instead of cancelling or discarding required work.
 
-Answer `worker_ask_lead` requests from existing instructions. Only the lead asks the user for unresolved decisions. Reply using `swarm_post` with `kind=reply` and `reply_to_seq`.
+## Verification and authorization
 
-Keep [authorization](references/operations.md#authorization-and-merges) in the original conversation. Honor the repository's rules and the user's exact authorization. Sending an isolated branch for verification requires an existing clean commit. Without commit authorization, preserve the drafts and compare their diffs. Ask for permission only when a required next step depends on a commit.
+Choose checks based on the user's requirements and risk. Use `accept` to record a checked delivery. Older tasks (`lead_completion=false`), assigned verifiers and [combined reviews](references/operations.md#integration-verification) still require verdicts. Use `discard` for candidates the user declined.
 
-## Verify and close
-
-Continue independent work while workers run. When blocked, call `swarm_wait` once with all live `task_ids` (or `task_id` for one task). Process the returned events and wait again. On timeout, keep waiting if still blocked. Avoid polling status, boards and logs. Use `swarm_board` with `seqs` for specific details and `swarm_status` when a decision needs the current state.
-
-Check who verified each numbered delivery, the evidence and recorded version. For failures, require a new submission and a fresh verdict. For unpaired deliveries, verify independently and use `swarm_manage` with `action=accept`. Use `action=discard` when the user selects another candidate. If accepted versions differ on one checkout, assign [combined verification](references/operations.md#integration-verification).
-
-Merge only on explicit user instruction for a specific target, using `action=merge`, `target_branch`, `expected_sha` and `user_authorized=true`. Preserve worktrees when approval is absent or versions diverge. Once all required deliveries and verdicts are resolved, use `swarm_manage` with `action=complete`. Report what was delivered, what was verified and any retained work.
+Keep [authorization](references/operations.md#authorization-and-merges) in the original conversation. Isolated submissions need a clean existing commit. Without commit permission, keep drafts and compare diffs. Merge only on explicit user instruction with `target_branch`, verified `expected_sha` and `user_authorized=true`. Preserve worktrees when authorization is absent or versions differ.

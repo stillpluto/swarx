@@ -166,6 +166,16 @@ func TestLeadModeTools(t *testing.T) {
 	}
 	before := md.Count()
 	for _, args := range []map[string]any{
+		{"task_id": "t", "action": "complete", "interrupt": true, "reason": "skip review"},
+		{"task_id": "t", "action": "complete", "reason": "skip review"},
+		{"task_id": "t", "action": "cancel", "reason": "skip review"},
+	} {
+		h.sendTool(97, "swarm_manage", args)
+		if !decodeToolResult(t, h.Receive()).IsError || md.Count() != before {
+			t.Fatalf("lead MCP allowed interruption: %v", args)
+		}
+	}
+	for _, args := range []map[string]any{
 		{"task_ids": []string{}},
 		{"task_ids": []string{"a", "b"}, "task_id": "a"},
 		{"task_ids": []string{"a", "b"}, "since_seq": 0},

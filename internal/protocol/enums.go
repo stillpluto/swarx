@@ -90,10 +90,12 @@ type PostKind string
 const (
 	PostMergePaused   PostKind = "merge_paused"
 	PostAssignment    PostKind = "assignment"
+	PostRevision      PostKind = "revision"
 	PostProgress      PostKind = "progress"
 	PostSubmit        PostKind = "submit"
 	PostVerdict       PostKind = "verdict"
 	PostTaskCompleted PostKind = "task_completed"
+	PostTaskCancelled PostKind = "task_cancelled"
 	PostTaskReopened  PostKind = "task_reopened"
 	PostClarification PostKind = "clarification"
 	PostReply         PostKind = "reply"
@@ -103,8 +105,8 @@ const (
 
 func (k PostKind) Valid() bool {
 	switch k {
-	case PostMergePaused, PostAssignment, PostProgress, PostSubmit, PostVerdict,
-		PostTaskCompleted, PostTaskReopened, PostClarification, PostReply,
+	case PostMergePaused, PostAssignment, PostRevision, PostProgress, PostSubmit, PostVerdict,
+		PostTaskCompleted, PostTaskCancelled, PostTaskReopened, PostClarification, PostReply,
 		PostEscalation, PostMonitorPing:
 		return true
 	}
@@ -141,6 +143,7 @@ type DeliveryStatus string
 
 const (
 	DeliveryPending    DeliveryStatus = "pending"
+	DeliveryUnverified DeliveryStatus = "unverified"
 	DeliveryPass       DeliveryStatus = "pass"
 	DeliveryFail       DeliveryStatus = "fail"
 	DeliveryDiscard    DeliveryStatus = "discard"

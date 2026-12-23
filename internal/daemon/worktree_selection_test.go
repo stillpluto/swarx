@@ -209,7 +209,7 @@ func TestCrossTaskGitWriterSelection(t *testing.T) {
 	if _, err := h.lead.SpawnWorker(ctx, fourthTask.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), secondTask.ID) {
 		t.Fatalf("actual checkout occupation was missed: %v", err)
 	}
-	_, err = h.lead.CancelTask(ctx, firstTask.ID, protocol.CancelTaskRequest{})
+	_, err = h.lead.CancelTask(ctx, firstTask.ID, protocol.CancelTaskRequest{Reason: "release the shared checkout"})
 	testutil.NoError(t, err)
 	_, err = h.lead.PostMessage(ctx, secondTask.ID, assign)
 	testutil.NoError(t, err, "cancelling the other task releases the shared checkout")
@@ -243,7 +243,7 @@ func TestCrossTaskPlainWriterLifecycle(t *testing.T) {
 	if _, err := h.lead.SwitchProfile(ctx, firstTask.ID, first.Worker.ID, protocol.SwitchProfileRequest{ProfileID: "self"}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), secondTask.ID) {
 		t.Fatalf("switch bypassed the other task's reservation: %v", err)
 	}
-	_, err = h.lead.CancelTask(ctx, secondTask.ID, protocol.CancelTaskRequest{})
+	_, err = h.lead.CancelTask(ctx, secondTask.ID, protocol.CancelTaskRequest{Reason: "release the writer slot"})
 	testutil.NoError(t, err)
 	_, err = h.lead.RetryWorker(ctx, firstTask.ID, first.Worker.ID, protocol.RetryWorkerRequest{})
 	testutil.NoError(t, err, "retry should acquire the released writer slot")

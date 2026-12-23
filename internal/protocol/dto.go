@@ -158,6 +158,7 @@ type WorkerRuntimeState struct {
 // TaskSnapshot is the single server-authoritative status view consumed by CLI,
 // MCP (`swarm_status`), and the local read-only web viewer.
 type TaskSnapshot struct {
+	Verification          string                `json:"verification"`
 	Task                  Task                  `json:"task"`
 	Workspace             Workspace             `json:"workspace"`
 	Workers               []Worker              `json:"workers"`
@@ -180,14 +181,12 @@ type ListTasksResponse struct {
 
 // CompleteTaskRequest marks a task completed after lead final review.
 type CompleteTaskRequest struct {
-	Summary   string `json:"summary,omitempty" mcp:"Final delivery summary."`
-	Interrupt bool   `json:"interrupt,omitempty" mcp:"Explicitly end the task while members or deliveries remain unresolved. Requires reason."`
-	Reason    string `json:"reason,omitempty" mcp:"Reason for an explicit interruption."`
+	Summary string `json:"summary,omitempty" mcp:"Final delivery summary."`
 }
 
 // CancelTaskRequest cancels a task while preserving worktrees and branches.
 type CancelTaskRequest struct {
-	Reason string `json:"reason,omitempty"`
+	Reason string `json:"reason"`
 }
 
 // SpawnWorkerRequest spawns a background worker on a task.
@@ -237,8 +236,9 @@ type WorkerActionResponse struct {
 
 // PostMessageRequest appends a coordination update, assignment, or clarification reply.
 type PostMessageRequest struct {
+	AssignmentSeq  int64          `json:"assignment_seq,omitempty" mcp:"Original assignment number, required for revision. The assignee is inferred." mcpWorker:""`
 	AuthorID       string         `json:"author_id,omitempty"`
-	Kind           PostKind       `json:"kind,omitempty" mcp:"Post kind (defaults to 'progress'). Use 'assignment' to issue new formal work, or 'reply' with reply_to_seq to answer a clarification." enum:"progress,assignment,reply" mcpWorker:"Post kind (defaults to 'progress')." workerEnum:"progress"`
+	Kind           PostKind       `json:"kind,omitempty" mcp:"Default progress. Use revision for changes to an existing assignment, assignment for new work, reply for a clarification." enum:"progress,assignment,revision,reply" mcpWorker:"Post kind (defaults to 'progress')." workerEnum:"progress"`
 	AssignmentType AssignmentType `json:"assignment_type,omitempty" mcp:"Required when kind is 'assignment'." enum:"implementation,review" mcpWorker:""`
 	Recipients     []string       `json:"to,omitempty" mcp:"Direct recipients to wake (worker names/IDs, lead, all, verifiers, fixers, generals). Omit for board-only note." mcpWorker:"Direct recipients to wake (worker names/IDs, lead, all, verifiers, fixers, generals). Omit for board-only note."`
 	ReplyToSeq     int64          `json:"reply_to_seq,omitempty" mcp:"Clarification board sequence to answer (auto-resolves the waiting worker)." mcpWorker:""`

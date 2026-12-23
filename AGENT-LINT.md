@@ -53,6 +53,8 @@ Findings from agents, reviewers or tests alone do not trigger rule updates. Addr
 
 ### Lifecycle
 
+- [Cancellation and acceptance](internal/daemon/shared_workflow_test.go). With a pending delivery, reject forced completion through CLI, MCP and HTTP. Verify cancellation preserves the verdict and remains cancelled after restart. [Discarding every candidate](internal/swarm/completion_test.go) must not enable completion. [Partial discard](internal/daemon/verification_merge_test.go) must not clear a version mismatch.
+
 - [Distinct names mapping to one worktree](internal/worktree/worktree.go)
 - [Stopped workers and pending questions](internal/daemon/shared_workflow_test.go)
 - [Session handoff](internal/swarm/worker_handoff.go)

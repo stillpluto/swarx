@@ -103,10 +103,15 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	}
 }
 
-func TestEachAssignmentBlocksUntilExplicitVerdict(t *testing.T) {
+func TestLegacyTaskEachAssignmentBlocksUntilExplicitVerdict(t *testing.T) {
 	ctx := t.Context()
 	c, repo, _ := newTestCoordinator(t, nil, nil, -1)
-	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "review", LeadAgent: "agy"}).Task.ID
+	// A task persisted before lead completion was introduced.
+	ws, err := c.Store().EnsureWorkspace(ctx, repo)
+	testutil.NoError(t, err)
+	legacy, err := c.Store().CreateTask(ctx, protocol.Task{WorkspaceID: ws.ID, Title: "review", LeadAgent: "agy"})
+	testutil.NoError(t, err)
+	id := legacy.ID
 	worker := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "reviewer", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
 	first := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, Summary: "first"})
 	second := postHandoffAssignment(t, c, worker.Worker, protocol.AssignmentReview, "check another module")
@@ -114,7 +119,7 @@ func TestEachAssignmentBlocksUntilExplicitVerdict(t *testing.T) {
 		t.Fatalf("ambiguous delivery: %v", err)
 	}
 	next := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, AssignmentSeq: second.Seq, Summary: "second"})
-	_, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: next.Post.Seq, Result: protocol.VerdictPass, Summary: "reviewed second"})
+	_, err = c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: next.Post.Seq, Result: protocol.VerdictPass, Summary: "reviewed second"})
 	testutil.NoError(t, err)
 	if _, err := c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), fmt.Sprintf("#%d", first.Post.Seq)) {
 		t.Fatalf("missing unresolved first report: %v", err)
@@ -247,7 +252,7 @@ func TestSnapshotAndWaitLeaveVersionChecksToMutations(t *testing.T) {
 			t.Fatalf("board: %+v %v", board, err)
 		}
 		s := mustGetTaskSnapshot(t, ctx, c, id)
-		if s.UnreadLeadCount != 1 || s.Task.LeadWaitSeq != 0 || s.WorkerStates[0].UnverifiedSubmitSeq != seq || s.WorkerStates[0].WaitingOn != protocol.MemberLead {
+		if s.UnreadLeadCount != 1 || s.Task.LeadWaitSeq != 0 || s.WorkerStates[0].UnverifiedSubmitSeq != seq || s.WorkerStates[0].WaitingOn != "" || s.Verification != "unverified" {
 			t.Fatalf("passive read changed state: %+v", s)
 		}
 	}
@@ -307,4 +312,34 @@ func TestSnapshotAndWaitLeaveVersionChecksToMutations(t *testing.T) {
 	if _, err := c.MergeWorker(ctx, id, req); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("merged stale version: %v", err)
 	}
+}
+
+func TestDiscardCannotReplaceAcceptance(t *testing.T) {
+	ctx := t.Context()
+	c, repo, _ := newTestCoordinator(t, nil, newStubWorktree(), -1)
+	id := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Check candidates", LeadAgent: "codex"}).Task.ID
+	worker := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "candidate", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
+	decide := func(seq int64, verdict protocol.VerdictResult) {
+		t.Helper()
+		report := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: worker.Worker.ID, AssignmentSeq: seq, Summary: "candidate"})
+		_, err := c.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: report.Post.Seq, Result: verdict, Summary: "candidate decision"})
+		testutil.NoError(t, err)
+	}
+	blocked := func(kind string) {
+		t.Helper()
+		s := mustGetTaskSnapshot(t, ctx, c, id)
+		if !strings.Contains(s.NextAction, kind) {
+			t.Fatalf("expected a missing %s, got %s", kind, s.NextAction)
+		}
+		if _, err := c.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), s.NextAction) {
+			t.Fatalf("completion after discarding %s: %v", kind, err)
+		}
+	}
+	decide(worker.AssignmentPost.Seq, protocol.VerdictDiscard)
+	blocked("delivery")
+	review := postHandoffAssignment(t, c, worker.Worker, protocol.AssignmentReview, "review the options")
+	decide(review.Seq, protocol.VerdictPass)
+	code := postHandoffAssignment(t, c, worker.Worker, protocol.AssignmentImplementation, "implement")
+	decide(code.Seq, protocol.VerdictDiscard)
+	blocked("implementation")
 }

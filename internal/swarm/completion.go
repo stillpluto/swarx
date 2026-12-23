@@ -32,10 +32,21 @@ func pendingReviewers(assignments []protocol.Assignment, deliveries []protocol.D
 }
 
 // Status and completion use the same priorities, without querying Git.
-func outstanding(workers []protocol.Worker, assignments []protocol.Assignment, reviewers map[int64]string) string {
+func outstanding(task protocol.Task, workers []protocol.Worker, assignments []protocol.Assignment, reviewers map[int64]string) string {
 	roster := indexWorkers(workers)
 	var waiting string
+	var hasImplementation, deliveredImplementation, delivered bool
 	for _, a := range assignments {
+		hasImplementation = hasImplementation || a.Type == protocol.AssignmentImplementation
+		reviewer, submitted := reviewers[a.LatestSubmit]
+		// Only an unpaired submission may finish without a verdict. A
+		// combined review or a selected verifier remains binding.
+		optional := task.LeadCompletion && a.Status == protocol.DeliveryPending && submitted && reviewer == "" && a.VerifierID == ""
+		if a.LatestSubmit > 0 && (a.Status == protocol.DeliveryPass || optional) {
+			delivered = true
+			deliveredImplementation = deliveredImplementation || a.Type == protocol.AssignmentImplementation
+			continue
+		}
 		if a.Status == protocol.DeliveryFail {
 			return fmt.Sprintf("Check rework on assignment #%d by @%s.", a.Seq, a.WorkerName)
 		}
@@ -43,7 +54,7 @@ func outstanding(workers []protocol.Worker, assignments []protocol.Assignment, r
 			continue
 		}
 		if a.LatestSubmit > 0 {
-			v := roster.byID[reviewers[a.LatestSubmit]]
+			v := roster.byID[reviewer]
 			if v == nil {
 				return fmt.Sprintf("Review delivery #%d from @%s and accept or discard it.", a.LatestSubmit, a.WorkerName)
 			}
@@ -70,6 +81,14 @@ func outstanding(workers []protocol.Worker, assignments []protocol.Assignment, r
 		if w.Status.Active() {
 			return fmt.Sprintf("Wait for @%s to finish the current turn.", w.Name)
 		}
+	}
+	// Discarding every candidate is not a successful outcome. A paired
+	// verifier's standing instruction cannot replace the implementation.
+	if hasImplementation && !deliveredImplementation {
+		return "An implementation delivery is required before completion."
+	}
+	if len(assignments) > 0 && !delivered {
+		return "A delivery is required before completion."
 	}
 	return ""
 }
@@ -109,10 +128,6 @@ func recheckAdvice(t protocol.Task, deliveries []protocol.Delivery, old, last *p
 }
 
 func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
-	req.Reason = strings.TrimSpace(req.Reason)
-	if req.Interrupt != (req.Reason != "") {
-		return protocol.Task{}, protocol.NewError(protocol.ErrInvalidArgument, "interrupt and a non-empty reason must be provided together")
-	}
 	t, ws, err := c.loadTaskWorkspace(ctx, id)
 	if err != nil || t.Status == protocol.TaskCompleted {
 		return t, err
@@ -120,20 +135,17 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 	if t.Status.Terminal() {
 		return t, protocol.NewError(protocol.ErrConflict, "task is already closed")
 	}
-	var checked []protocol.Delivery
-	if !req.Interrupt {
-		checked, err = c.store.ListDeliveries(ctx, id, t.Round)
-		if err != nil {
+	checked, err := c.store.ListDeliveries(ctx, id, t.Round)
+	if err != nil {
+		return t, err
+	}
+	targets, reason := verifiedCheckouts(t, checked)
+	if reason != "" {
+		return t, protocol.NewError(protocol.ErrSHADrift, reason)
+	}
+	for _, d := range targets {
+		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, deliveryHandle(*d), d.VerifiedRef); err != nil {
 			return t, err
-		}
-		targets, reason := verifiedCheckouts(t, checked)
-		if reason != "" {
-			return t, protocol.NewError(protocol.ErrSHADrift, reason)
-		}
-		for _, d := range targets {
-			if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, deliveryHandle(*d), d.VerifiedRef); err != nil {
-				return t, err
-			}
 		}
 	}
 	body := strings.TrimSpace(req.Summary)
@@ -141,17 +153,11 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 		body = "Task completed"
 	}
 	p := protocol.BoardPost{TaskID: id, Round: t.Round, AuthorID: protocol.MemberLead, Kind: protocol.PostTaskCompleted, Body: body}
-	if req.Interrupt {
-		p.Metadata = map[string]any{"interrupted": true, "reason": req.Reason}
-	}
-	post, workers, err := c.store.CompleteTask(ctx, p, func(_ *protocol.BoardPost, round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error {
-		if req.Interrupt {
-			return nil
-		}
+	post, workers, err := c.store.CompleteTask(ctx, p, func(round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error {
 		if t.Round != round || !slices.Equal(checked, deliveries) {
 			return protocol.NewError(protocol.ErrConflict, "deliveries changed during completion; review the current round")
 		}
-		if reason := outstanding(workers, assignments, pendingReviewers(assignments, deliveries)); reason != "" {
+		if reason := outstanding(t, workers, assignments, pendingReviewers(assignments, deliveries)); reason != "" {
 			return protocol.NewError(protocol.ErrConflict, reason)
 		}
 		return nil
@@ -168,13 +174,11 @@ func deliveryHandle(d protocol.Delivery) WorktreeHandle {
 }
 
 func (c *Coordinator) CancelTask(ctx context.Context, id string, req protocol.CancelTaskRequest) (protocol.Task, error) {
-	workers, err := c.store.ListWorkers(ctx, id)
+	post, workers, err := c.store.CancelTask(ctx, id, req.Reason)
 	if err != nil {
 		return protocol.Task{}, err
 	}
-	if err := c.store.CancelTask(ctx, id, strings.TrimSpace(req.Reason)); err != nil {
-		return protocol.Task{}, err
-	}
+	c.events.PublishStream(protocol.StreamBoardPosted, id, post)
 	return c.finishTask(ctx, id, workers)
 }
 

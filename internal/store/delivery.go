@@ -89,6 +89,70 @@ func supersedeReviews(ctx context.Context, conn *sql.Conn, task string, round in
 	return nil
 }
 
+// AppendRevision preserves the assignment and its history while reopening it
+// for the original worker. Its previous delivery cannot be judged or merged.
+func (s *Store) AppendRevision(ctx context.Context, post protocol.BoardPost, seq int64) (protocol.BoardPost, error) {
+	var inserted protocol.BoardPost
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		round, err := requireTaskOpenRound(ctx, conn, post.TaskID)
+		if err != nil {
+			return err
+		}
+		if post.AuthorID != protocol.MemberLead || post.Kind != protocol.PostRevision || seq <= 0 {
+			return protocol.NewError(protocol.ErrInvalidArgument, "a lead revision requires an assignment number")
+		}
+		a, err := scanAssignment(conn.QueryRowContext(ctx, assignmentSelect+" WHERE task_id=? AND seq=?", post.TaskID, seq))
+		if err != nil {
+			return mapNotFound(err, "assignment", fmt.Sprint(seq))
+		}
+		if a.Round != round || a.Status == protocol.DeliveryDiscard || a.Status == protocol.DeliverySuperseded || len(a.CoveredSubmits) != 0 {
+			return protocol.Errorf(protocol.ErrConflict, "assignment #%d cannot be revised", seq)
+		}
+		var name string
+		if err := conn.QueryRowContext(ctx, "SELECT name FROM workers WHERE task_id=? AND round=? AND id=?", post.TaskID, round, a.WorkerID).Scan(&name); err != nil {
+			return mapNotFound(err, "current worker", a.WorkerID)
+		}
+		if a.Type == protocol.AssignmentImplementation {
+			if err := checkWriterSlot(ctx, conn, a.WorkerID, true); err != nil {
+				return err
+			}
+		}
+		post.Recipients = []string{name}
+		post.Metadata = map[string]any{"assignment_seq": a.Seq, "assignment_type": string(a.Type), "worker_id": a.WorkerID, "worker_name": name}
+		inserted, err = insertBoardPostTx(ctx, conn, post)
+		if err != nil {
+			return err
+		}
+		now := formatTime(inserted.CreatedAt)
+		if a.LatestSubmit > 0 {
+			if err := supersedeDelivery(ctx, conn, a, now); err != nil {
+				return err
+			}
+			if a.Type == protocol.AssignmentImplementation {
+				if err := execExisting(ctx, conn, "worker", a.WorkerID, "UPDATE workers SET verified_sha='',updated_at=? WHERE id=?", now, a.WorkerID); err != nil {
+					return err
+				}
+				if err := deleteWaitingMergeTx(ctx, conn, a.TaskID, a.WorkerID); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := conn.ExecContext(ctx, "UPDATE assignments SET latest_submit_seq=0,status='pending',updated_at=? WHERE task_id=? AND seq=?", now, a.TaskID, a.Seq); err != nil {
+			return err
+		}
+		return syncTaskStatus(ctx, conn, a.TaskID)
+	})
+	return inserted, err
+}
+
+func supersedeDelivery(ctx context.Context, conn *sql.Conn, a protocol.Assignment, now string) error {
+	if err := execExisting(ctx, conn, "delivery", fmt.Sprint(a.LatestSubmit),
+		"UPDATE deliveries SET status='superseded',updated_at=? WHERE task_id=? AND seq=?", now, a.TaskID, a.LatestSubmit); err != nil {
+		return err
+	}
+	return supersedeReviews(ctx, conn, a.TaskID, a.Round, []int64{a.LatestSubmit}, now)
+}
+
 func (s *Store) AppendDelivery(ctx context.Context, post protocol.BoardPost, d protocol.Delivery, expectedLatest int64) (protocol.BoardPost, protocol.Delivery, error) {
 	var inserted protocol.BoardPost
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
@@ -116,11 +180,7 @@ func (s *Store) AppendDelivery(ctx context.Context, post protocol.BoardPost, d p
 		d.Status, d.CreatedAt, d.UpdatedAt = protocol.DeliveryPending, inserted.CreatedAt, inserted.CreatedAt
 		now := formatTime(inserted.CreatedAt)
 		if a.LatestSubmit != 0 {
-			if err := execExisting(ctx, conn, "delivery", fmt.Sprint(a.LatestSubmit),
-				"UPDATE deliveries SET status='superseded',updated_at=? WHERE task_id=? AND seq=?", now, d.TaskID, a.LatestSubmit); err != nil {
-				return err
-			}
-			if err := supersedeReviews(ctx, conn, d.TaskID, round, []int64{a.LatestSubmit}, now); err != nil {
+			if err := supersedeDelivery(ctx, conn, a, now); err != nil {
 				return err
 			}
 		}
@@ -236,15 +296,41 @@ func (s *Store) AppendVerdict(ctx context.Context, post protocol.BoardPost, expe
 			}
 			authors[d.AuthorID] = authors[d.AuthorID] || d.AssignmentType == protocol.AssignmentImplementation
 		}
+		if result == protocol.VerdictDiscard {
+			// Check after the whole batch so an unselected branch can still
+			// be discarded in full. A partial discard must not erase the need
+			// to verify different revisions on the same checkout together.
+			for _, d := range expected {
+				if d.Status != protocol.DeliveryPass || (d.VersionKind != protocol.VersionCommit && d.VersionKind != protocol.VersionTree) {
+					continue
+				}
+				var mixed bool
+				err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM deliveries
+					WHERE task_id=? AND round=? AND branch_name=? AND version_kind=?
+					AND status='pass' AND verified_ref<>?)`, d.TaskID, round, d.BranchName, d.VersionKind, d.VerifiedRef).Scan(&mixed)
+				if err != nil {
+					return err
+				}
+				if mixed {
+					return protocol.Errorf(protocol.ErrSHADrift, "cannot discard delivery #%d to resolve different verified versions on one checkout. Request combined verification or resubmit at the final version", d.Seq)
+				}
+			}
+		}
 		// One failed group counts once per author. Recompute the mergeable
 		// SHA from the latest code delivery, independent of report order.
 		for author, code := range authors {
 			var count int
 			err = conn.QueryRowContext(ctx, `UPDATE workers SET
                 rework_count=CASE WHEN ?='fail' THEN rework_count+1 ELSE 0 END,
-                verified_sha=coalesce((SELECT verified_ref FROM deliveries WHERE task_id=? AND round=? AND author_id=?
-                    AND version_kind='commit' ORDER BY seq DESC LIMIT 1),''),
-                updated_at=? WHERE id=? RETURNING rework_count`, result, post.TaskID, round, author, now, author).Scan(&count)
+                verified_sha=CASE WHEN EXISTS(SELECT 1 FROM assignments a
+                    WHERE a.task_id=workers.task_id AND a.round=workers.round AND a.worker_id=workers.id
+                        AND a.type='implementation' AND a.status='pending' AND a.latest_submit_seq=0
+                        AND EXISTS(SELECT 1 FROM deliveries d WHERE d.task_id=a.task_id AND d.assignment_seq=a.seq))
+                    THEN ''
+                    ELSE coalesce((SELECT CASE WHEN status='pass' THEN verified_ref ELSE '' END FROM deliveries
+                        WHERE task_id=workers.task_id AND round=workers.round AND author_id=workers.id
+                        AND version_kind='commit' ORDER BY seq DESC LIMIT 1),'') END,
+                updated_at=? WHERE id=? RETURNING rework_count`, result, now, author).Scan(&count)
 			if err != nil {
 				return err
 			}

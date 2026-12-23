@@ -50,12 +50,24 @@ func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
 	}
 	snap, err := h.lead.GetTask(ctx, id)
 	testutil.NoError(t, err)
+	if snap.Verification != "mixed" {
+		t.Fatalf("different verified revisions were reported as %q", snap.Verification)
+	}
 	oldNumber := fmt.Sprintf("#%d", a.Post.Seq)
 	if !strings.Contains(snap.NextAction, oldNumber) && !(strings.Contains(snap.NextAction, "covered_submits") && strings.Contains(snap.NextAction, fmt.Sprint(a.Post.Seq))) {
 		t.Errorf("status hides the delivery requiring revalidation: %q", snap.NextAction)
 	}
 	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("completion ignored an earlier verified commit: %v", err)
+	}
+
+	// Discarding just the earlier verdict would hide the mixed versions
+	// while keeping both changes on the same branch.
+	if _, err := h.lead.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: a.Post.Seq, Result: protocol.VerdictDiscard, Summary: "keep latest"}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("partial discard bypassed combined verification: %v", err)
+	}
+	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("failed discard changed the required verification: %v", err)
 	}
 
 	check, verifier, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "check", Role: protocol.RoleVerifier, Worktree: protocol.WorktreeOff})
@@ -354,5 +366,41 @@ func TestMixedDiscardRevokesCodeMerge(t *testing.T) {
 	res, err := h.lead.Merge(ctx, task.ID, protocol.MergeRequest{UserAuthorized: true, ExpectedSHA: d.RefSHA, TargetBranch: "main", WorkerID: a.Worker.ID})
 	if !protocol.IsCode(err, protocol.ErrSHADrift) || runGitInDir(t, h.repo, "rev-parse", "HEAD") != a.Worker.BaseSHA {
 		t.Fatalf("discarded implementation could merge: %+v %v", res, err)
+	}
+}
+
+func TestLeadCompletionDoesNotVerifyOrAuthorizeMerge(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Collect patch and report", WorktreeMode: protocol.WorktreeOn}).ID
+	writer, author, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer"})
+	_, reader, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+	h.waitAllIdle(id)
+	dir := writer.Worker.WorktreePath
+	h.writeFile(filepath.Join(dir, "patch.txt"), "change")
+	runGitInDir(t, dir, "add", "patch.txt")
+	runGitInDir(t, dir, "commit", "-m", "draft")
+	d, err := author.Submit(ctx, id, protocol.SubmitRequest{Summary: "implementation"})
+	testutil.NoError(t, err)
+	r, err := reader.Submit(ctx, id, protocol.SubmitRequest{Summary: "report"})
+	testutil.NoError(t, err)
+	_, err = h.lead.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: r.Post.Seq, Result: protocol.VerdictPass, Summary: "read report"})
+	testutil.NoError(t, err)
+	done, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+	if done.Status != protocol.TaskCompleted {
+		t.Fatalf("expected completion without a code verdict: %s", done.Status)
+	}
+	h.restart(nil)
+	snap, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if snap.Verification != "mixed" || len(snap.Deliveries) != 2 || snap.Deliveries[0].Status != protocol.DeliveryUnverified ||
+		snap.Deliveries[0].VerifiedRef != "" || snap.Deliveries[1].Status != protocol.DeliveryPass {
+		t.Fatalf("incorrect verdicts after restart: %+v", snap.Deliveries)
+	}
+	_, err = h.lead.Merge(ctx, id, protocol.MergeRequest{WorkerID: writer.Worker.ID, UserAuthorized: true, TargetBranch: "main", ExpectedSHA: d.RefSHA})
+	if !protocol.IsCode(err, protocol.ErrSHADrift) || runGitInDir(t, h.repo, "rev-parse", "HEAD") != writer.Worker.BaseSHA {
+		t.Fatalf("unverified code became mergeable: %v", err)
 	}
 }

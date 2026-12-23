@@ -35,6 +35,7 @@ type Task struct {
 	Isolated           bool         `json:"isolated,omitempty"`
 	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
 	ReworkLimit        int          `json:"rework_limit"`
+	LeadCompletion     bool         `json:"lead_completion"` // New tasks allow completion without a verdict on unpaired submissions.
 	LeadWaitSeq        int64        `json:"lead_wait_seq,omitempty"`
 	CreatedAt          time.Time    `json:"created_at"`
 	UpdatedAt          time.Time    `json:"updated_at"`

@@ -44,7 +44,7 @@ func (s *Server) registerLeadTools() {
 			return s.backend.ListProfiles(ctx, req)
 		})
 
-	registerTool(s, "swarm_team", "Start a new two-member team with formal assignments. Defaults to separate, read-only reviews. Use fix only for authorized edits. Follow task.id with swarm_status and swarm_board before final review.",
+	registerTool(s, "swarm_team", "Start a new two-member team with formal assignments. Defaults to separate, read-only reviews. Use fix only for authorized edits. Wait for results with swarm_wait.",
 		func(ctx context.Context, req team.Request) (*team.Plan, error) {
 			if id := s.resolveMCPTaskID(""); id != "" {
 				return nil, protocol.Errorf(protocol.ErrConflict, "already in task %s. Use swarm_status and continue that task", id)
@@ -103,35 +103,33 @@ func (s *Server) registerLeadTools() {
 			return s.backend.SpawnWorker(ctx, taskID, args)
 		})
 
-	registerTool(s, "swarm_wait", "Wait instead of polling. Use task_ids to get one summary per ready task (events: [] on timeout), or task_id for a single full event. Each task resumes from its own cursor.", s.wait)
+	registerTool(s, "swarm_wait", "Wait instead of polling. Use task_ids to get one summary per ready task (events: [] on timeout), or task_id for a single summary. Each task resumes from its own cursor.", s.wait)
 
-	registerTaskTool(s, "swarm_status", "Fetch the current task snapshot, including assignments, deliveries, pending clarifications, merge conflicts, next action and each worker's working directory and recorded worktree decision.",
-		func(ctx context.Context, taskID string, _ struct{}) (*protocol.TaskSnapshot, error) {
-			return s.backend.GetTask(ctx, taskID)
-		})
+	registerTaskTool(s, "swarm_status", "Fetch compact task status, including numbered assignments, deliveries, verification, pending clarifications, merge pauses and next action. Use swarm_board with seqs for original posts, or detail=true for the full snapshot.", s.status)
 
 	registerTaskTool(s, "swarm_board", "Read append-only message board posts for a task without advancing the lead's read cursor.",
 		func(ctx context.Context, taskID string, q boardQuery) (*protocol.ListBoardResponse, error) {
 			return s.listBoard(ctx, taskID, "", q)
 		})
 
-	registerTaskTool(s, "swarm_post", "Post progress, assign a new deliverable to one member, or reply to a clarification by reply_to_seq.",
+	registerTaskTool(s, "swarm_post", "Use revision with assignment_seq for changes, assignment for new work, progress for notes, reply for questions.",
 		func(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress
 			}
 			switch req.Kind {
-			case protocol.PostAssignment, protocol.PostReply, protocol.PostProgress:
+			case protocol.PostAssignment, protocol.PostRevision, protocol.PostReply, protocol.PostProgress:
 			default:
 				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid post kind %q", req.Kind)
 			}
 			req.AuthorID = protocol.MemberLead
 			return s.backend.PostMessage(ctx, taskID, req)
 		})
-	registerTaskTool(s, "swarm_manage", "Manage a worker by worker_id. Accept or discard a numbered delivery with a summary. Merge only on explicit user instruction with target_branch, expected_sha and user_authorized=true. Complete after final review.", s.manage)
+	registerTaskTool(s, "swarm_manage", "Manage a worker by worker_id. Accept or discard a numbered delivery with a summary. Merge only on explicit user instruction with target_branch, expected_sha and user_authorized=true. New tasks can complete after unpaired submissions without accept. Assigned checks still apply.", s.manage)
 }
 
 type waitArgs struct {
+	Detail  bool     `json:"detail,omitempty" mcp:"Include the full event for task_id. For task_ids, fetch details by seq from swarm_board."`
 	TaskID  string   `json:"task_id,omitempty" mcp:"Single task ID. Omit when using task_ids."`
 	TaskIDs []string `json:"task_ids,omitempty" mcp:"Wait for any listed task. Fetch details with swarm_board(task_id, seqs=[seq])."`
 	protocol.WaitRequest
@@ -139,8 +137,8 @@ type waitArgs struct {
 
 func (s *Server) wait(ctx context.Context, args waitArgs) (any, error) {
 	if args.TaskIDs != nil {
-		if len(args.TaskIDs) == 0 || args.TaskID != "" || args.SinceSeq != nil {
-			return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide nonempty task_ids without task_id or since_seq")
+		if len(args.TaskIDs) == 0 || args.TaskID != "" || args.SinceSeq != nil || args.Detail {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide nonempty task_ids without task_id, since_seq or detail")
 		}
 		return s.backend.WaitMany(ctx, protocol.WaitManyRequest{TaskIDs: args.TaskIDs, TimeoutSeconds: args.TimeoutSeconds})
 	}
@@ -148,7 +146,11 @@ func (s *Server) wait(ctx context.Context, args waitArgs) (any, error) {
 	if id == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id or task_ids is required")
 	}
-	return s.backend.Wait(ctx, id, args.WaitRequest)
+	resp, err := s.backend.Wait(ctx, id, args.WaitRequest)
+	if err != nil || args.Detail {
+		return resp, err
+	}
+	return protocol.WaitResponse{Event: resp.Event.Compact()}, nil
 }
 
 type manageArgs struct {
@@ -160,8 +162,7 @@ type manageArgs struct {
 	DeliverySeqs  []int64 `json:"delivery_seqs" mcp:"Candidate delivery numbers for a group discard."`
 	RefSHA        string  `json:"ref_sha" mcp:"Verified version for accept."`
 	Summary       string  `json:"summary" mcp:"Required evidence for accept, reason for discard, or optional completion summary."`
-	Reason        string  `json:"reason" mcp:"Stop, profile change or interruption reason."`
-	Interrupt     bool    `json:"interrupt" mcp:"Explicitly complete despite unresolved work. Requires reason."`
+	Reason        string  `json:"reason" mcp:"Reason for stopping a worker or changing profile."`
 	protocol.MergeRequest
 }
 
@@ -184,11 +185,14 @@ func (s *Server) manage(ctx context.Context, id string, args manageArgs) (any, e
 		if args.Action == "discard" {
 			result = protocol.VerdictDiscard
 		}
-		return s.backend.Verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: args.AssignmentSeq, ActorID: protocol.MemberLead, DeliverySeq: args.DeliverySeq, DeliverySeqs: args.DeliverySeqs, RefSHA: args.RefSHA, Result: result, Summary: args.Summary})
+		return s.verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: args.AssignmentSeq, ActorID: protocol.MemberLead, DeliverySeq: args.DeliverySeq, DeliverySeqs: args.DeliverySeqs, RefSHA: args.RefSHA, Result: result, Summary: args.Summary})
 	case "merge":
 		return s.backend.Merge(ctx, id, args.MergeRequest)
 	case "complete":
-		return s.backend.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: args.Summary, Interrupt: args.Interrupt, Reason: args.Reason})
+		if args.Reason != "" {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "complete does not accept a reason or interruption")
+		}
+		return s.backend.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: args.Summary})
 	default:
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid action %q", args.Action)
 	}

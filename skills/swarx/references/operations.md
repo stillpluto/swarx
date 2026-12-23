@@ -47,7 +47,7 @@ Project and task allowlists restrict both discovery and dispatch. A restricted p
 
 Read-only review members can use the shared directory without a writer slot. A non-Git directory cannot be isolated into branches. Serialize its write assignments.
 
-`swarm_spawn` persists a numbered initial assignment. Use `initial_assignment=review` for independent investigations and `implementation` for edits. Register any paired verifier first and pass its name in `verifier` when spawning the writer. Use `swarm_post` with `kind=assignment`, `assignment_type`, one worker in `to`, and an acceptance brief for subsequent work.
+`swarm_spawn` persists a numbered initial assignment. Use `initial_assignment=review` for independent investigations and `implementation` for edits. Register any paired verifier first and pass its name in `verifier` when spawning the writer. For a correction, send `swarm_post` with `{"task_id":"T","kind":"revision","assignment_seq":1,"body":"Check empty inputs too"}` or run `swarx post --task T --kind revision --assignment-seq 1 --body "Check empty inputs too"`. The original assignee gets the note. Resubmit under the same assignment number. The old result remains in history and loses its verification and merge eligibility. Only create another assignment for an independent deliverable.
 
 | Work issued | Required response |
 | --- | --- |
@@ -79,15 +79,16 @@ The equivalent MCP operation is `swarm_manage(action=merge, worker_id=..., expec
 
 ## Monitoring and recovery
 
-For concurrent tasks, call `swarm_wait` with `{"task_ids":["a","b"],"timeout_seconds":60}` or run `swarx --json wait --task a --task b`. One call waits for any listed task. It returns one compact event per ready task in input order, or `events: []` on timeout. Only returned events advance their task cursors. Wait again for queued successors. Fetch a full post only when needed with `swarm_board` using its `task_id` and `seqs: [seq]`.
+For concurrent tasks, call `swarm_wait` with `{"task_ids":["a","b"],"timeout_seconds":60}` or run `swarx --json wait --task a --task b`. One call waits for any listed task. A submission carries both its delivery number (`seq`) and the original `assignment_seq` for revisions. It returns one compact event per ready task in input order, or `events: []` on timeout. Only returned events advance their task cursors. Wait again for queued successors. Fetch a full post only when needed with `swarm_board` using its `task_id` and `seqs: [seq]`.
 
-Use `task_id` alone for a full event or timeout heartbeat. Only single-task waits support `since_seq` for replay without advancing the cursor. Read-only `swarm_status` returns assignments, deliveries, pending clarifications, merge pauses and the suggested next action. Use `swarm_board` with `seqs` to inspect original posts. Status and board reads do not advance the wait cursor.
+Use `task_id` alone for one event summary or timeout heartbeat. MCP `swarm_wait` (single task) and `swarm_status` support `detail=true` for full results. Submission and verdict receipts identify posts by number without repeating evidence. Only single-task waits support `since_seq` for replay without advancing the cursor. Read-only `swarm_status` returns assignments, deliveries, pending clarifications, merge pauses and the suggested next action. Use `swarm_board` with `seqs` to inspect original posts. Status and board reads do not advance the wait cursor.
 
 | Signal | Response |
 | --- | --- |
 | `board_message` or `ready_for_lead` | Find the numbered delivery and inspect the evidence. |
 | `clarification_requested` | Resolve the question or ask the user, then post a reply referencing the original question. |
-| `heartbeat` or `monitor_ping` | Inspect the current status and recent progress. |
+| `heartbeat` | Continue independent work or wait again. |
+| `monitor_ping` | Check for stalled work and choose a next step. |
 | `rework_escalated` or `merge_conflict` | Preserve the delivery, inspect the failed checks or diff, and decide on correction. |
 
 Use `swarm_manage` with `action=stop`, `retry` or `switch_profile` for member operations. Retry after resolving the cause. To open the [task view](#task-view) in a system browser on explicit request, run `swarx view --task ID` without `--json`.
@@ -102,6 +103,8 @@ Test every covered requirement at the review post's `worktree_path` and `ref_sha
 
 ## Completion
 
-Check all current assignments and required verdicts. An assigned verifier resolves its paired delivery with `worker_verdict`. An unpaired delivery goes to the lead, who verifies the work and uses `swarm_manage(action=accept, delivery_seq=..., summary=...)` or `swarx verdict --task ID --delivery-seq NUMBER --result pass --summary "evidence"`. Selectively discard candidates with `action=discard` or `--result discard`, citing the decision.
+On new tasks (`task.lead_completion=true`), collect unpaired submissions and close with `swarm_manage(action=complete, summary=...)` or `swarx complete --task ID --summary "result"`. Check `verification` separately. Unreviewed deliveries close as `unverified`. Completion never grants merge permission. Record optional checks with `action=accept` or `swarx verdict --task ID --delivery-seq NUMBER --result pass --summary "evidence"`.
 
-When the evidence satisfies the user’s goal and all required work is resolved, call `swarm_manage(action=complete, summary=...)` or `swarx complete --task ID --summary "result"`. Use `interrupt=true` with a reason only when the user deliberately ends unfinished work. Completion preserves the worktrees and verified results.
+Older tasks keep their original verdict requirements across restarts and new rounds. Paired and combined reviews must finish. Resolve missing submissions, rework, questions, merge pauses and verification conflicts. Discard only rejected candidates. At least one result must remain, including an implementation if one was assigned.
+
+Only if the user explicitly ends unfinished work, run `swarx cancel --task ID --reason "reason"`. Cancellation stops workers and preserves the worktrees and verdicts. Report the task as cancelled. It cannot be completed, reopened or merged. MCP does not offer cancellation.

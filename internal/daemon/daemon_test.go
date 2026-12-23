@@ -183,6 +183,14 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 	unixHTTP := &http.Client{Transport: &http.Transport{DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(dctx, "unix", h.srv.SocketPath())
 	}}}
+	for _, body := range []string{`{"interrupt":true,"reason":"skip checks"}`, `{"reason":"stop"}`} {
+		resp, err := unixHTTP.Post("http://swarxd/v2/tasks/"+task1.ID+"/complete", "application/json", strings.NewReader(body))
+		testutil.NoError(t, err)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("unexpected HTTP %d for old completion payload %s", resp.StatusCode, body)
+		}
+	}
 	for _, q := range []string{"seqs=", "seqs=0", "seqs=-1", "seqs=1,abc", "seqs=1,,2", "seqs=1&since_seq=0", "seqs=1&limit=10"} {
 		resp, err := unixHTTP.Get("http://swarxd/v2/tasks/" + task1.ID + "/board?" + q)
 		testutil.NoError(t, err)

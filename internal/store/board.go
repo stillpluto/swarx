@@ -51,7 +51,7 @@ func (s *Store) AppendRoundPost(ctx context.Context, post protocol.BoardPost, ex
 func (s *Store) CompleteTask(
 	ctx context.Context,
 	post protocol.BoardPost,
-	check func(post *protocol.BoardPost, round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error,
+	check func(round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error,
 ) (protocol.BoardPost, []protocol.Worker, error) {
 	var created protocol.BoardPost
 	var workers []protocol.Worker
@@ -60,18 +60,16 @@ func (s *Store) CompleteTask(
 		if err != nil {
 			return err
 		}
-		if interrupted, _ := post.Metadata["interrupted"].(bool); !interrupted {
-			var questions, merges bool
-			if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+pendingQuestion+"), EXISTS(SELECT 1 FROM waiting_merges WHERE task_id=?)",
-				post.TaskID, round, post.TaskID).Scan(&questions, &merges); err != nil {
-				return err
-			}
-			if questions {
-				return protocol.NewError(protocol.ErrConflict, "reply to outstanding questions before completion")
-			}
-			if merges {
-				return protocol.NewError(protocol.ErrConflict, "resolve the paused merge or explicitly interrupt the task")
-			}
+		var questions, merges bool
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1"+pendingQuestion+"), EXISTS(SELECT 1 FROM waiting_merges WHERE task_id=?)",
+			post.TaskID, round, post.TaskID).Scan(&questions, &merges); err != nil {
+			return err
+		}
+		if questions {
+			return protocol.NewError(protocol.ErrConflict, "reply to outstanding questions before completion")
+		}
+		if merges {
+			return protocol.NewError(protocol.ErrConflict, "resolve the paused merge before completion")
 		}
 		workers, err = listWorkers(ctx, conn, post.TaskID)
 		if err != nil {
@@ -88,8 +86,21 @@ func (s *Store) CompleteTask(
 		if post.Round != 0 && post.Round != round {
 			return protocol.NewError(protocol.ErrConflict, "round changed before completion")
 		}
+		if check == nil && len(assignments) != 0 {
+			return protocol.NewError(protocol.ErrConflict, "assigned work requires a completion check")
+		}
 		if check != nil {
-			if err := check(&post, round, workers, assignments, deliveries); err != nil {
+			if err := check(round, workers, assignments, deliveries); err != nil {
+				return err
+			}
+		}
+		// The completion check has ruled out missing or mandatory verdicts.
+		// Preserve undecided results explicitly, without inventing a verdict.
+		if slices.ContainsFunc(deliveries, func(d protocol.Delivery) bool { return d.Status == protocol.DeliveryPending }) {
+			if _, err := conn.ExecContext(ctx, "UPDATE deliveries SET status='unverified' WHERE task_id=? AND round=? AND status='pending'", post.TaskID, round); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, "UPDATE assignments SET status='unverified' WHERE task_id=? AND round=? AND status='pending'", post.TaskID, round); err != nil {
 				return err
 			}
 		}
@@ -105,9 +116,6 @@ func (s *Store) CompleteTask(
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, "UPDATE workers SET status='stopped' WHERE task_id=? AND round=? AND status IN ('idle','starting','running','waiting_clarification')", post.TaskID, round); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id=?", post.TaskID); err != nil {
 			return err
 		}
 		created = inserted

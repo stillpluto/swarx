@@ -10,8 +10,10 @@ import (
 	"github.com/stillpluto/swarx/internal/protocol"
 )
 
-const currentSchemaVersion = 1
-const currentSchemaName = "swarx_v2_initial"
+const initialSchemaVersion = 1
+const initialSchemaName = "swarx_v2_initial"
+const currentSchemaVersion = 2
+const currentSchemaName = "swarx_v2_lead_completion"
 
 const schemaV2SQL = `
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -229,25 +231,34 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		var version int
 		var name string
 		err := conn.QueryRowContext(ctx, "SELECT version,name FROM schema_migrations ORDER BY version DESC LIMIT 1").Scan(&version, &name)
-		if err == nil {
-			if version != currentSchemaVersion || name != currentSchemaName {
-				return protocol.Errorf(protocol.ErrConflict, "incompatible state database (schema version %d); use a separate %s for this version of swarx", version, DefaultDBName)
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err := conn.ExecContext(ctx, schemaV2SQL); err != nil {
+				return fmt.Errorf("apply v2 schema: %w", err)
 			}
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+			if err := recordMigration(ctx, conn, initialSchemaVersion, initialSchemaName); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return fmt.Errorf("check schema version: %w", err)
+		} else if version == currentSchemaVersion && name == currentSchemaName {
+			return nil
+		} else if version != initialSchemaVersion || name != initialSchemaName {
+			return protocol.Errorf(protocol.ErrConflict, "incompatible state database (schema version %d); use a separate %s for this version of swarx", version, DefaultDBName)
 		}
 
-		if _, err := conn.ExecContext(ctx, schemaV2SQL); err != nil {
-			return fmt.Errorf("apply v2 schema: %w", err)
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE tasks ADD COLUMN lead_completion INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add lead completion policy: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx,
-			"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-			currentSchemaVersion, currentSchemaName, formatTime(time.Now().UTC()),
-		); err != nil {
-			return fmt.Errorf("record schema migration: %w", err)
-		}
-		return nil
+		return recordMigration(ctx, conn, currentSchemaVersion, currentSchemaName)
 	})
+}
+
+func recordMigration(ctx context.Context, conn *sql.Conn, version int, name string) error {
+	if _, err := conn.ExecContext(ctx,
+		"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+		version, name, formatTime(time.Now().UTC()),
+	); err != nil {
+		return fmt.Errorf("record schema migration: %w", err)
+	}
+	return nil
 }

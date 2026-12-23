@@ -22,18 +22,14 @@ func (s *Server) registerWorkerTools() {
 			return s.backend.PostMessage(ctx, s.cfg.TaskID, req)
 		})
 
-	registerTool(s, "worker_submit", "Deliver a report or implementation for an assignment. For an isolated branch this checks an existing committed HEAD and never commits changes. Without commit permission, keep the draft and report it to lead via worker_post for comparison.",
-		func(ctx context.Context, req protocol.SubmitRequest) (*protocol.SubmitResponse, error) {
-			req.WorkerID = s.cfg.WorkerID
-			return s.backend.Submit(ctx, s.cfg.TaskID, req)
-		})
+	registerTool(s, "worker_submit", "Deliver a report or implementation for an assignment. For an isolated branch this checks an existing committed HEAD and never commits changes. Without commit permission, keep the draft and report it to lead via worker_post for comparison.", s.submit)
 	registerTool(s, "worker_verdict", "Pass or fail the exact delivery tested. For a combined check send the exact review_assignment_seq and all delivery_seqs from that assignment.",
-		func(ctx context.Context, req protocol.VerdictRequest) (*protocol.VerdictResponse, error) {
+		func(ctx context.Context, req protocol.VerdictRequest) (verdictReceipt, error) {
 			if req.Result != protocol.VerdictPass && req.Result != protocol.VerdictFail {
-				return nil, protocol.NewError(protocol.ErrInvalidArgument, "result must be pass or fail")
+				return verdictReceipt{}, protocol.NewError(protocol.ErrInvalidArgument, "result must be pass or fail")
 			}
 			req.ActorID = s.cfg.WorkerID
-			return s.backend.Verdict(ctx, s.cfg.TaskID, req)
+			return s.verdict(ctx, s.cfg.TaskID, req)
 		})
 	registerTool(s, "worker_ask_lead", "Ask the foreground lead for clarification or a decision. The lead can consult the user when needed.",
 		func(ctx context.Context, req protocol.AskLeadRequest) (*protocol.PostMessageResponse, error) {

@@ -206,10 +206,12 @@ func readyWaitEvent(post protocol.BoardPost, message string, ready protocol.Read
 }
 
 func submissionWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string, changed []string) protocol.WaitEvent {
-	return readyWaitEvent(post, fmt.Sprintf("worker %s submitted a delivery for lead review", workerName), protocol.ReadyForLeadInfo{
+	ev := readyWaitEvent(post, fmt.Sprintf("worker %s submitted a delivery", workerName), protocol.ReadyForLeadInfo{
 		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
 		HeadSHA: post.RefSHA, Merged: branch == "", Summary: summary, Changed: changed,
 	})
+	ev.AssignmentSeq = post.MetaInt64("assignment_seq")
+	return ev
 }
 
 func verifiedWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string) protocol.WaitEvent {
@@ -280,14 +282,7 @@ func (c *Coordinator) WaitMany(ctx context.Context, taskIDs []string, timeout ti
 	}
 	events := make([]protocol.WaitEvent, 0, len(posts))
 	for _, p := range posts {
-		ev := waitEvent(p)
-		if ev.Ready != nil {
-			ev.Summary += ": " + ev.Ready.Summary
-		}
-		events = append(events, protocol.WaitEvent{
-			TaskID: p.TaskID, Seq: p.Seq, Type: ev.Type, Timestamp: ev.Timestamp,
-			WorkerID: ev.WorkerID, WorkerName: ev.WorkerName, Summary: truncateOneLine(ev.Summary, 240),
-		})
+		events = append(events, waitEvent(p).Compact())
 	}
 	return events, nil
 }
