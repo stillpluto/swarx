@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
@@ -34,6 +35,8 @@ const (
 	defaultStderrDrain    = 50 * time.Millisecond
 	defaultCloseDoneLimit = 2 * time.Second
 )
+
+var acpConnectionLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 // ACPDriverOption customizes an ACPDriver.
 type ACPDriverOption func(*ACPDriver)
@@ -101,6 +104,7 @@ func (d *ACPDriver) openSession(ctx context.Context, spec SessionSpec) (Session,
 		s.openCodeWorkerMode = spec.Mode
 	}
 	conn := sdk.NewClientSideConnection(&clientBridge{session: s}, transport.Stdin(), transport.Stdout())
+	conn.SetLogger(acpConnectionLogger)
 	s.conn = conn
 
 	// Close s.done when the underlying ACP connection terminates.

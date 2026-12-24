@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/testutil"
 )
@@ -152,5 +153,35 @@ func TestLeadStatusCompactAndDetail(t *testing.T) {
 	testutil.NoError(t, json.Unmarshal([]byte(board.Content[0].Text), &posts), "decode board")
 	if board.IsError || md.Count() != 4 || len(posts.Posts) != 1 || posts.Posts[0].Body != largeText {
 		t.Fatal("could not retrieve the original full post by its compact reference")
+	}
+}
+
+func TestMCPStatusSurfacesStaleDaemonWarning(t *testing.T) {
+	origBuild := mcpBuildID
+	mcpBuildID = func() string { return "mcp-build-new" }
+	t.Cleanup(func() { mcpBuildID = origBuild })
+
+	daemonBuild := "daemon-build-old"
+	_, cli := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set(client.HeaderBuildID, daemonBuild)
+		testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
+			Task: protocol.Task{ID: "t", Status: protocol.TaskActive, Round: 1},
+		})
+	})
+	srv, err := NewServer(cli, Config{Mode: ModeLead})
+	testutil.NoError(t, err)
+	h := startStdioServer(t, srv)
+
+	h.sendTool(1, "swarm_status", map[string]any{"task_id": "t"})
+	res := decodeToolResult(t, h.Receive())
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"daemon_warning"`) || !strings.Contains(res.Content[0].Text, "daemon-build-old") {
+		t.Fatalf("expected daemon_warning on stale daemon: %+v", res)
+	}
+
+	daemonBuild = "mcp-build-new"
+	h.sendTool(2, "swarm_status", map[string]any{"task_id": "t"})
+	res = decodeToolResult(t, h.Receive())
+	if res.IsError || strings.Contains(res.Content[0].Text, `"daemon_warning"`) {
+		t.Fatalf("unexpected daemon_warning when builds match: %+v", res)
 	}
 }

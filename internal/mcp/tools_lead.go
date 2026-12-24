@@ -94,7 +94,7 @@ func (s *Server) registerLeadTools() {
 			}
 			return s.backend.CreateTask(ctx, req)
 		})
-	registerTaskTool(s, "swarm_spawn", "Spawn with profile_id or agent and exact model. Use branch_name for required naming. Keep the assigned path and branch. Never ask workers to create or switch checkouts. Use initial_assignment=review for read-only reports. For paired checks register a verifier first and pass its name in verifier.",
+	registerTaskTool(s, "swarm_spawn", "Spawn with profile_id or agent and exact model. Use branch_name for required naming. Keep the assigned path and branch. Never ask workers to create or switch checkouts. Use initial_assignment=review for read-only reports (read-only reviews and verifiers do not occupy the shared writer slot and do not need worktree=on). For paired checks register a verifier first and pass its name in verifier.",
 		func(ctx context.Context, taskID string, args protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error) {
 			if !args.Role.Valid() {
 				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid role %q", args.Role)
@@ -161,8 +161,8 @@ func (s *Server) wait(ctx context.Context, args waitArgs) (any, error) {
 }
 
 type manageArgs struct {
-	AssignmentSeq  int64   `json:"assignment_seq" mcp:"Discard an unsubmitted independent review or isolated candidate. Stop an active worker first."`
-	ReplacementSeq int64   `json:"replacement_seq" mcp:"Optional delivery number of the review replacing a discarded assignment."`
+	AssignmentSeq  int64   `json:"assignment_seq" mcp:"Discard an inactive, unsubmitted unpaired assignment. Stop an active worker first."`
+	ReplacementSeq int64   `json:"replacement_seq" mcp:"Optional delivery number of the same-type delivery replacing a discarded assignment."`
 	Action         string  `json:"action" mcp:"Operation to perform." enum:"stop,retry,switch_profile,accept,discard,merge,complete" required:"nonblank"`
 	ProfileID      string  `json:"profile_id" mcp:"New profile for switch_profile."`
 	Prompt         string  `json:"prompt" mcp:"Optional retry prompt."`

@@ -109,10 +109,16 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 	return h, err
 }
 
-func (w *worktreeManagerAdapter) ManagedWorktree(ctx context.Context, root string, h worktree.Handle, round int, apply bool) error {
+func (w *worktreeManagerAdapter) ManagedWorktree(ctx context.Context, root string, h worktree.Handle, round int, apply, force bool) error {
 	m, err := w.managerFor(root)
 	if err != nil {
 		return err
+	}
+	if force {
+		if apply {
+			return m.RemoveManagedForced(ctx, h, round)
+		}
+		return m.CheckManagedForced(h, round)
 	}
 	if apply {
 		return m.RemoveManaged(ctx, h, round)

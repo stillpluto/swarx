@@ -68,10 +68,22 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 	if err != nil {
 		return out, err
 	}
-	a, err := c.submissionAssignment(ctx, w, req.AssignmentSeq)
-	if err != nil {
+	var assignedSeq int64
+	recordErr := func(err error) (protocol.SubmitResponse, error) {
+		if err != nil {
+			seq := assignedSeq
+			if seq == 0 && req.AssignmentSeq > 0 {
+				seq = req.AssignmentSeq
+			}
+			c.recordSubmitRejection(id, w.ID, seq, err)
+		}
 		return out, err
 	}
+	a, err := c.submissionAssignment(ctx, w, req.AssignmentSeq)
+	if err != nil {
+		return recordErr(err)
+	}
+	assignedSeq = a.Seq
 	d := protocol.Delivery{AssignmentSeq: a.Seq, AssignmentType: a.Type, AuthorID: w.ID, AuthorName: w.Name,
 		WorktreeScope: w.WorkspaceScope(), WorktreePath: w.WorktreePath, BranchName: w.BranchName,
 		VersionKind: protocol.VersionReport, Summary: req.Summary}
@@ -80,20 +92,20 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 	if len(req.Verifiers) > 0 {
 		verifier = strings.TrimPrefix(strings.TrimSpace(req.Verifiers[0]), "@")
 		if verifier == protocol.MemberUser {
-			return out, protocol.NewError(protocol.ErrForbidden, "use worker_ask_lead for user decisions")
+			return recordErr(protocol.NewError(protocol.ErrForbidden, "use worker_ask_lead for user decisions"))
 		}
 		if verifier == "" {
-			return out, protocol.NewError(protocol.ErrInvalidArgument, "empty verifier")
+			return recordErr(protocol.NewError(protocol.ErrInvalidArgument, "empty verifier"))
 		}
 	}
 	if verifier != "" {
 		v, err := c.resolveTargetWorker(ctx, id, verifier, "")
 		if err != nil {
-			return out, err
+			return recordErr(err)
 		}
 		if v.Role != protocol.RoleVerifier || v.ID == w.ID || a.Type != protocol.AssignmentImplementation ||
 			(a.VerifierID != "" || t.Isolated) && v.ID != a.VerifierID {
-			return out, protocol.NewError(protocol.ErrForbidden, "submit to the assigned verifier or lead")
+			return recordErr(protocol.NewError(protocol.ErrForbidden, "submit to the assigned verifier or lead"))
 		}
 		d.VerifierID, d.VerifierName, to = v.ID, v.Name, v.Name
 	}
@@ -101,7 +113,7 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 		"worktree_path": w.WorktreePath, "branch_name": w.BranchName, "verify_commands": req.VerifyCommands, "sample_paths": req.SamplePaths}
 	if req.PreviousDeliverySeq != 0 {
 		if req.PreviousDeliverySeq != a.LatestSubmit {
-			return out, protocol.NewError(protocol.ErrConflict, "previous_delivery_seq does not match the current delivery")
+			return recordErr(protocol.NewError(protocol.ErrConflict, "previous_delivery_seq does not match the current delivery"))
 		}
 		meta["previous_delivery_seq"] = req.PreviousDeliverySeq
 	}
@@ -114,11 +126,11 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 	if a.Type == protocol.AssignmentImplementation {
 		anchor, err := c.worktree.Anchor(ctx, ws.RootPath, worktreeHandleFromWorker(w, ws.RootPath))
 		if err != nil {
-			return out, err
+			return recordErr(err)
 		}
 		d.VersionKind, d.VersionRef = anchor.VersionKind, anchor.HeadSHA
 		if d.VersionKind == protocol.VersionUnversioned && w.TaskRootGitKind != "" || d.VersionKind != protocol.VersionUnversioned && d.VersionRef == "" {
-			return out, protocol.NewError(protocol.ErrConflict, "workspace is no longer available for versioned submission")
+			return recordErr(protocol.NewError(protocol.ErrConflict, "workspace is no longer available for versioned submission"))
 		}
 		meta["changed_files"], meta["patch_summary"] = anchor.ChangedFiles, cmp.Or(req.PatchSummary, anchor.PatchSummary)
 		if d.WorktreeScope == protocol.WorktreeShared && d.VersionKind == protocol.VersionTree && !anchor.HasChanges {
@@ -129,7 +141,7 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 		}
 	}
 	if req.RefSHA != "" && req.RefSHA != d.VersionRef {
-		return out, protocol.NewError(protocol.ErrSHADrift, "supplied revision does not match the submitted version")
+		return recordErr(protocol.NewError(protocol.ErrSHADrift, "supplied revision does not match the submitted version"))
 	}
 	meta["version_kind"] = string(d.VersionKind)
 	p := protocol.BoardPost{TaskID: id, Round: t.Round, AuthorID: w.Name, Kind: protocol.PostSubmit,
@@ -138,8 +150,9 @@ func (c *Coordinator) Submit(ctx context.Context, id string, req protocol.Submit
 	out.Post, out.Delivery, err = c.store.AppendDelivery(ctx, p, d, a.LatestSubmit)
 	c.mergeMu.Unlock()
 	if err != nil {
-		return out, err
+		return recordErr(err)
 	}
+	c.clearSubmitRejection(w.ID)
 	if err := c.notifyBoardPost(ctx, out.Post); err != nil {
 		return out, err
 	}

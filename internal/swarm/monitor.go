@@ -136,131 +136,148 @@ func (c *Coordinator) monitorLoop(poll time.Duration) {
 }
 
 func (c *Coordinator) checkIdleTasks() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	tasks, err := c.store.ListTasks(ctx, store.TaskFilter{Status: protocol.TaskActive})
+	listCtx, listCancel := context.WithTimeout(c.baseCtx, 10*time.Second)
+	tasks, err := c.store.ListTasks(listCtx, store.TaskFilter{Status: protocol.TaskActive})
+	listCancel()
 	if err != nil {
-		log.Printf("monitor tasks: %v", err)
+		if c.baseCtx.Err() == nil {
+			log.Printf("monitor tasks: %v", err)
+		}
 		return
 	}
 	now := time.Now().UTC()
 
 	for _, task := range tasks {
-		workers, err := c.store.ListWorkers(ctx, task.ID)
-		if err != nil {
+		if c.baseCtx.Err() != nil {
+			return
+		}
+		c.checkIdleTask(task, now)
+	}
+}
+
+func (c *Coordinator) checkIdleTask(task protocol.Task, now time.Time) {
+	ctx, cancel := context.WithTimeout(c.baseCtx, 10*time.Second)
+	defer cancel()
+
+	workers, err := c.store.ListWorkers(ctx, task.ID)
+	if err != nil {
+		if c.baseCtx.Err() == nil {
 			log.Printf("monitor workers: %v", err)
-			continue
 		}
-		if len(workers) == 0 {
-			continue
-		}
+		return
+	}
+	if len(workers) == 0 {
+		return
+	}
 
-		// A busy peer must not mask an idle verifier.
-		deliveries, err := c.store.ListDeliveries(ctx, task.ID, task.Round)
-		if err != nil {
+	// A busy peer must not mask an idle verifier.
+	deliveries, err := c.store.ListDeliveries(ctx, task.ID, task.Round)
+	if err != nil {
+		if c.baseCtx.Err() == nil {
 			log.Printf("monitor deliveries: %v", err)
+		}
+		return
+	}
+	roster := indexWorkers(workers)
+	pingedVerifierThisRound := false
+	for _, target := range deliveries {
+		v := roster.byID[target.VerifierID]
+		if target.Status != protocol.DeliveryPending || v == nil || !workerStatusRoutable(v.Status) || v.Status.Blocked() {
 			continue
 		}
-		roster := indexWorkers(workers)
-		pingedVerifierThisRound := false
-		for _, target := range deliveries {
-			v := roster.byID[target.VerifierID]
-			if target.Status != protocol.DeliveryPending || v == nil || !workerStatusRoutable(v.Status) || v.Status.Blocked() {
-				continue
-			}
-			verifier := *v
-			verifierLastAct := c.workerEffectiveLastActivity(verifier)
-			since := target.CreatedAt
-			if verifierLastAct.After(since) {
-				since = verifierLastAct
-			}
-			if now.Sub(since) < c.cfg.MonitorInterval {
-				continue
-			}
-			if !c.markSubmitMonitorPinged(task.ID, target.Seq) {
-				continue
-			}
-
-			meta := map[string]any{
-				"delivery_seq":       target.Seq,
-				"author_worker_id":   target.AuthorID,
-				"author_worker_name": target.AuthorName,
-			}
-			if wt := target.WorktreePath; wt != "" {
-				meta["worktree_path"] = wt
-			}
-			body := fmt.Sprintf("Task %q has an unverified submission #%d from %s (%s) while @%s has been silent for %s. @%s please review and report verification.",
-				task.Title, target.Seq, target.AuthorName, nonEmpty(target.VersionRef, "workspace"),
-				verifier.Name, c.cfg.MonitorInterval.Round(time.Millisecond), verifier.Name)
-			post, perr := c.store.AppendRoundPost(ctx, protocol.BoardPost{
-				TaskID:     task.ID,
-				AuthorID:   protocol.MemberMonitor,
-				Kind:       protocol.PostMonitorPing,
-				Recipients: []string{verifier.Name},
-				RefSHA:     target.VersionRef,
-				Body:       body,
-				Metadata:   meta,
-			}, task.Round)
-			if perr != nil {
-				log.Printf("monitor verifier reminder: %v", perr)
-				c.mu.Lock()
-				delete(c.monitorSubmitPinged[task.ID], target.Seq)
-				c.mu.Unlock()
-				continue
-			}
-			pingedVerifierThisRound = true
-			if err := c.notifyBoardPost(ctx, post); err != nil {
-				log.Printf("notify verifier: %v", err)
-			}
+		verifier := *v
+		verifierLastAct := c.workerEffectiveLastActivity(verifier)
+		since := target.CreatedAt
+		if verifierLastAct.After(since) {
+			since = verifierLastAct
 		}
-
-		// 2) Check whole-task silence only when no worker is active/blocked and no
-		// targeted verifier ping was emitted in this round.
-		anyBusy := false
-		for _, w := range workers {
-			if w.Status.Active() || w.Status.Blocked() {
-				anyBusy = true
-				break
-			}
-		}
-		if anyBusy {
-			c.touchTaskActivity(task.ID)
+		if now.Sub(since) < c.cfg.MonitorInterval {
 			continue
 		}
-		if pingedVerifierThisRound {
+		if !c.markSubmitMonitorPinged(task.ID, target.Seq) {
 			continue
 		}
 
-		c.mu.Lock()
-		if c.monitorPinged[task.ID] {
-			c.mu.Unlock()
-			continue
+		meta := map[string]any{
+			"delivery_seq":       target.Seq,
+			"author_worker_id":   target.AuthorID,
+			"author_worker_name": target.AuthorName,
 		}
-		lastAct, tracked := c.taskActivityAt[task.ID]
-		if !tracked {
-			lastAct = task.UpdatedAt
-			c.taskActivityAt[task.ID] = lastAct
+		if wt := target.WorktreePath; wt != "" {
+			meta["worktree_path"] = wt
 		}
-		if now.Sub(lastAct) < c.cfg.MonitorInterval {
-			c.mu.Unlock()
-			continue
-		}
-		c.monitorPinged[task.ID] = true
-		c.mu.Unlock()
-
-		post, err := c.store.RemindIdleAssignment(ctx, task.ID, task.Round)
-		if err != nil {
-			log.Printf("monitor idle reminder: %v", err)
+		body := fmt.Sprintf("Task %q has an unverified submission #%d from %s (%s) while @%s has been silent for %s. @%s please review and report verification.",
+			task.Title, target.Seq, target.AuthorName, nonEmpty(target.VersionRef, "workspace"),
+			verifier.Name, c.cfg.MonitorInterval.Round(time.Millisecond), verifier.Name)
+		post, perr := c.store.AppendRoundPost(ctx, protocol.BoardPost{
+			TaskID:     task.ID,
+			AuthorID:   protocol.MemberMonitor,
+			Kind:       protocol.PostMonitorPing,
+			Recipients: []string{verifier.Name},
+			RefSHA:     target.VersionRef,
+			Body:       body,
+			Metadata:   meta,
+		}, task.Round)
+		if perr != nil {
+			log.Printf("monitor verifier reminder: %v", perr)
 			c.mu.Lock()
-			delete(c.monitorPinged, task.ID)
+			delete(c.monitorSubmitPinged[task.ID], target.Seq)
 			c.mu.Unlock()
 			continue
 		}
-		if post.Seq > 0 {
-			c.events.PublishStream(protocol.StreamBoardPosted, task.ID, post)
-			c.events.PublishStream(protocol.StreamWaitEvent, task.ID, waitEvent(post))
+		pingedVerifierThisRound = true
+		if err := c.notifyBoardPost(ctx, post); err != nil {
+			log.Printf("notify verifier: %v", err)
 		}
+	}
+
+	// 2) Check whole-task silence only when no worker is active/blocked and no
+	// targeted verifier ping was emitted in this round.
+	anyBusy := false
+	for _, w := range workers {
+		if w.Status.Active() || w.Status.Blocked() {
+			anyBusy = true
+			break
+		}
+	}
+	if anyBusy {
+		c.touchTaskActivity(task.ID)
+		return
+	}
+	if pingedVerifierThisRound {
+		return
+	}
+
+	c.mu.Lock()
+	if c.monitorPinged[task.ID] {
+		c.mu.Unlock()
+		return
+	}
+	lastAct, tracked := c.taskActivityAt[task.ID]
+	if !tracked {
+		lastAct = task.UpdatedAt
+		c.taskActivityAt[task.ID] = lastAct
+	}
+	if now.Sub(lastAct) < c.cfg.MonitorInterval {
+		c.mu.Unlock()
+		return
+	}
+	c.monitorPinged[task.ID] = true
+	c.mu.Unlock()
+
+	post, err := c.store.RemindIdleAssignment(ctx, task.ID, task.Round)
+	if err != nil {
+		if c.baseCtx.Err() == nil {
+			log.Printf("monitor idle reminder: %v", err)
+		}
+		c.mu.Lock()
+		delete(c.monitorPinged, task.ID)
+		c.mu.Unlock()
+		return
+	}
+	if post.Seq > 0 {
+		c.events.PublishStream(protocol.StreamBoardPosted, task.ID, post)
+		c.events.PublishStream(protocol.StreamWaitEvent, task.ID, waitEvent(post))
 	}
 }
 

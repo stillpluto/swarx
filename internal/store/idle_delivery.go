@@ -10,10 +10,18 @@ import (
 	"github.com/stillpluto/swarx/internal/protocol"
 )
 
+// SubmitRejection captures a worker's latest rejected worker_submit attempt
+// during a turn so an idle_without_delivery notice explains why it missed.
+type SubmitRejection struct {
+	AssignmentSeq int64
+	Code          protocol.ErrorCode
+	Message       string
+}
+
 // FinishWorkerTurn makes the idle transition and its reminder visible together.
 // Only a normal turn ending can create a reminder. The initial unbound verifier
 // instruction is a standing instruction to await a submission.
-func (s *Store) FinishWorkerTurn(ctx context.Context, w protocol.Worker, normal bool) ([]protocol.BoardPost, error) {
+func (s *Store) FinishWorkerTurn(ctx context.Context, w protocol.Worker, normal bool, lastSubmitErr *SubmitRejection) ([]protocol.BoardPost, error) {
 	var notices []protocol.BoardPost
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		notices = notices[:0]
@@ -60,12 +68,19 @@ func (s *Store) FinishWorkerTurn(ctx context.Context, w protocol.Worker, normal 
 			return err
 		}
 		for _, a := range due {
+			body := fmt.Sprintf("Worker @%s ended its turn without delivering assignment #%d. Ask for the missing delivery or clarify the assignment.", w.Name, a.seq)
+			meta := map[string]any{"reason": string(protocol.EventIdleWithoutDelivery), "worker_id": w.ID,
+				"worker_name": w.Name, "assignment_seq": a.seq, "trigger_seq": a.trigger}
+			if lastSubmitErr != nil && lastSubmitErr.Message != "" && (lastSubmitErr.AssignmentSeq == 0 || lastSubmitErr.AssignmentSeq == a.seq) {
+				body = fmt.Sprintf("Worker @%s ended its turn without delivering assignment #%d. Last worker_submit failed (%s): %s", w.Name, a.seq, lastSubmitErr.Code, lastSubmitErr.Message)
+				meta["last_submit_error_code"] = string(lastSubmitErr.Code)
+				meta["last_submit_error"] = lastSubmitErr.Message
+			}
 			p, err := insertBoardPostTx(ctx, conn, protocol.BoardPost{
 				TaskID: w.TaskID, Round: w.Round, AuthorID: protocol.MemberMonitor,
 				Kind: protocol.PostMonitorPing, Recipients: []string{protocol.MemberLead},
-				Body: fmt.Sprintf("Worker @%s ended its turn without delivering assignment #%d. Ask for the missing delivery or clarify the assignment.", w.Name, a.seq),
-				Metadata: map[string]any{"reason": string(protocol.EventIdleWithoutDelivery), "worker_id": w.ID,
-					"worker_name": w.Name, "assignment_seq": a.seq, "trigger_seq": a.trigger},
+				Body:     body,
+				Metadata: meta,
 			})
 			if err != nil {
 				return err

@@ -77,8 +77,8 @@ func outstanding(task protocol.Task, workers []protocol.Worker, assignments []pr
 			if w.Status == protocol.WorkerQuotaExhausted {
 				action = fmt.Sprintf("@%s cannot finish assignment #%d. %s", w.Name, a.Seq, w.FailureSummary())
 			}
-			if a.Type == protocol.AssignmentReview && w.Role != protocol.RoleVerifier && len(a.CoveredSubmits) == 0 {
-				action += " If replaced, discard this assignment with the replacement_seq of the new review."
+			if a.VerifierID == "" && len(a.CoveredSubmits) == 0 && (a.Type == protocol.AssignmentImplementation || (a.Type == protocol.AssignmentReview && w.Role != protocol.RoleVerifier)) {
+				action += " If replaced or unneeded, discard this assignment (optionally with replacement_seq)."
 			}
 			return action
 		}

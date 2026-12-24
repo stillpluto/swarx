@@ -2,9 +2,25 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 
+	"github.com/stillpluto/swarx/internal/buildinfo"
 	"github.com/stillpluto/swarx/internal/protocol"
 )
+
+var mcpBuildID = buildinfo.Current
+
+func (s *Server) daemonWarning() string {
+	b, ok := s.backend.(interface{ DaemonBuildID() string })
+	if !ok {
+		return ""
+	}
+	want, got := mcpBuildID(), b.DaemonBuildID()
+	if want == "" || got == "" || got == want {
+		return ""
+	}
+	return fmt.Sprintf("running swarxd (build %s) differs from this swarx binary (%s); restart swarxd when active tasks finish", got, want)
+}
 
 type statusArgs struct {
 	TaskID string `json:"task_id,omitempty" mcp:"Single task ID. Omit for a multi-task overview."`
@@ -17,7 +33,11 @@ func (s *Server) status(ctx context.Context, args statusArgs) (any, error) {
 		if args.TaskID != "" || args.Detail {
 			return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id and detail are for single-task status only")
 		}
-		return s.backend.Overview(ctx, args.OverviewRequest)
+		resp, err := s.backend.Overview(ctx, args.OverviewRequest)
+		if err == nil && resp != nil {
+			resp.DaemonWarning = s.daemonWarning()
+		}
+		return resp, err
 	}
 	taskID := s.resolveMCPTaskID(args.TaskID)
 	if taskID == "" {
@@ -27,14 +47,17 @@ func (s *Server) status(ctx context.Context, args statusArgs) (any, error) {
 	if err != nil || args.Detail {
 		return snapshot, err
 	}
-	return compactStatus(snapshot), nil
+	out := compactStatus(snapshot)
+	out.DaemonWarning = s.daemonWarning()
+	return out, nil
 }
 
 // Compact status projects the existing snapshot for the foreground MCP session.
 // Board sequence numbers let the lead retrieve full assignments, submissions,
 // verdicts and questions when needed.
 type taskStatus struct {
-	Task struct {
+	DaemonWarning string `json:"daemon_warning,omitempty"`
+	Task          struct {
 		ID                 string                `json:"id"`
 		Status             protocol.TaskStatus   `json:"status"`
 		Round              int                   `json:"round"`

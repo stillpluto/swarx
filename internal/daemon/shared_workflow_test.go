@@ -82,6 +82,47 @@ func TestDiscardAssignmentPreservesMandatoryWork(t *testing.T) {
 	}
 }
 
+func TestLeadDiscardsUnsubmittedSharedImplementationAndReleasesCheckout(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Shared work", WorktreeMode: protocol.WorktreeOff}).ID
+	first, _, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "budget"})
+	second, builder, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "builder"})
+	h.waitAllIdle(id)
+
+	// Another task cannot share the root while budget holds an unsubmitted shared implementation.
+	other := h.createTask(protocol.CreateTaskRequest{Title: "Follow-up task", WorktreeMode: protocol.WorktreeOff}).ID
+	if _, err := h.lead.SpawnWorker(ctx, other, protocol.SpawnWorkerRequest{Name: "next", ProfileID: "self", Worktree: protocol.WorktreeOff}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected shared checkout conflict: %v", err)
+	}
+
+	h.writeFile("result.txt", "implemented by builder")
+	d, err := builder.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: second.AssignmentPost.Seq, Summary: "Completed change"})
+	testutil.NoError(t, err)
+
+	// Discard budget's unsubmitted unpaired implementation with builder's replacement delivery.
+	v, err := h.lead.Verdict(ctx, id, protocol.VerdictRequest{
+		AssignmentSeq:  first.AssignmentPost.Seq,
+		ReplacementSeq: d.Post.Seq,
+		Result:         protocol.VerdictDiscard,
+		Summary:        "Superseded by builder's delivery",
+	})
+	testutil.NoError(t, err)
+	if v.Post.MetaInt64("replacement_seq") != d.Post.Seq {
+		t.Fatalf("missing replacement link: %+v", v.Post.Metadata)
+	}
+
+	// Completing the task succeeds now that the remaining implementation is delivered.
+	_, err = h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: "Done"})
+	testutil.NoError(t, err)
+
+	// Follow-up task can now claim the shared checkout cleanly.
+	_, err = h.lead.SpawnWorker(ctx, other, protocol.SpawnWorkerRequest{Name: "next", ProfileID: "self", Worktree: protocol.WorktreeOff})
+	testutil.NoError(t, err)
+}
+
 func TestSharedSubmissionWarnsOnCleanAssignedCheckout(t *testing.T) {
 	ctx := t.Context()
 	h := newHarness(t, nil)

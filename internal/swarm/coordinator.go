@@ -63,8 +63,9 @@ type Coordinator struct {
 	taskActivityAt      map[string]time.Time      // taskID -> last activity timestamp
 	workerActivityAt    map[string]time.Time      // workerID -> latest in-memory activity timestamp
 	workerPersistedAt   map[string]time.Time      // workerID -> last SQLite persisted activity timestamp
-	workerTask          map[string]string         // workerID -> taskID
-	monitorPinged       map[string]bool           // taskID -> lead ping already emitted in current idle window
+	workerTask          map[string]string                // workerID -> taskID
+	lastSubmitErr       map[string]store.SubmitRejection // workerID -> latest rejected worker_submit in current turn
+	monitorPinged       map[string]bool                  // taskID -> lead ping already emitted in current idle window
 	monitorSubmitPinged map[string]map[int64]bool // taskID -> delivery sequence -> pinged
 	activityMu          sync.RWMutex
 	activitySeq         uint64
@@ -112,6 +113,7 @@ func New(cfg Config) (*Coordinator, error) {
 		workerActivityAt:    make(map[string]time.Time),
 		workerPersistedAt:   make(map[string]time.Time),
 		workerTask:          make(map[string]string),
+		lastSubmitErr:       make(map[string]store.SubmitRejection),
 		monitorPinged:       make(map[string]bool),
 		monitorSubmitPinged: make(map[string]map[int64]bool),
 		workerActivities:    make(map[string]map[string]*workerActivityBuffer),
@@ -531,6 +533,7 @@ func (c *Coordinator) clearTaskMemory(taskID string) {
 			delete(c.workerTask, wid)
 			delete(c.workerActivityAt, wid)
 			delete(c.workerPersistedAt, wid)
+			delete(c.lastSubmitErr, wid)
 		}
 	}
 	c.mu.Unlock()

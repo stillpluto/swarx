@@ -416,6 +416,43 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	}
 }
 
+func TestStaleDaemonWarningOnRegularCLI(t *testing.T) {
+	origBuildID := doctorBuildID
+	doctorBuildID = func() string { return "cli-build-new" }
+	t.Cleanup(func() { doctorBuildID = origBuildID })
+
+	daemonBuild := "daemon-build-old"
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set(client.HeaderBuildID, daemonBuild)
+		testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
+			Task: protocol.Task{ID: "t-1", Title: "Demo", Status: protocol.TaskActive},
+		})
+	})
+
+	run := func(args ...string) (string, string, int) {
+		t.Helper()
+		app, stdout, stderr := newTestApp(md.sock, nil)
+		code := app.Run(context.Background(), args)
+		return stdout.String(), stderr.String(), code
+	}
+
+	_, stderr, code := run("status", "--task", "t-1")
+	if code != 0 || !strings.Contains(stderr, "running swarxd (build daemon-build-old) differs from this swarx binary (cli-build-new)") {
+		t.Fatalf("expected stale daemon warning on stderr: code=%d stderr=%q", code, stderr)
+	}
+	// JSON output must remain clean and unpolluted.
+	stdout, stderr, code := run("--json", "status", "--task", "t-1")
+	if code != 0 || stderr != "" || !strings.HasPrefix(strings.TrimSpace(stdout), "{") {
+		t.Fatalf("expected clean JSON output without stderr warning: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// Matching build ID produces no warning.
+	daemonBuild = "cli-build-new"
+	_, stderr, code = run("status", "--task", "t-1")
+	if code != 0 || stderr != "" {
+		t.Fatalf("expected no stale warning when build matches: code=%d stderr=%q", code, stderr)
+	}
+}
+
 func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 	var seenPaths []string
 	var createBody map[string]any

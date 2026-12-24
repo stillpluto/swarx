@@ -14,9 +14,10 @@ import (
 func (a *invocation) cmdWorktrees(ctx context.Context, args []string) int {
 	const usage = `Usage:
   swarx worktrees list [--task ID] [--worker ID] [--json]
-  swarx worktrees cleanup [--task ID] [--worker ID] [--apply] [--json]
+  swarx worktrees cleanup [--task ID] [--worker ID] [--force] [--orphans] [--apply] [--json]
 
-Cleanup previews by default. --apply requires an explicit --task ID.
+Cleanup previews by default. --apply requires an explicit --task ID or --orphans.
+--force allows removing dirty, switched or unmerged checkouts of a closed --task ID (branches are retained).
 `
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		fmt.Fprint(a.Stdout, usage)
@@ -28,10 +29,12 @@ Cleanup previews by default. --apply requires an explicit --task ID.
 
 	var req protocol.WorktreesRequest
 	fs := a.newFlagSet("worktrees " + args[0])
-	fs.StringVar(&req.TaskID, "task", "", "Limit to this task ID (required for --apply)")
+	fs.StringVar(&req.TaskID, "task", "", "Limit to this task ID (required for --apply unless --orphans is set)")
 	fs.StringVar(&req.WorkerID, "worker", "", "Limit to this worker ID")
 	if args[0] == "cleanup" {
 		fs.BoolVar(&req.Apply, "apply", false, "Remove eligible worktrees and retain their branches")
+		fs.BoolVar(&req.Force, "force", false, "Allow removing dirty or unmerged worktrees for a closed --task ID (retains branches)")
+		fs.BoolVar(&req.Orphans, "orphans", false, "Remove unregistered legacy worktree directories under the Swarx state dir")
 	}
 	if code, ok := a.parseFlags(fs, args[1:]); !ok {
 		return code
@@ -41,8 +44,14 @@ Cleanup previews by default. --apply requires an explicit --task ID.
 	}
 	req.TaskID = strings.TrimSpace(req.TaskID)
 	req.WorkerID = strings.TrimSpace(req.WorkerID)
-	if req.Apply && req.TaskID == "" {
-		return a.failArg("--apply requires an explicit --task ID")
+	if req.Force && req.TaskID == "" {
+		return a.failArg("--force requires an explicit --task ID")
+	}
+	if req.Orphans && (req.TaskID != "" || req.WorkerID != "") {
+		return a.failArg("--orphans cannot be combined with --task or --worker")
+	}
+	if req.Apply && req.TaskID == "" && !req.Orphans {
+		return a.failArg("--apply requires an explicit --task ID (or --orphans)")
 	}
 	if os.Getenv(client.EnvWorkerToken) != "" {
 		return a.fail(protocol.NewError(protocol.ErrForbidden, "worker credentials cannot manage worktrees"))
@@ -82,8 +91,12 @@ Cleanup previews by default. --apply requires an explicit --task ID.
 			fmt.Fprintln(w)
 		}
 		if req.TaskID == "" && req.WorkerID == "" {
-			totalBytes += resp.OrphanBytes
-			fmt.Fprintf(w, "Unregistered or legacy directories (always retained): %d, estimated %s\n", resp.OrphanCount, formatWorktreeSize(resp.OrphanBytes))
+			totalBytes += resp.OrphanBytes + resp.OrphansRemovedBytes
+			if resp.OrphansRemoved > 0 {
+				cleanupBytes += resp.OrphansRemovedBytes
+				fmt.Fprintf(w, "Removed unregistered or legacy directories: %d, estimated %s\n", resp.OrphansRemoved, formatWorktreeSize(resp.OrphansRemovedBytes))
+			}
+			fmt.Fprintf(w, "Unregistered or legacy directories (remaining): %d, estimated %s\n", resp.OrphanCount, formatWorktreeSize(resp.OrphanBytes))
 		}
 		if req.Apply {
 			fmt.Fprintf(w, "Estimated size before cleanup: %s\nEstimated size of removed worktrees: %s\n", formatWorktreeSize(totalBytes), formatWorktreeSize(cleanupBytes))

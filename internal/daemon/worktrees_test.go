@@ -102,4 +102,35 @@ func TestManagedWorktreesAcrossRounds(t *testing.T) {
 	if next := run(protocol.WorktreesRequest{}); len(next.Items) != 1 || next.Items[0].WorkerID != second.ID || next.OrphanCount != 1 {
 		t.Fatalf("post-cleanup inventory: %+v", next)
 	}
+
+	// Explicit --force removes a closed task's dirty worktree while retaining its branch.
+	forced := run(protocol.WorktreesRequest{TaskID: task.ID, Apply: true, Force: true})
+	if len(forced.Items) != 1 || !forced.Items[0].Removed || forced.Items[0].WorkerID != second.ID {
+		t.Fatalf("forced cleanup did not remove dirty closed worktree: %+v", forced)
+	}
+	if _, err := os.Stat(second.WorktreePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dirty worktree still exists after --force: %v", err)
+	}
+	if got := runGitInDir(t, h.repo, "rev-parse", "refs/heads/"+second.BranchName); got != second.BaseSHA {
+		t.Fatal("forced cleanup modified or removed worker branch")
+	}
+
+	// Explicit --orphans removes unprotected legacy directories while keeping active/skill-linked orphans safe.
+	protectedOrphan := filepath.Join(h.srv.cfg.StateDir, "worktrees", "legacy-keep", "old", "worker")
+	testutil.NoError(t, os.MkdirAll(protectedOrphan, 0700))
+	testutil.NoError(t, os.WriteFile(filepath.Join(protectedOrphan, ".git"), []byte("gitdir: /missing"), 0600))
+	testutil.NoError(t, os.MkdirAll(filepath.Dir(link), 0700))
+	testutil.NoError(t, os.Symlink(protectedOrphan, link))
+	t.Cleanup(func() { _ = os.Remove(link) })
+
+	orphanRes := run(protocol.WorktreesRequest{Orphans: true, Apply: true})
+	if orphanRes.OrphansRemoved != 1 || orphanRes.OrphansRemovedBytes == 0 || orphanRes.OrphanCount != 1 {
+		t.Fatalf("orphan cleanup summary unexpected: %+v", orphanRes)
+	}
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unprotected orphan directory not removed: %v", err)
+	}
+	if _, err := os.Stat(protectedOrphan); err != nil {
+		t.Fatalf("skill-linked orphan directory should remain protected: %v", err)
+	}
 }

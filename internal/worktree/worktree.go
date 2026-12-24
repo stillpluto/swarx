@@ -309,6 +309,9 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 	}
 	// Custom names have no task identity. Never adopt another worker's branch.
 	if exists && h.NamedBranch {
+		if holder := m.branchCheckoutPath(ctx, branch); holder != "" {
+			return Handle{}, protocol.Errorf(protocol.ErrConflict, "branch %q already exists (checked out at %q). Choose a new branch_name or resume its original worker", branch, holder)
+		}
 		return Handle{}, protocol.Errorf(protocol.ErrConflict, "branch %q already exists. Choose a new branch_name or resume its original worker", branch)
 	}
 	if exists {
@@ -1036,4 +1039,26 @@ func splitPaths(output string) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSuffix(output, "\x00"), "\x00")
+}
+
+// branchCheckoutPath returns the worktree path currently holding refs/heads/<branch>, if any.
+func (m *Manager) branchCheckoutPath(ctx context.Context, branch string) string {
+	out, err := runGit(ctx, m.repoRoot, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return ""
+	}
+	want := "refs/heads/" + branch
+	for _, record := range strings.Split(out, "\x00\x00") {
+		fields := strings.Split(record, "\x00")
+		path, ok := strings.CutPrefix(fields[0], "worktree ")
+		if !ok {
+			continue
+		}
+		for _, field := range fields[1:] {
+			if field == "branch "+want {
+				return path
+			}
+		}
+	}
+	return ""
 }

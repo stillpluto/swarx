@@ -87,11 +87,19 @@ func TestWorktreesCLI(t *testing.T) {
 
 	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "worktrees", "cleanup", "--apply", "--json")
 	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "worktrees", "cleanup", "--apply", "--task", " ", "--json")
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "worktrees", "cleanup", "--force", "--json")
+	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "worktrees", "cleanup", "--orphans", "--task", "task-1", "--json")
 	runAppErr(t, md.sock, protocol.ErrInvalidArgument, "--json", "worktrees", "list", "--task", "task-1", "--apply")
+
+	_ = runAppJSON[protocol.WorktreesResponse](t, md.sock, "worktrees", "cleanup", "--task", "task-1", "--force", "--apply", "--json")
+	checkRequest(protocol.WorktreesRequest{TaskID: "task-1", Force: true, Apply: true}, 6)
+	_ = runAppJSON[protocol.WorktreesResponse](t, md.sock, "worktrees", "cleanup", "--orphans", "--apply", "--json")
+	checkRequest(protocol.WorktreesRequest{Orphans: true, Apply: true}, 7)
+
 	t.Setenv(client.EnvWorkerToken, "fixture-token")
 	runAppErr(t, md.sock, protocol.ErrForbidden, "worktrees", "list", "--json")
 	runAppErr(t, md.sock, protocol.ErrForbidden, "worktrees", "cleanup", "--task", "task-1", "--apply", "--json")
-	if md.Count() != 5 {
+	if md.Count() != 7 {
 		t.Fatal("invalid or worker-authenticated worktrees command called daemon")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,6 +35,59 @@ var quotaIndicators = []string{
 	"http 429",
 	"status 429",
 }
+
+var contextOverflowIndicators = []string{
+	"context_length_exceeded",
+	"context length exceeded",
+	"maximum context length",
+	"context window exceeded",
+	"too many tokens",
+	"prompt is too long",
+	"input is too long",
+	"exceeds the context",
+}
+
+var modelUnavailableIndicators = []string{
+	"model_not_found",
+	"model not found",
+	"unknown model",
+	"unsupported model",
+	"invalid model",
+}
+
+var authFailureIndicators = []string{
+	"invalid_api_key",
+	"invalid api key",
+	"authentication failed",
+	"401 unauthorized",
+	"403 forbidden",
+	"unauthorized",
+}
+
+var upstreamTransientIndicators = []string{
+	"deadline exceeded",
+	"timed out",
+	"timeout",
+	"econnreset",
+	"econnrefused",
+	"etimedout",
+	"enotfound",
+	"socket hang up",
+	"fetch failed",
+	"network error",
+	"bad gateway",
+	"service unavailable",
+	"gateway timeout",
+	"overloaded",
+	"http 502",
+	"http 503",
+	"http 504",
+	"status 502",
+	"status 503",
+	"status 504",
+}
+
+var safeErrorHintPattern = regexp.MustCompile(`(?i)\b(50[0234]|40[0134]|429|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|AbortError|TimeoutError|APIError|APIConnectionError|ContextLengthExceeded|InvalidRequestError|RateLimitError|OverloadedError)\b`)
 
 // Antigravity can return an ordinary end_turn with only its quota banner,
 // sometimes repeated across chunks. Never classify arbitrary assistant prose.
@@ -123,25 +177,47 @@ func ClassifyError(driver string, err error, stderr string) *protocol.Error {
 			message = ": " + reqErr.Message
 		}
 		combined := strings.ToLower(reqErr.Message + " " + string(reqErr.Data) + " " + trimmedStderr)
+		if hint := extractSafeErrorHint(reqErr.Message, string(reqErr.Data), trimmedStderr); hint != "" {
+			details["error_hint"] = hint
+		}
 		switch {
 		case reqErr.Code == 429 || reqErr.Code == -32029 || matchesQuota(combined):
 			return wrap(protocol.ErrQuotaExhausted, fmt.Sprintf("driver %q quota exhausted%s", driver, message), true)
-		case reqErr.Code == -32000: // ACP auth_required
+		case reqErr.Code == -32000 || matchesAny(combined, authFailureIndicators): // ACP auth_required
 			return wrap(protocol.ErrUnauthorized, fmt.Sprintf("driver %q authentication required%s", driver, message), false)
+		case matchesAny(combined, contextOverflowIndicators):
+			return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q context window exceeded%s", driver, message), false)
+		case matchesAny(combined, modelUnavailableIndicators):
+			return wrap(protocol.ErrInvalidArgument, fmt.Sprintf("driver %q model unavailable%s", driver, message), false)
+		case matchesAny(combined, upstreamTransientIndicators):
+			return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q upstream request failed or timed out%s", driver, message), true)
 		default:
+			if hint, _ := details["error_hint"].(string); !exposeDriverOutput && hint != "" {
+				return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q rpc error (%d: %s)", driver, reqErr.Code, hint), reqErr.Code == -32603)
+			}
 			return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q rpc error (%d)%s", driver, reqErr.Code, message), reqErr.Code == -32603)
 		}
 	}
 
 	combined := strings.ToLower(err.Error() + " " + trimmedStderr)
+	if hint := extractSafeErrorHint(err.Error(), trimmedStderr); hint != "" {
+		details["error_hint"] = hint
+	}
 	switch {
 	case matchesQuota(combined):
 		return wrap(protocol.ErrQuotaExhausted, fmt.Sprintf("driver %q quota exhausted", driver), true)
+	case matchesAny(combined, contextOverflowIndicators):
+		return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q context window exceeded", driver), false)
+	case matchesAny(combined, upstreamTransientIndicators):
+		return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q upstream request failed or timed out", driver), true)
 	case errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist):
 		return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q binary not found", driver), false)
 	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(combined, "broken pipe") || strings.Contains(combined, "connection closed"):
 		return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q process exited unexpectedly", driver), true)
 	default:
+		if hint, _ := details["error_hint"].(string); !exposeDriverOutput && hint != "" {
+			return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q runtime error (%s)", driver, hint), true)
+		}
 		return wrap(protocol.ErrDriverUnavailable, fmt.Sprintf("driver %q runtime error", driver), true)
 	}
 }
@@ -156,7 +232,20 @@ func IsQuotaExhausted(err error) bool {
 }
 
 func matchesQuota(lower string) bool {
-	return slices.ContainsFunc(quotaIndicators, func(needle string) bool {
+	return matchesAny(lower, quotaIndicators)
+}
+
+func matchesAny(lower string, indicators []string) bool {
+	return slices.ContainsFunc(indicators, func(needle string) bool {
 		return strings.Contains(lower, needle)
 	})
+}
+
+func extractSafeErrorHint(sources ...string) string {
+	for _, src := range sources {
+		if m := safeErrorHintPattern.FindString(src); m != "" {
+			return m
+		}
+	}
+	return ""
 }

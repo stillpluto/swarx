@@ -686,7 +686,7 @@ func checkSharedWriter(ctx context.Context, db rowQuerier, taskID, workspacePath
 	if r.LatestSubmit != 0 {
 		delivery = fmt.Sprintf("delivery #%d (%s)", r.LatestSubmit, r.Status)
 	}
-	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s (%s), assignment #%d, %s. Inspect swarm_status(task_id=%q) or swarx status --task %s before closing it. For separate Git work use worktree=on",
+	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s (%s), assignment #%d, %s. Inspect swarm_status(task_id=%q) or swarx status --task %s before closing it. For separate Git edits use worktree=on (read-only reviews do not need worktree=on)",
 		r.TaskID, r.WorkerName, r.WorkerStatus, r.AssignmentSeq, delivery, r.TaskID, r.TaskID).
 		WithDetails(map[string]any{"reservation": r, "worktree_path": workspacePath})
 }

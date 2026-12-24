@@ -52,10 +52,11 @@ type CheckoutReservation struct {
 }
 
 type OverviewResponse struct {
-	Reservations []CheckoutReservation `json:"checkout_reservations,omitempty"`
-	Tasks        []TaskOverview        `json:"tasks"`
-	Next         map[string]int64      `json:"next"`
-	TimedOut     bool                  `json:"timed_out,omitempty"`
+	DaemonWarning string                `json:"daemon_warning,omitempty"`
+	Reservations  []CheckoutReservation `json:"checkout_reservations,omitempty"`
+	Tasks         []TaskOverview        `json:"tasks"`
+	Next          map[string]int64      `json:"next"`
+	TimedOut      bool                  `json:"timed_out,omitempty"`
 }
 
 type TaskOverview struct {

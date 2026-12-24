@@ -386,7 +386,7 @@ func syncTaskStatus(ctx context.Context, conn *sql.Conn, id string) error {
 	return err
 }
 
-// DiscardAssignment retires an unsubmitted draft or independent review.
+// DiscardAssignment retires an unsubmitted unpaired assignment.
 // A replacement is evidence for the lead's decision, never a verdict on it.
 func (s *Store) DiscardAssignment(ctx context.Context, id string, seq, replacement int64, note string) (protocol.BoardPost, error) {
 	var post protocol.BoardPost
@@ -400,11 +400,11 @@ func (s *Store) DiscardAssignment(ctx context.Context, id string, seq, replaceme
 		err = conn.QueryRowContext(ctx, `SELECT w.id,w.name,a.type FROM assignments a JOIN workers w ON w.id=a.worker_id
           JOIN tasks t ON t.id=a.task_id WHERE a.task_id=? AND a.seq=? AND a.round=? AND w.round=a.round
           AND w.status IN ('idle','stopped','failed','quota_exhausted') AND a.latest_submit_seq=0 AND a.status='pending'
-          AND ((a.type='implementation' AND t.isolated=1 AND w.worktree_scope='isolated')
-            OR (a.type='review' AND w.role!='verifier' AND a.verifier_id='' AND json_array_length(a.covered_submits_json)=0))`,
+          AND a.verifier_id='' AND json_array_length(a.covered_submits_json)=0
+          AND (a.type='implementation' OR (a.type='review' AND w.role!='verifier'))`,
 			id, seq, round).Scan(&workerID, &name, &kind)
 		if errors.Is(err, sql.ErrNoRows) {
-			return protocol.NewError(protocol.ErrConflict, "choose an inactive, unsubmitted independent review or isolated candidate; use the delivery number for submitted work")
+			return protocol.NewError(protocol.ErrConflict, "choose an inactive, unsubmitted unpaired assignment; use the delivery number for submitted work")
 		}
 		if err != nil {
 			return err
@@ -416,9 +416,9 @@ func (s *Store) DiscardAssignment(ctx context.Context, id string, seq, replaceme
 			if err != nil {
 				return err
 			}
-			if kind != protocol.AssignmentReview || d.AssignmentType != protocol.AssignmentReview || d.AuthorID == workerID ||
+			if d.AssignmentType != kind || d.AuthorID == workerID ||
 				(d.Status != protocol.DeliveryPass && d.Status != protocol.DeliveryPending) {
-				return protocol.NewError(protocol.ErrConflict, "replacement must be a current review from another member of this round")
+				return protocol.Errorf(protocol.ErrConflict, "replacement must be a current %s delivery from another member of this round", kind)
 			}
 			meta["replacement_seq"] = replacement
 		}

@@ -192,6 +192,11 @@ func insertBoardPostTx(ctx context.Context, conn *sql.Conn, post protocol.BoardP
 	if err != nil {
 		return protocol.BoardPost{}, err
 	}
+	if post.Kind != protocol.PostMonitorPing {
+		if _, err := conn.ExecContext(ctx, `UPDATE tasks SET updated_at = ? WHERE id = ?`, formatTime(post.CreatedAt), post.TaskID); err != nil {
+			return protocol.BoardPost{}, err
+		}
+	}
 	return post, nil
 }
 

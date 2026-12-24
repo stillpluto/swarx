@@ -259,15 +259,36 @@ func TestOpenCodeCancelReleasesPendingPermissionAndTransport(t *testing.T) {
 
 func TestOpenCodeFailureKeepsCategoryWithoutDriverOutput(t *testing.T) {
 	const marker = "fixture-private-value"
-	err := acp.ClassifyError(protocol.AgentOpenCode, &sdk.RequestError{
-		Code: -32603, Message: "rate limit " + marker, Data: json.RawMessage(`{"value":"` + marker + `"}`),
-	}, marker)
-	wire, marshalErr := json.Marshal(err)
-	if marshalErr != nil || err.Code != protocol.ErrQuotaExhausted || !err.Retryable || err.Details["rpc_code"] != -32603 {
-		t.Fatal("expected a structured retryable quota error")
-	}
-	if strings.Contains(string(wire), marker) || strings.Contains(err.Error(), marker) {
-		t.Fatal("OpenCode error exposed raw driver diagnostics")
+	for _, tc := range []struct {
+		name      string
+		msg       string
+		wantCode  protocol.ErrorCode
+		wantRetry bool
+		wantText  string
+	}{
+		{"quota", "rate limit " + marker, protocol.ErrQuotaExhausted, true, "quota exhausted"},
+		{"context", "context_length_exceeded " + marker, protocol.ErrDriverUnavailable, false, "context window exceeded"},
+		{"model", "model_not_found " + marker, protocol.ErrInvalidArgument, false, "model unavailable"},
+		{"auth", "401 unauthorized " + marker, protocol.ErrUnauthorized, false, "authentication required"},
+		{"transient", "502 Bad Gateway " + marker, protocol.ErrDriverUnavailable, true, "upstream request failed or timed out"},
+		{"rpc_hint", "unexpected ECONNREFUSED " + marker, protocol.ErrDriverUnavailable, true, "upstream request failed or timed out"},
+		{"rpc_code_hint", "APIError " + marker, protocol.ErrDriverUnavailable, true, "APIError"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := acp.ClassifyError(protocol.AgentOpenCode, &sdk.RequestError{
+				Code: -32603, Message: tc.msg, Data: json.RawMessage(`{"value":"` + marker + `"}`),
+			}, marker)
+			wire, marshalErr := json.Marshal(err)
+			if marshalErr != nil || err.Code != tc.wantCode || err.Retryable != tc.wantRetry || err.Details["rpc_code"] != -32603 {
+				t.Fatalf("unexpected classification: %+v (%v)", err, marshalErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("expected %q in %q", tc.wantText, err.Error())
+			}
+			if strings.Contains(string(wire), marker) || strings.Contains(err.Error(), marker) {
+				t.Fatal("OpenCode error exposed raw driver diagnostics")
+			}
+		})
 	}
 }
 

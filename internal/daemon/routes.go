@@ -68,7 +68,13 @@ func (s *Server) buildHandler() http.Handler {
 	// Real-time SSE stream
 	mux.HandleFunc("GET "+protocol.PathEvents, s.handleEventsSSE)
 
-	return mux
+	if s.buildID == "" {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(client.HeaderBuildID, s.buildID)
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // --- Route Middleware ---

@@ -18,6 +18,7 @@ import (
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/profile"
 	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 	"github.com/stillpluto/swarx/internal/worktree"
 )
 
@@ -591,6 +592,7 @@ func (r *workerRunner) run() {
 			r.needsVerificationOutput = false
 		}
 
+		r.coord.clearSubmitRejection(r.workerID)
 		r.coord.touchWorkerActivity(r.taskID, r.workerID, time.Now().UTC(), true)
 		if err := r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerRunning, ""); err != nil {
 			r.handleTurnError(err)
@@ -633,7 +635,8 @@ func (r *workerRunner) run() {
 			return
 		}
 		if w.Status.Active() {
-			notices, err := r.coord.store.FinishWorkerTurn(r.ctx, w, normal)
+			lastSubmitErr := r.coord.takeSubmitRejection(r.workerID)
+			notices, err := r.coord.store.FinishWorkerTurn(r.ctx, w, normal, lastSubmitErr)
 			if err != nil {
 				r.handleTurnError(err)
 				return
@@ -797,4 +800,50 @@ func (c *Coordinator) WorkerToken(workerID string) (string, bool) {
 	defer c.mu.Unlock()
 	grant, ok := c.workerGrants[workerID]
 	return grant.token, ok && grant.token != ""
+}
+
+func (c *Coordinator) recordSubmitRejection(taskID, workerID string, assignmentSeq int64, err error) {
+	if workerID == "" || err == nil {
+		return
+	}
+	code := protocol.CodeOf(err)
+	msg := truncateOneLine(err.Error(), 240)
+	if prefix := string(code) + ": "; code != "" && strings.HasPrefix(msg, prefix) {
+		msg = strings.TrimPrefix(msg, prefix)
+	}
+	c.mu.Lock()
+	if !c.closed {
+		if taskID != "" {
+			c.workerTask[workerID] = taskID
+		}
+		c.lastSubmitErr[workerID] = store.SubmitRejection{
+			AssignmentSeq: assignmentSeq,
+			Code:          code,
+			Message:       msg,
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) clearSubmitRejection(workerID string) {
+	if workerID == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.lastSubmitErr, workerID)
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) takeSubmitRejection(workerID string) *store.SubmitRejection {
+	if workerID == "" {
+		return nil
+	}
+	c.mu.Lock()
+	rej, ok := c.lastSubmitErr[workerID]
+	delete(c.lastSubmitErr, workerID)
+	c.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return &rej
 }

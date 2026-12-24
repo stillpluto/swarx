@@ -260,7 +260,19 @@ func (a *invocation) succeed(data any, human func(w io.Writer)) int {
 	} else if data != nil {
 		writeJSON(a.Stdout, data, true)
 	}
+	a.warnIfDaemonStale()
 	return 0
+}
+
+func (a *invocation) warnIfDaemonStale() {
+	if a.name == "doctor" || a.connection == nil {
+		return
+	}
+	want := doctorBuildID()
+	got := a.connection.DaemonBuildID()
+	if want != "" && got != "" && got != want {
+		fmt.Fprintf(a.Stderr, "Warning: running swarxd (build %s) differs from this swarx binary (%s); restart swarxd when active tasks finish.\n", got, want)
+	}
 }
 
 func (a *invocation) failArg(format string, args ...any) int {

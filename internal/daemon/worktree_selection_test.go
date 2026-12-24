@@ -196,8 +196,8 @@ func TestNamedBranchSelection(t *testing.T) {
 		t.Fatalf("named worker must start isolated without changing the root: %+v", w.Worker)
 	}
 	_, err := h.lead.SpawnWorker(ctx, task.ID, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self", BranchName: w.Worker.BranchName})
-	if !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("worker branch reused: %v", err)
+	if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), w.Worker.WorktreePath) {
+		t.Fatalf("worker branch conflict should report checkout path %q: %v", w.Worker.WorktreePath, err)
 	}
 	snap, err := h.lead.GetTask(ctx, task.ID)
 	testutil.NoError(t, err)

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/stillpluto/swarx/internal/protocol"
@@ -35,6 +36,8 @@ const (
 	HeaderWorkerToken = "X-Swarx-Worker-Token"
 	// HeaderWorkerID identifies the worker making a scoped daemon request.
 	HeaderWorkerID = "X-Swarx-Worker-ID"
+	// HeaderBuildID advertises the running daemon's build fingerprint.
+	HeaderBuildID = "X-Swarx-Build-ID"
 
 	defaultDialTimeout    = 5 * time.Second
 	defaultRequestTimeout = 30 * time.Second
@@ -89,8 +92,18 @@ type Client struct {
 	workerID       string
 	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	httpClient *http.Client
-	startMu    sync.Mutex
+	httpClient    *http.Client
+	startMu       sync.Mutex
+	daemonBuildID atomic.Value // stores string
+}
+
+// DaemonBuildID returns the build fingerprint most recently advertised by swarxd.
+func (c *Client) DaemonBuildID() string {
+	if c == nil {
+		return ""
+	}
+	v, _ := c.daemonBuildID.Load().(string)
+	return v
 }
 
 // DefaultStateDir returns SWARX_STATE_DIR if set, otherwise
@@ -528,7 +541,13 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, query url
 		if contextControl && c.contextSource != "" {
 			req.Header.Set(HeaderContextSource, c.contextSource)
 		}
-		return c.httpClient.Do(req)
+		resp, err := c.httpClient.Do(req)
+		if err == nil && resp != nil {
+			if bid := strings.TrimSpace(resp.Header.Get(HeaderBuildID)); bid != "" {
+				c.daemonBuildID.Store(bid)
+			}
+		}
+		return resp, err
 	})
 }
 

@@ -172,3 +172,55 @@ func TestIdleWithoutDeliverySkipsUnprocessedAssignment(t *testing.T) {
 		t.Fatalf("second assignment not identified after processing: %+v", ev)
 	}
 }
+
+func TestIdleWithoutDeliveryIncludesLastSubmitRejectionAndUpdatesTaskTimestamp(t *testing.T) {
+	ctx := t.Context()
+	var c *Coordinator
+	rt := newPromptRuntime(func(ctx context.Context, cfg SessionConfig, _ string) (TurnResult, error) {
+		// Trigger a real submit rejection (invalid revision_seq on an unrevised assignment),
+		// then end the turn without succeeding.
+		_, err := c.Submit(ctx, cfg.TaskID, protocol.SubmitRequest{
+			WorkerID:    cfg.WorkerID,
+			RevisionSeq: 99,
+			Summary:     "Attempted submit with wrong revision",
+		})
+		if err == nil {
+			t.Error("expected submit with unknown revision_seq to fail")
+		}
+		return TurnResult{StopReason: "end_turn"}, nil
+	})
+	c, repo, _ := newTestCoordinator(t, rt, nil, -1)
+	created := mustCreateTask(t, ctx, c, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Submit rejection hint", LeadAgent: "codex"}).Task
+	time.Sleep(15 * time.Millisecond)
+	spawn := mustSpawnWorker(t, ctx, c, created.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", InitialAssignment: protocol.AssignmentReview})
+
+	ev, err := c.Wait(ctx, created.ID, nil, time.Second)
+	testutil.NoError(t, err)
+	if ev.Type != protocol.EventIdleWithoutDelivery || ev.AssignmentSeq != spawn.AssignmentPost.Seq {
+		t.Fatalf("expected idle_without_delivery: %+v", ev)
+	}
+	if !strings.Contains(ev.Summary, "Last worker_submit failed (conflict)") || !strings.Contains(ev.Summary, "has no revision") {
+		t.Fatalf("expected submit rejection detail in reminder: %+v", ev)
+	}
+	posts, err := c.ReadBoard(ctx, created.ID, protocol.MemberLead, 0, 10, nil)
+	testutil.NoError(t, err)
+	var ping protocol.BoardPost
+	for _, p := range posts.Posts {
+		if p.Kind == protocol.PostMonitorPing {
+			ping = p
+		}
+	}
+	if ping.MetaString("last_submit_error_code") != string(protocol.ErrConflict) || !strings.Contains(ping.MetaString("last_submit_error"), "has no revision") {
+		t.Fatalf("expected submit rejection metadata on monitor_ping: %+v", ping.Metadata)
+	}
+
+	// Board activity updates tasks.updated_at, while monitor_ping alone does not advance it past the assignment post.
+	after, err := c.Store().GetTask(ctx, created.ID)
+	testutil.NoError(t, err)
+	if !after.UpdatedAt.After(created.UpdatedAt) {
+		t.Fatalf("expected task updated_at (%s) to advance after board post (created %s)", after.UpdatedAt, created.UpdatedAt)
+	}
+	if after.UpdatedAt.After(spawn.AssignmentPost.CreatedAt) {
+		t.Fatalf("monitor_ping should not advance task updated_at past assignment post (%s > %s)", after.UpdatedAt, spawn.AssignmentPost.CreatedAt)
+	}
+}

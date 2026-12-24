@@ -179,5 +179,38 @@ func (m *Manager) RemoveManaged(ctx context.Context, h Handle, round int) error 
 	if _, err := runGit(ctx, m.repoRoot, "worktree", "remove", "--", path); err != nil {
 		return protocol.NewError(protocol.ErrConflict, "Git refused to remove the managed worktree")
 	}
+	pruneEmptyWorktreeParents(path, m.worktreeRoot)
+	return nil
+}
+
+// CheckManagedForced verifies only checkout ownership inside the managed
+// worktree root so an explicitly authorized --force cleanup can remove a
+// closed task's unmerged, switched, or dirty draft checkout while preserving
+// its Git branch.
+func (m *Manager) CheckManagedForced(h Handle, round int) error {
+	if h.Shared || strings.TrimSpace(h.TaskID) == "" || strings.TrimSpace(h.WorkerName) == "" || round < 1 {
+		return protocol.NewError(protocol.ErrConflict, "missing isolated worktree identity")
+	}
+	_, err := m.managedPath(h, round)
+	return err
+}
+
+// RemoveManagedForced removes a closed task's managed checkout directory even
+// when it has uncommitted edits, switched branches, or unmerged commits.
+// Branches are never deleted.
+func (m *Manager) RemoveManagedForced(ctx context.Context, h Handle, round int) error {
+	resolved, err := m.managedPath(h, round)
+	if err != nil {
+		return err
+	}
+	if _, err := runGit(ctx, m.repoRoot, "worktree", "remove", "--force", "--", resolved); err != nil {
+		// Fall back to removing the verified managed directory when Git no
+		// longer tracks the worktree registration (e.g. stale admin link).
+		if rmErr := os.RemoveAll(resolved); rmErr != nil {
+			return protocol.WrapError(protocol.ErrConflict, "remove managed worktree", rmErr)
+		}
+		_, _ = runGit(ctx, m.repoRoot, "worktree", "prune")
+	}
+	pruneEmptyWorktreeParents(resolved, m.worktreeRoot)
 	return nil
 }
