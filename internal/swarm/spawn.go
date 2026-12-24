@@ -38,6 +38,12 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if !mode.Valid() {
 		return out, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", mode)
 	}
+	if req.BranchName != "" {
+		if mode == protocol.WorktreeOff {
+			return out, protocol.NewError(protocol.ErrInvalidArgument, "branch_name needs an isolated Git checkout. Set worktree=on to override off")
+		}
+		mode = protocol.WorktreeOn
+	}
 	resolved, _, err := c.resolveProfiles(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
 	if err != nil {
 		return out, err
@@ -117,7 +123,10 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 			}
 		}
 	}
-	h, err := c.worktree.Prepare(ctx, ws.RootPath, WorktreePrepareOptions{TaskID: taskID, Round: w.Round, WorkerName: w.Name, Mode: prepareMode, ExistingActiveWriters: activeWriters, BaseSHA: base})
+	h, err := c.worktree.Prepare(ctx, ws.RootPath, WorktreePrepareOptions{
+		TaskID: taskID, Round: w.Round, WorkerName: w.Name, Mode: prepareMode,
+		ExistingActiveWriters: activeWriters, BaseSHA: base, BranchName: req.BranchName,
+	})
 	if err != nil {
 		return out, err
 	}
@@ -128,6 +137,8 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		w.WorktreeScope = protocol.WorktreeShared
 	}
 	switch {
+	case req.BranchName != "":
+		w.WorktreeReason = protocol.WorktreeReasonNamedBranch
 	case prepareMode != mode:
 		w.WorktreeReason = protocol.WorktreeReasonAutoVerifier
 	case mode == protocol.WorktreeOn:

@@ -114,7 +114,8 @@ func (c *Coordinator) checkWorktree(ctx context.Context, entry store.ManagedChec
 		return errors.New("cannot verify managed checkout")
 	}
 	h := WorktreeHandle{TaskID: entry.TaskID, WorkerID: entry.WorkerID, WorkerName: entry.WorkerName,
-		Path: entry.Path, BranchName: entry.Branch, TaskRootBranch: entry.RootBranch, TaskRootGitKind: entry.RootKind}
+		Path: entry.Path, BranchName: entry.Branch, NamedBranch: entry.WorktreeReason == protocol.WorktreeReasonNamedBranch,
+		TaskRootBranch: entry.RootBranch, TaskRootGitKind: entry.RootKind}
 	return manager.ManagedWorktree(ctx, entry.Root, h, entry.Round, apply)
 }
 

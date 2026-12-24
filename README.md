@@ -38,6 +38,10 @@ On new tasks, the lead can close after collecting unpaired submissions. Verifica
 | Fix and verify | `worktree_mode=off`, one writer paired with a verifier. A failed delivery goes back to its author and a fresh delivery needs a fresh verdict. |
 | Independent reviews and discussion | Start a read-only isolated round, then explicitly reopen for discussion of the findings forwarded by the lead. |
 
+For a required branch name, set `branch_name` in `swarm_spawn` or add `--branch-name pluto/feat/export` to `swarx spawn`. Use a new local branch. In `auto` mode this creates a dedicated Git worktree. Override `off` with `--worktree on`. Keep the assigned path and branch through submission and verification.
+
+To find unfinished work, run `swarx status --overview --workspace .` or pass the absolute workspace root as `workspace_path` to `swarm_status`. Inspect the reported task ID before resolving a checkout conflict.
+
 The default board is readable by the whole round. An isolated round exposes each worker's own messages, assigned work, lead replies, paired deliveries and verdicts. Address a message with `to` (CLI `post --to`) to notify members deliberately.
 
 ## Quick start

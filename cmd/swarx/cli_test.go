@@ -243,8 +243,11 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 		t.Fatal("unexpected task defaults or extra requests")
 	}
 
-	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--verifier", "verifier-1", "--brief", "fix exporter.go")
+	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--verifier", "verifier-1", "--branch-name", "pluto/feat/export", "--brief", "fix exporter.go")
 	spawnBody := md.Last().Body
+	if spawnBody["branch_name"] != "pluto/feat/export" {
+		t.Fatalf("missing branch_name: %+v", spawnBody)
+	}
 	if spawnBody["verifier"] != "verifier-1" {
 		t.Fatalf("expected --verifier verifier-1 in spawn request, got %+v", spawnBody)
 	}

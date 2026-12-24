@@ -202,7 +202,8 @@ type SpawnWorkerRequest struct {
 	Model             string         `json:"model,omitempty" mcp:"Exact catalog model ID. Supply with agent instead of profile_id."`
 	Thinking          string         `json:"thinking,omitempty" mcp:"Optional thinking level for a direct catalog selection."`
 	Brief             string         `json:"brief" mcp:"Assignment brief stating ownership, boundaries, and acceptance criteria." required:"nonblank"`
-	Worktree          WorktreeMode   `json:"worktree,omitempty" mcp:"Override worktree mode for this worker. Omit to inherit the task mode." enum:"auto,on,off"`
+	Worktree          WorktreeMode   `json:"worktree,omitempty" mcp:"Override task mode. Use on for a dedicated checkout. Keep the assigned path and branch throughout delivery." enum:"auto,on,off"`
+	BranchName        string         `json:"branch_name,omitempty" mcp:"New local Git branch, e.g. pluto/feat/export. Forces isolation in auto. Incompatible with off. Omit for default naming."`
 	ForegroundModel   string         `json:"foreground_model,omitempty" mcp:"Optional exact foreground model ID for synthesized self."`
 	Verifier          string         `json:"verifier,omitempty" mcp:"Optional paired verifier worker name for delivery routing."`
 }

@@ -22,7 +22,7 @@ func (s *Server) registerWorkerTools() {
 			return s.backend.PostMessage(ctx, s.cfg.TaskID, req)
 		})
 
-	registerTool(s, "worker_submit", "Deliver an independent report or implementation by assignment_seq. Submit edits in your assigned workspace. Uncommitted Git changes use a tree snapshot. Submission never stages or commits.", s.submit)
+	registerTool(s, "worker_submit", "Deliver an independent report or implementation by assignment_seq. Use the assigned checkout and branch only. Uncommitted changes use a tree snapshot. Never stages or commits. Omit ref_sha for reports. On mismatch ask lead, never substitute progress.", s.submit)
 	registerTool(s, "worker_verdict", "Pass or fail an assigned delivery or combined check. For a combined check give its review_assignment_seq and all delivery_seqs.",
 		func(ctx context.Context, req protocol.VerdictRequest) (verdictReceipt, error) {
 			if req.Result != protocol.VerdictPass && req.Result != protocol.VerdictFail {

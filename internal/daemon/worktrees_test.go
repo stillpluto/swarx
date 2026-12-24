@@ -16,12 +16,12 @@ func TestManagedWorktreesAcrossRounds(t *testing.T) {
 	h := newHarness(t, nil)
 	h.initGit()
 	task := h.createTask(protocol.CreateTaskRequest{Title: "Review", WorktreeMode: protocol.WorktreeOn})
-	spawn := func() (protocol.Worker, int64) {
-		w, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
+	spawn := func(branch string) (protocol.Worker, int64) {
+		w, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "reader", BranchName: branch, InitialAssignment: protocol.AssignmentReview})
 		h.waitAllIdle(task.ID)
 		return w.Worker, w.AssignmentPost.Seq
 	}
-	first, seq := spawn()
+	first, seq := spawn("pluto/test/first")
 	run := func(req protocol.WorktreesRequest) *protocol.WorktreesResponse {
 		t.Helper()
 		resp, err := h.lead.Worktrees(ctx, req)
@@ -53,7 +53,7 @@ func TestManagedWorktreesAcrossRounds(t *testing.T) {
 	testutil.NoError(t, err)
 	_, err = h.lead.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{})
 	testutil.NoError(t, err)
-	second, _ := spawn()
+	second, _ := spawn("")
 	checkProtected("active")
 	_, err = h.lead.CancelTask(ctx, task.ID, protocol.CancelTaskRequest{Reason: "test done"})
 	testutil.NoError(t, err)

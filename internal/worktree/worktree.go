@@ -71,6 +71,7 @@ type PrepareOptions struct {
 	Round                 int
 	WorkerID              string
 	WorkerName            string
+	BranchName            string
 	Mode                  protocol.WorktreeMode
 	ExistingActiveWriters int
 	BaseSHA               string
@@ -79,6 +80,7 @@ type PrepareOptions struct {
 // Handle identifies a prepared working directory for a worker (either the
 // shared repository root or an isolated Git worktree on its own branch).
 type Handle struct {
+	NamedBranch     bool                     `json:"-"`
 	VersionKind     protocol.VersionKind     `json:"-"` // Set from the delivery for verification.
 	TaskID          string                   `json:"task_id"`
 	WorkerID        string                   `json:"worker_id,omitempty"`
@@ -239,6 +241,18 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		return Handle{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", mode)
 	}
 
+	if opts.BranchName != "" {
+		if mode == protocol.WorktreeOff {
+			return Handle{}, protocol.NewError(protocol.ErrInvalidArgument, "branch_name requires an isolated worktree")
+		}
+		mode = protocol.WorktreeOn
+		// Git may expand a previous-checkout expression. Accept only literal short names.
+		name, err := runGit(ctx, m.repoRoot, "check-ref-format", "--branch", opts.BranchName)
+		if err != nil || strings.TrimSuffix(name, "\n") != opts.BranchName || strings.HasPrefix(opts.BranchName, "refs/") {
+			return Handle{}, protocol.NewError(protocol.ErrInvalidArgument, "branch_name must be a valid short Git branch name")
+		}
+	}
+
 	baseRef := strings.TrimSpace(opts.BaseSHA)
 	if baseRef == "" {
 		baseRef = "HEAD"
@@ -266,7 +280,11 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		return h, nil
 	}
 
-	branch := branchName(opts.TaskID, opts.Round, opts.WorkerName)
+	branch := opts.BranchName
+	if branch == "" {
+		branch = branchName(opts.TaskID, opts.Round, opts.WorkerName)
+	}
+	h.NamedBranch = opts.BranchName != ""
 	wtPath := worktreePath(m.worktreeRoot, opts.TaskID, opts.Round, opts.WorkerName)
 	h.Mode, h.Path, h.BranchName = protocol.WorktreeOn, wtPath, branch
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
@@ -277,7 +295,7 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 	if info, statErr := os.Stat(wtPath); statErr == nil && info.IsDir() {
 		curBranch, brErr := revParse(ctx, wtPath, "--abbrev-ref", "HEAD")
 		curHead, headErr := revParse(ctx, wtPath, "HEAD")
-		if brErr == nil && headErr == nil && curBranch == branch {
+		if !h.NamedBranch && brErr == nil && headErr == nil && curBranch == branch {
 			h.HeadSHA = curHead
 			return h, nil
 		}
@@ -288,6 +306,10 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 	exists, err := findBranch(ctx, m.repoRoot, branch)
 	if err != nil {
 		return Handle{}, err
+	}
+	// Custom names have no task identity. Never adopt another worker's branch.
+	if exists && h.NamedBranch {
+		return Handle{}, protocol.Errorf(protocol.ErrConflict, "branch %q already exists. Choose a new branch_name or resume its original worker", branch)
 	}
 	if exists {
 		if _, err := runGit(ctx, m.repoRoot, "worktree", "prune"); err != nil {

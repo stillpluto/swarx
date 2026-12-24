@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -139,6 +140,9 @@ func TestNonGitRejectsParallelWritersBeforeRegistration(t *testing.T) {
 		WorkspacePath: dir, Title: "Plain directory", LeadAgent: protocol.AgentAntigravity,
 	})
 	testutil.NoError(t, err)
+	if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "named", ProfileID: "self", BranchName: "pluto/feat/plain"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("named branch fell back to plain directory: %v", err)
+	}
 	first, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "first", ProfileID: "self"})
 	testutil.NoError(t, err)
 	if first.Worker.WorktreeScope != protocol.WorktreeShared {
@@ -158,6 +162,48 @@ func TestNonGitRejectsParallelWritersBeforeRegistration(t *testing.T) {
 	testutil.NoError(t, err)
 	_, err = cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self"})
 	testutil.NoError(t, err, "serial work remains available")
+}
+
+func TestNamedBranchSelection(t *testing.T) {
+	h := newHarness(t, nil)
+	h.initGit()
+	ctx := t.Context()
+	task := h.createTask(protocol.CreateTaskRequest{Title: "Project branch"})
+	runGitInDir(t, h.repo, "branch", "existing")
+	for _, tc := range []struct {
+		branch string
+		mode   protocol.WorktreeMode
+		code   protocol.ErrorCode
+	}{
+		{"existing", "", protocol.ErrConflict},
+		{"bad..name", "", protocol.ErrInvalidArgument},
+		{"refs/heads/full", "", protocol.ErrInvalidArgument},
+		{"--help", "", protocol.ErrInvalidArgument},
+		{"pluto/feat/export", protocol.WorktreeOff, protocol.ErrInvalidArgument},
+	} {
+		_, err := h.lead.SpawnWorker(ctx, task.ID, protocol.SpawnWorkerRequest{
+			Name: "author", ProfileID: "self", BranchName: tc.branch, Worktree: tc.mode,
+		})
+		if !protocol.IsCode(err, tc.code) {
+			t.Fatalf("branch %q in mode %q: %v", tc.branch, tc.mode, err)
+		}
+	}
+	w, _, _ := h.spawnWorker(task.ID, protocol.SpawnWorkerRequest{Name: "author", BranchName: "pluto/feat/export"})
+	h.waitAllIdle(task.ID)
+	if w.Worker.WorkspaceScope() != protocol.WorktreeIsolated || w.Worker.WorktreePath == h.repo ||
+		runGitInDir(t, w.Worker.WorktreePath, "branch", "--show-current") != "pluto/feat/export" ||
+		runGitInDir(t, h.repo, "branch", "--show-current") != "main" {
+		t.Fatalf("named worker must start isolated without changing the root: %+v", w.Worker)
+	}
+	_, err := h.lead.SpawnWorker(ctx, task.ID, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self", BranchName: w.Worker.BranchName})
+	if !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("worker branch reused: %v", err)
+	}
+	snap, err := h.lead.GetTask(ctx, task.ID)
+	testutil.NoError(t, err)
+	if len(snap.Workers) != 1 || len(snap.Assignments) != 1 || snap.Workers[0].BranchName != "pluto/feat/export" {
+		t.Fatalf("incorrect registrations: %+v", snap)
+	}
 }
 
 func TestCrossTaskGitWriterSelection(t *testing.T) {
@@ -181,7 +227,8 @@ func TestCrossTaskGitWriterSelection(t *testing.T) {
 		t.Fatalf("review should share the actual checkout: %+v", reader.Worker)
 	}
 	_, err := h.lead.SpawnWorker(ctx, secondTask.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff})
-	if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) {
+	if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) ||
+		!strings.Contains(err.Error(), "assignment #1, no delivery") || !strings.Contains(err.Error(), "worktree=on") {
 		t.Fatalf("explicit off should report the task occupying the actual checkout: %v", err)
 	}
 	assign := protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{reader.Worker.ID}, Body: "implement"}
@@ -265,7 +312,14 @@ func TestCrossTaskStoppedWriterRetainsSubmittedCheckout(t *testing.T) {
 	req := protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff}
 	checkReserved := func() {
 		t.Helper()
-		if _, err := h.lead.SpawnWorker(ctx, secondTask.ID, req); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), firstTask.ID) {
+		overview, err := h.lead.Overview(ctx, protocol.OverviewRequest{WorkspacePath: first.Worker.WorktreePath})
+		testutil.NoError(t, err)
+		if len(overview.Reservations) != 1 || overview.Reservations[0].TaskID != firstTask.ID ||
+			overview.Reservations[0].LatestSubmit != d.Post.Seq || overview.Reservations[0].AssignmentSeq != first.AssignmentPost.Seq {
+			t.Fatalf("missing retained delivery: %+v", overview.Reservations)
+		}
+		if _, err := h.lead.SpawnWorker(ctx, secondTask.ID, req); !protocol.IsCode(err, protocol.ErrConflict) ||
+			!strings.Contains(err.Error(), firstTask.ID) || !strings.Contains(err.Error(), fmt.Sprintf("delivery #%d", d.Post.Seq)) {
 			t.Fatalf("stopped author has an outstanding delivery: %v", err)
 		}
 	}
@@ -275,6 +329,11 @@ func TestCrossTaskStoppedWriterRetainsSubmittedCheckout(t *testing.T) {
 	checkReserved()
 	_, err = h.lead.CompleteTask(ctx, firstTask.ID, protocol.CompleteTaskRequest{})
 	testutil.NoError(t, err)
+	overview, err := h.lead.Overview(ctx, protocol.OverviewRequest{WorkspacePath: first.Worker.WorktreePath})
+	testutil.NoError(t, err)
+	if len(overview.Reservations) != 0 {
+		t.Fatalf("closed task retained the checkout: %+v", overview.Reservations)
+	}
 	_, err = h.lead.SpawnWorker(ctx, secondTask.ID, req)
 	testutil.NoError(t, err, "completion should release the checkout")
 }

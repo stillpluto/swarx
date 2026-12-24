@@ -69,7 +69,7 @@ func (s *Server) registerLeadTools() {
 			return plan, err
 		})
 
-	registerTool(s, "swarm_create", "Create a task. To reuse an open task provide reuse_task_id. To start another round on a completed task also set reopen=true. Use isolated=true for independent members.",
+	registerTool(s, "swarm_create", "Create a task. To reuse an open task provide reuse_task_id. To start another round on a completed task also set reopen=true. isolated=true separates board visibility. Use worktree_mode=on for dedicated Git checkouts.",
 		func(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error) {
 			if req.WorkspacePath == "" {
 				req.WorkspacePath = s.cfg.DefaultWorkspacePath
@@ -94,7 +94,7 @@ func (s *Server) registerLeadTools() {
 			}
 			return s.backend.CreateTask(ctx, req)
 		})
-	registerTaskTool(s, "swarm_spawn", "Spawn with profile_id or agent and exact model. Set initial_assignment=review for read-only reports. For paired verification register a verifier first, then pass its name in verifier.",
+	registerTaskTool(s, "swarm_spawn", "Spawn with profile_id or agent and exact model. Use branch_name for required naming. Keep the assigned path and branch. Never ask workers to create or switch checkouts. Use initial_assignment=review for read-only reports. For paired checks register a verifier first and pass its name in verifier.",
 		func(ctx context.Context, taskID string, args protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error) {
 			if !args.Role.Valid() {
 				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid role %q", args.Role)
@@ -112,14 +112,14 @@ func (s *Server) registerLeadTools() {
 
 	registerTool(s, "swarm_wait", "Wait instead of polling. Use task_ids to get one summary per ready task (events: [] on timeout), or task_id for a single summary. Each task resumes from its own cursor.", s.wait)
 
-	registerTool(s, "swarm_status", "Read one task by task_id, or use task_ids for a compact overview of workers, missing work, blockers and recent updates. For incremental updates pass next back as since_seqs, optionally with timeout_seconds. Never consumes wait notifications.", s.status)
+	registerTool(s, "swarm_status", "Use workspace_path to diagnose open tasks and missing deliveries, task_id for one task, or task_ids for a compact overview. For incremental updates pass next back as since_seqs, optionally with timeout_seconds. Never consumes wait notifications.", s.status)
 
 	registerTaskTool(s, "swarm_board", "Read append-only message board posts for a task without advancing the lead's read cursor.",
 		func(ctx context.Context, taskID string, q boardQuery) (*protocol.ListBoardResponse, error) {
 			return s.listBoard(ctx, taskID, "", q)
 		})
 
-	registerTaskTool(s, "swarm_post", "Use revision with assignment_seq to redirect active work, assignment for new work, directed progress for live notes without resubmission, reply for questions.",
+	registerTaskTool(s, "swarm_post", "Use revision with assignment_seq to redirect active work, assignment for new work, directed progress for live notes, reply for questions. Progress cannot replace worker_submit.",
 		func(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
 			if req.Kind == "" {
 				req.Kind = protocol.PostProgress

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -176,6 +177,7 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 	fs.StringVar(&req.Brief, "brief", "", "Worker assignment brief (required)")
 	fs.StringVar(&req.ForegroundModel, "foreground-model", "", "Model for the synthesized self worker; current reads the active foreground turn")
 	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off (omit to inherit the task mode)")
+	fs.StringVar(&req.BranchName, "branch-name", "", "New local Git branch for this worker (auto isolates, off conflicts)")
 	fs.StringVar(&req.Verifier, "verifier", "", "Optional paired verifier worker name")
 
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
@@ -218,6 +220,9 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 		fmt.Fprintf(w, "Spawned worker %s (%s, role=%s, profile=%s, status=%s)\n",
 			resp.Worker.ID, resp.Worker.Name, resp.Worker.Role, resp.Worker.SelectionLabel(), resp.Worker.Status)
 		printWorkerWorkspace(w, "  ", resp.Worker)
+		if resp.Worker.BranchName != "" {
+			fmt.Fprintf(w, "  Branch: %s\n", resp.Worker.BranchName)
+		}
 		if resp.AssignmentPost != nil {
 			writeBoardPost(w, *resp.AssignmentPost)
 		}
@@ -230,6 +235,7 @@ var (
 		protocol.WorktreeIsolated: "isolated member worktree",
 	}
 	worktreeReasonLabels = map[protocol.WorktreeReason]string{
+		protocol.WorktreeReasonNamedBranch:     "named branch requires isolation",
 		protocol.WorktreeReasonModeOn:          "mode on enables isolation",
 		protocol.WorktreeReasonModeOff:         "mode off uses the shared directory",
 		protocol.WorktreeReasonAutoVerifier:    "verifier shares the task directory in inherited auto mode",
@@ -258,7 +264,7 @@ func printWorkerWorkspace(w io.Writer, indent string, worker protocol.Worker) {
 	}
 	if worker.WorktreeRequested != "" {
 		fmt.Fprintf(w, " · requested %s", worker.WorktreeRequested)
-	} else if worker.WorktreeMode != "" {
+	} else if worker.WorktreeMode != "" && worker.WorktreeReason != protocol.WorktreeReasonNamedBranch {
 		fmt.Fprintf(w, " · inherited %s", worker.WorktreeMode)
 	}
 	if reason := worktreeReasonLabels[worker.WorktreeReason]; reason != "" {
@@ -422,7 +428,7 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 		}
 		return nil
 	})
-	overview := fs.Bool("overview", false, "Show a compact overview even for a single task")
+	overview := fs.Bool("overview", false, "Show a compact overview of selected tasks or all open tasks with --workspace")
 	fs.Func("since-seqs", "JSON object mapping task IDs to board positions (use next from the last overview)", func(raw string) error {
 		return json.Unmarshal([]byte(raw), &batch.SinceSeqs)
 	})
@@ -444,8 +450,15 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 
 	cli := a.client()
 	if *overview || len(batch.TaskIDs) > 1 || batch.SinceSeqs != nil || batch.TimeoutSeconds != 0 {
-		if workspace != "" || statusStr != "" {
-			return a.failArg("an overview takes explicit tasks, not list filters")
+		if statusStr != "" {
+			return a.failArg("--status is a list filter only")
+		}
+		if workspace != "" {
+			path, err := filepath.Abs(workspace)
+			if err != nil {
+				return a.failArg("resolve workspace: %v", err)
+			}
+			batch.WorkspacePath = path
 		}
 		resp, err := cli.Overview(ctx, batch)
 		return a.result(resp, err, func(w io.Writer) { printOverview(w, resp) })
@@ -754,6 +767,17 @@ func shortSHA(sha string) string {
 }
 
 func printOverview(w io.Writer, overview *protocol.OverviewResponse) {
+	for _, r := range overview.Reservations {
+		fmt.Fprintf(w, "Checkout reserved by %s @%s (%s), assignment #%d", r.TaskID, r.WorkerName, r.WorkerStatus, r.AssignmentSeq)
+		if r.LatestSubmit == 0 {
+			fmt.Fprintln(w, ", no delivery")
+		} else {
+			fmt.Fprintf(w, ", delivery #%d (%s)\n", r.LatestSubmit, r.Status)
+		}
+	}
+	if len(overview.Tasks) == 0 && len(overview.Reservations) == 0 {
+		fmt.Fprintln(w, "No open tasks found.")
+	}
 	for _, t := range overview.Tasks {
 		fmt.Fprintf(w, "%s [%s, round %d, %s] %s\n", t.TaskID, t.Status, t.Round, t.Verification, t.Title)
 		for _, worker := range t.Workers {

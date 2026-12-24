@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -16,6 +17,22 @@ func (c *Coordinator) Overview(ctx context.Context, req protocol.OverviewRequest
 	ids, err := req.IDs()
 	if err != nil {
 		return protocol.OverviewResponse{}, err
+	}
+	if req.WorkspacePath != "" {
+		if !filepath.IsAbs(req.WorkspacePath) {
+			return protocol.OverviewResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path must be absolute")
+		}
+		root := filepath.Clean(req.WorkspacePath)
+		ids, err = c.store.OpenTaskIDs(ctx, root)
+		if err != nil {
+			return protocol.OverviewResponse{}, err
+		}
+		out, err := c.readOverview(ctx, ids, nil)
+		if err != nil {
+			return protocol.OverviewResponse{}, err
+		}
+		out.Reservations, err = c.store.CheckoutReservations(ctx, root)
+		return out, err
 	}
 	if req.TimeoutSeconds == 0 || len(ids) != len(req.SinceSeqs) {
 		return c.readOverview(ctx, ids, req.SinceSeqs)
@@ -66,7 +83,7 @@ func sameWorkerState(a, b protocol.OverviewWorker) bool {
 const overviewPageSize = 5
 
 func (c *Coordinator) readOverview(ctx context.Context, ids []string, since map[string]int64) (protocol.OverviewResponse, error) {
-	out := protocol.OverviewResponse{Next: make(map[string]int64, len(ids))}
+	out := protocol.OverviewResponse{Tasks: make([]protocol.TaskOverview, 0, len(ids)), Next: make(map[string]int64, len(ids))}
 	for _, id := range ids {
 		s, err := c.taskState(ctx, id)
 		if err != nil {

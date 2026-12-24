@@ -153,6 +153,15 @@ func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
 	return scanExisting(row, scanTask, "task", id)
 }
 
+func (s *Store) OpenTaskIDs(ctx context.Context, root string) ([]string, error) {
+	return queryRows(ctx, s.db, func(row scanner) (id string, err error) {
+		err = row.Scan(&id)
+		return
+	}, `SELECT t.id FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
+		WHERE ws.root_path=? AND t.status NOT IN ('completed','failed','cancelled')
+		ORDER BY t.created_at DESC`, root)
+}
+
 func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]protocol.Task, error) {
 	return listTasks(ctx, s.db, filter)
 }
@@ -640,28 +649,46 @@ func (s *Store) CheckSharedWriter(ctx context.Context, taskID, workspacePath str
 	return checkSharedWriter(ctx, s.db, taskID, workspacePath)
 }
 
+// Start with open tasks and use the worker and assignment indexes for each
+// round. CROSS JOIN keeps SQLite from scanning the full assignment history.
+// Submitted work stays reserved even when the author is no longer running.
+const checkoutReservations = `SELECT t.id,w.name,w.status,a.seq,a.latest_submit_seq,a.status
+	FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
+	CROSS JOIN workers w ON w.task_id=t.id AND w.round=t.round
+	CROSS JOIN assignments a ON a.task_id=t.id AND a.round=t.round AND a.worker_id=w.id
+	WHERE t.id!=? AND t.status NOT IN ('completed','failed','cancelled')
+	AND coalesce(nullif(w.worktree_path,''),ws.root_path)=?
+	AND a.type='implementation' AND a.status!='discard'
+	AND (w.status NOT IN ('failed','quota_exhausted','stopped') OR a.latest_submit_seq!=0)
+	ORDER BY a.latest_submit_seq!=0,a.seq`
+
+func scanReservation(row scanner) (r protocol.CheckoutReservation, err error) {
+	err = row.Scan(&r.TaskID, &r.WorkerName, &r.WorkerStatus, &r.AssignmentSeq, &r.LatestSubmit, &r.Status)
+	return
+}
+
+func (s *Store) CheckoutReservations(ctx context.Context, path string) ([]protocol.CheckoutReservation, error) {
+	return queryRows(ctx, s.db, scanReservation, checkoutReservations, "", path)
+}
+
 func checkSharedWriter(ctx context.Context, db rowQuerier, taskID, workspacePath string) error {
 	if workspacePath == "" {
 		return nil
 	}
-	// Keep submitted work reserved until its task closes or the delivery is
-	// discarded, even when the author no longer has a running session.
-	var otherTask, workerName string
-	err := db.QueryRowContext(ctx, `SELECT t.id,w.name
-		FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
-		JOIN workers w ON w.task_id=t.id AND w.round=t.round
-		WHERE t.id!=? AND t.status NOT IN ('completed','failed','cancelled')
-		AND coalesce(nullif(w.worktree_path,''),ws.root_path)=?
-		AND EXISTS (SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.round=t.round
-			AND a.worker_id=w.id AND a.type='implementation' AND a.status!='discard'
-			AND (w.status NOT IN ('failed','quota_exhausted','stopped') OR a.latest_submit_seq!=0)) LIMIT 1`, taskID, workspacePath).Scan(&otherTask, &workerName)
+	r, err := scanReservation(db.QueryRowContext(ctx, checkoutReservations+" LIMIT 1", taskID, workspacePath))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s. Finish that task or choose another working directory", otherTask, workerName)
+	delivery := "no delivery"
+	if r.LatestSubmit != 0 {
+		delivery = fmt.Sprintf("delivery #%d (%s)", r.LatestSubmit, r.Status)
+	}
+	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s (%s), assignment #%d, %s. Inspect swarm_status(task_id=%q) or swarx status --task %s before closing it. For separate Git work use worktree=on",
+		r.TaskID, r.WorkerName, r.WorkerStatus, r.AssignmentSeq, delivery, r.TaskID, r.TaskID).
+		WithDetails(map[string]any{"reservation": r, "worktree_path": workspacePath})
 }
 
 // A worker can become a writer after registration, or resume after another

@@ -194,6 +194,7 @@ const (
 type WorktreeReason string
 
 const (
+	WorktreeReasonNamedBranch     WorktreeReason = "named_branch"
 	WorktreeReasonModeOn          WorktreeReason = "mode_on"
 	WorktreeReasonModeOff         WorktreeReason = "mode_off"
 	WorktreeReasonAutoVerifier    WorktreeReason = "auto_verifier"

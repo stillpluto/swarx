@@ -15,7 +15,10 @@ func (m *Manager) CheckManaged(ctx context.Context, h Handle, round int) error {
 	if h.Shared || strings.TrimSpace(h.TaskID) == "" || strings.TrimSpace(h.WorkerName) == "" || round < 1 {
 		return protocol.NewError(protocol.ErrConflict, "missing isolated worktree identity")
 	}
-	if h.BranchName != branchName(h.TaskID, round, h.WorkerName) || h.TaskRootBranch == h.BranchName || h.TaskRootBranch == "" {
+	// Only explicitly named workers may deviate from the generated name.
+	// Both kinds must match the stored branch in HEAD and Git's registration.
+	if h.BranchName == "" || h.TaskRootBranch == h.BranchName || h.TaskRootBranch == "" ||
+		(!h.NamedBranch && h.BranchName != branchName(h.TaskID, round, h.WorkerName)) {
 		return protocol.NewError(protocol.ErrConflict, "missing or mismatched managed branch")
 	}
 	path, err := m.managedPath(h, round)

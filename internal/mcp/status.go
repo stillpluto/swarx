@@ -13,7 +13,7 @@ type statusArgs struct {
 }
 
 func (s *Server) status(ctx context.Context, args statusArgs) (any, error) {
-	if args.TaskIDs != nil || args.SinceSeqs != nil || args.TimeoutSeconds != 0 {
+	if args.WorkspacePath != "" || args.TaskIDs != nil || args.SinceSeqs != nil || args.TimeoutSeconds != 0 {
 		if args.TaskID != "" || args.Detail {
 			return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id and detail are for single-task status only")
 		}
@@ -21,7 +21,7 @@ func (s *Server) status(ctx context.Context, args statusArgs) (any, error) {
 	}
 	taskID := s.resolveMCPTaskID(args.TaskID)
 	if taskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide task_id or task_ids")
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "provide task_id, task_ids or workspace_path")
 	}
 	snapshot, err := s.backend.GetTask(ctx, taskID)
 	if err != nil || args.Detail {

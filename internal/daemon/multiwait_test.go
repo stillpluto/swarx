@@ -40,6 +40,15 @@ func TestOverviewFromLeadMCPDoesNotConsumeWait(t *testing.T) {
 		!strings.Contains(ready.Updates[0].Summary, "Passed repro") || len(ready.Updates[0].Summary) > 240 || ready.Updates[0].Post != nil {
 		t.Fatalf("expected a compact result without idle workers: %+v", ready)
 	}
+	closed := h.createTask(protocol.CreateTaskRequest{Title: "Cancelled"})
+	_, err = h.lead.CancelTask(ctx, closed.ID, protocol.CancelTaskRequest{Reason: "omit closed tasks"})
+	testutil.NoError(t, err)
+	h.createTask(protocol.CreateTaskRequest{Title: "Elsewhere", WorkspacePath: t.TempDir()})
+	var open protocol.OverviewResponse
+	callWorkerMCP(t, srv, "swarm_status", map[string]any{"workspace_path": h.repo}, &open)
+	if len(open.Tasks) != 2 || open.Next[a.ID] != report.Post.Seq || open.Next[b.ID] != overview.Next[b.ID] {
+		t.Fatalf("workspace overview did not isolate open tasks: %+v", open)
+	}
 	var incremental protocol.OverviewResponse
 	p, err := alice.PostMessage(ctx, a.ID, protocol.PostMessageRequest{Recipients: []string{protocol.MemberLead}, Body: "one new update"})
 	testutil.NoError(t, err)

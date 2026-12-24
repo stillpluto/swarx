@@ -671,8 +671,15 @@ func TestE2EBestOfThreePreservationAndExplicitMerge(t *testing.T) {
 			workers := make([]protocol.Worker, 3)
 			deliveries := make([]protocol.SubmitResponse, 3)
 			for i, workerName := range []string{"a", "b", "c"} {
-				spawned := lead.spawn(id, e2eAssignment{name: workerName, role: protocol.RoleFixer, brief: "Implement candidate " + workerName})
+				args := spawnArgs(id, e2eAssignment{name: workerName, role: protocol.RoleFixer, brief: "Implement candidate " + workerName})
+				if workerName == "b" {
+					args["branch_name"] = "pluto/feat/export"
+				}
+				spawned := callMCP[protocol.SpawnWorkerResponse](lead, "swarm_spawn", args)
 				worker := spawned.Worker
+				if workerName == "b" && (worker.BranchName != "pluto/feat/export" || fixtureGit(t, worker.WorktreePath, "branch", "--show-current") != worker.BranchName) {
+					t.Fatalf("wrong named branch: %+v", worker)
+				}
 				if worker.BaseSHA != base || worker.WorkspaceScope() != protocol.WorktreeIsolated {
 					t.Fatalf("candidate did not start from common isolated baseline: %+v", worker)
 				}
@@ -680,6 +687,12 @@ func TestE2EBestOfThreePreservationAndExplicitMerge(t *testing.T) {
 				member := rig.workerMCP(worker)
 				t.Cleanup(member.close)
 				testutil.NoError(t, os.WriteFile(filepath.Join(worker.WorktreePath, "candidate.txt"), []byte(workerName), 0o600))
+				if workerName == "b" && !mergeWinner {
+					// A different branch at the same SHA must still fail submission.
+					fixtureGit(t, worker.WorktreePath, "switch", "-c", "wrong-branch")
+					member.expectToolError("worker_submit", map[string]any{"summary": "wrong branch", "assignment_seq": spawned.AssignmentPost.Seq}, "sha_drift")
+					fixtureGit(t, worker.WorktreePath, "switch", worker.BranchName)
+				}
 				// Submission itself must not stage or commit an uncommitted candidate.
 				draft := member.submit("draft", spawned.AssignmentPost.Seq)
 				if draft.Delivery.VersionKind != protocol.VersionTree || fixtureGit(t, worker.WorktreePath, "show", draft.RefSHA+":candidate.txt") != workerName {

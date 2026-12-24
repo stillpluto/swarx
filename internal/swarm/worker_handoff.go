@@ -23,6 +23,7 @@ func writeWorkerContext(b *strings.Builder, t protocol.Task, w protocol.Worker, 
 		fmt.Fprintf(b, "- %s\n", rule)
 	}
 	b.WriteString(workerCommunicationRule + "\n")
+	b.WriteString("Never create or switch worktrees or branches. Ask lead about any conflict before editing. Progress cannot replace submission.\n")
 	if t.Isolated {
 		b.WriteString("Independent round. Keep findings private. Address ordinary messages only to lead.\n")
 	}

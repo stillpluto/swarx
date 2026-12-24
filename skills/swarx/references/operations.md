@@ -47,6 +47,8 @@ Use the same workspace for discovery and dispatch. Refresh explicitly requests f
 | `on` | Dedicated Git worktree and branch. In an isolated candidate comparison, every candidate starts from the same pinned base SHA. |
 | `off` | Share the directory within one task, e.g. a writer and its verifier. If another task holds it, continue that task or choose a different checkout. |
 
+Pass `branch_name` to `swarm_spawn` or `--branch-name pluto/feat/export` to `swarx spawn` for a new local branch. This selects isolation in auto mode. Override a shared task default with `worktree=on`. To continue an existing branch, resume its original member. Keep the registered branch and path even when two branches point to the same commit.
+
 Read-only review members can use the shared directory without a writer slot. A non-Git directory cannot be isolated into branches. Serialize its write assignments.
 
 `swarm_spawn` persists a numbered initial assignment. Use `initial_assignment=review` for independent investigations and `implementation` for edits. Register any paired verifier first and pass its name in `verifier` when spawning the writer. For a correction, send `swarm_post` with `{"task_id":"T","kind":"revision","assignment_seq":1,"body":"Check empty inputs too"}` or run `swarx post --task T --kind revision --assignment-seq 1 --body "Check empty inputs too"`. This steers the original assignee, who resubmits with the same `assignment_seq` and the latest revision post number as `revision_seq`. The old result remains in history and loses its verification and merge eligibility. Only create another assignment for an independent deliverable.
@@ -80,6 +82,8 @@ swarx merge --task ID --worker NAME --expected-sha SHA --target-branch main --us
 The equivalent MCP operation is `swarm_manage(action=merge, worker_id=..., expected_sha=..., target_branch=..., user_authorized=true)`. The user needs to authorize this exact operation before setting the flag. If authorization, versions or branch ancestry fail, retain the branch and worktree. Obtain authorization and re-verify any updated commit. Passing or discarding a delivery does not authorize deleting its worktree, pushing it, or rewriting history.
 
 ## Monitoring and recovery
+
+For a checkout conflict use `swarm_status(workspace_path="/absolute/project")` or `swarx status --overview --workspace .` to find open tasks registered at that root. Inspect the blocking task by ID for its assignment, worker and latest delivery. For missing work, ask the original member to submit from the assigned checkout. Review submitted work before closing a finished task. Use a separate checkout for unrelated work.
 
 For parallel work start with `swarm_status({"task_ids":["a","b"]})` or `swarx --json status --task a,b`. Each task shows active or blocked members, their activity age and outstanding numbers, the next action, and up to five recent actionable updates. An `earlier` flag means the initial view omitted older notices. Start at zero for a full replay of currently actionable notices in this round.
 
