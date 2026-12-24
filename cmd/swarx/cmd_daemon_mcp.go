@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/daemon"
@@ -13,8 +16,14 @@ import (
 	"github.com/stillpluto/swarx/internal/store"
 )
 
+var (
+	daemonTerminateFn = terminateDaemonPID
+	daemonAliveFn     = daemonPIDAlive
+)
+
 func init() {
 	DefaultDaemonRunner = func(ctx context.Context, cfg DaemonConfig) error {
+		inheritSystemProxy()
 		return daemon.Run(ctx, daemon.Config{
 			SocketPath: cfg.SocketPath,
 			DBPath:     cfg.DBPath,
@@ -25,7 +34,20 @@ func init() {
 	}
 }
 
+// DaemonRestartReport summarizes the outcome of `swarx daemon restart`.
+type DaemonRestartReport struct {
+	SocketPath      string `json:"socket_path"`
+	PreviousPID     int    `json:"previous_pid,omitempty"`
+	PreviousBuildID string `json:"previous_build_id,omitempty"`
+	PID             int    `json:"pid"`
+	BuildID         string `json:"build_id,omitempty"`
+	Restarted       bool   `json:"restarted"`
+}
+
 func (a *invocation) cmdDaemon(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "restart" {
+		return a.cmdDaemonRestart(ctx, args[1:])
+	}
 	cfg := DaemonConfig{
 		SocketPath: a.socketPath,
 		ConfigDir:  defaultConfigDir(),
@@ -62,6 +84,102 @@ func (a *invocation) cmdDaemon(ctx context.Context, args []string) int {
 		return a.fail(err)
 	}
 	return 0
+}
+
+func (a *invocation) cmdDaemonRestart(ctx context.Context, args []string) int {
+	var force bool
+	fs := a.newFlagSet("daemon restart")
+	fs.BoolVar(&force, "force", false, "Restart even when active tasks have running or starting workers")
+	if code, ok := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if fs.NArg() != 0 {
+		return a.failArg("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if os.Getenv(client.EnvWorkerToken) != "" {
+		return a.fail(protocol.NewError(protocol.ErrForbidden, "worker credentials cannot restart swarxd"))
+	}
+
+	probe := a.openClient(a.globalOpts, func(opts *client.Options) {
+		opts.DisableAutoStart = true
+	})
+
+	report := DaemonRestartReport{SocketPath: probe.SocketPath()}
+	if health, err := probe.Health(ctx); err == nil && health != nil {
+		report.PreviousPID = health.PID
+		report.PreviousBuildID = health.BuildID
+		if !force {
+			if busy, err := activeBusyWorkers(ctx, probe); err != nil {
+				return a.fail(err)
+			} else if len(busy) > 0 {
+				return a.fail(protocol.Errorf(protocol.ErrConflict,
+					"refusing restart while workers are active (%s); wait for them to finish or re-run with --force",
+					strings.Join(busy, ", ")))
+			}
+		}
+		if err := daemonTerminateFn(health.PID); err != nil {
+			return a.fail(protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("stop swarxd pid %d", health.PID), err))
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if !daemonAliveFn(health.PID) {
+				if _, herr := probe.Health(ctx); herr != nil {
+					break
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return a.fail(ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if daemonAliveFn(health.PID) {
+			return a.fail(protocol.Errorf(protocol.ErrTimeout, "swarxd pid %d did not exit within 5s", health.PID))
+		}
+	}
+
+	starter := a.openClient(a.globalOpts, func(opts *client.Options) {
+		opts.DisableAutoStart = false
+	})
+	if err := starter.EnsureDaemon(ctx); err != nil {
+		return a.fail(err)
+	}
+	fresh, err := starter.Health(ctx)
+	if err != nil {
+		return a.fail(err)
+	}
+	report.PID = fresh.PID
+	report.BuildID = fresh.BuildID
+	report.Restarted = true
+
+	return a.succeed(report, func(w io.Writer) {
+		if report.PreviousPID > 0 {
+			fmt.Fprintf(w, "Restarted swarxd: pid %d (build %s) -> pid %d (build %s)\n",
+				report.PreviousPID, report.PreviousBuildID, report.PID, report.BuildID)
+		} else {
+			fmt.Fprintf(w, "Started swarxd: pid %d (build %s)\n", report.PID, report.BuildID)
+		}
+	})
+}
+
+func activeBusyWorkers(ctx context.Context, cli *client.Client) ([]string, error) {
+	list, err := cli.ListTasks(ctx, client.ListTasksFilter{Status: protocol.TaskActive})
+	if err != nil {
+		return nil, err
+	}
+	var busy []string
+	for _, t := range list.Tasks {
+		snap, err := cli.GetTask(ctx, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range snap.Workers {
+			if w.Status.Active() {
+				busy = append(busy, fmt.Sprintf("%s/@%s (%s)", t.ID, w.Name, w.Status))
+			}
+		}
+	}
+	return busy, nil
 }
 
 func (a *invocation) cmdMCP(ctx context.Context, args []string) int {

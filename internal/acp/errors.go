@@ -87,6 +87,16 @@ var upstreamTransientIndicators = []string{
 	"status 504",
 }
 
+var regionIndicators = []string{
+	"regionerror",
+	"not available in your country",
+	"not supported in your country",
+	"unsupported region",
+	"region_not_supported",
+}
+
+var http429Pattern = regexp.MustCompile(`\b429\b`)
+
 var safeErrorHintPattern = regexp.MustCompile(`(?i)\b(50[0234]|40[0134]|429|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|AbortError|TimeoutError|APIError|APIConnectionError|ContextLengthExceeded|InvalidRequestError|RateLimitError|OverloadedError)\b`)
 
 // Antigravity can return an ordinary end_turn with only its quota banner,
@@ -181,6 +191,8 @@ func ClassifyError(driver string, err error, stderr string) *protocol.Error {
 			details["error_hint"] = hint
 		}
 		switch {
+		case matchesAny(combined, regionIndicators):
+			return wrap(protocol.ErrForbidden, fmt.Sprintf("driver %q model unavailable in current region (check proxy settings)%s", driver, message), false)
 		case reqErr.Code == 429 || reqErr.Code == -32029 || matchesQuota(combined):
 			return wrap(protocol.ErrQuotaExhausted, fmt.Sprintf("driver %q quota exhausted%s", driver, message), true)
 		case reqErr.Code == -32000 || matchesAny(combined, authFailureIndicators): // ACP auth_required
@@ -204,6 +216,8 @@ func ClassifyError(driver string, err error, stderr string) *protocol.Error {
 		details["error_hint"] = hint
 	}
 	switch {
+	case matchesAny(combined, regionIndicators):
+		return wrap(protocol.ErrForbidden, fmt.Sprintf("driver %q model unavailable in current region (check proxy settings)", driver), false)
 	case matchesQuota(combined):
 		return wrap(protocol.ErrQuotaExhausted, fmt.Sprintf("driver %q quota exhausted", driver), true)
 	case matchesAny(combined, contextOverflowIndicators):
@@ -232,7 +246,7 @@ func IsQuotaExhausted(err error) bool {
 }
 
 func matchesQuota(lower string) bool {
-	return matchesAny(lower, quotaIndicators)
+	return matchesAny(lower, quotaIndicators) || http429Pattern.MatchString(lower)
 }
 
 func matchesAny(lower string, indicators []string) bool {

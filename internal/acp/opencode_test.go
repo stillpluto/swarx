@@ -267,6 +267,8 @@ func TestOpenCodeFailureKeepsCategoryWithoutDriverOutput(t *testing.T) {
 		wantText  string
 	}{
 		{"quota", "rate limit " + marker, protocol.ErrQuotaExhausted, true, "quota exhausted"},
+		{"quota_429", "HTTP error 429 " + marker, protocol.ErrQuotaExhausted, true, "quota exhausted"},
+		{"region", "AI.Error.Authentication: RegionError: This model is not available in your country " + marker, protocol.ErrForbidden, false, "unavailable in current region"},
 		{"context", "context_length_exceeded " + marker, protocol.ErrDriverUnavailable, false, "context window exceeded"},
 		{"model", "model_not_found " + marker, protocol.ErrInvalidArgument, false, "model unavailable"},
 		{"auth", "401 unauthorized " + marker, protocol.ErrUnauthorized, false, "authentication required"},

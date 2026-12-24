@@ -130,7 +130,7 @@ var commands = []struct {
 	run               func(*invocation, context.Context, []string) int
 }{
 	{"team", "Start a two-person review or fix team and follow its work", (*invocation).cmdTeam},
-	{"daemon", "Run the swarxd local daemon", (*invocation).cmdDaemon},
+	{"daemon", "Run or safely restart the swarxd local daemon (restart)", (*invocation).cmdDaemon},
 	{"mcp", "Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)", (*invocation).cmdMCP},
 	{"models", "List authorized runtime model choices", (*invocation).cmdProfilesList},
 	{"profiles", "Manage member profiles (list | set | allow | validate)", (*invocation).cmdProfiles},
