@@ -159,6 +159,58 @@ func TestSharedSubmissionWarnsOnCleanAssignedCheckout(t *testing.T) {
 	}
 }
 
+func TestCombinedReviewCannotBeReplacedByIndividualVerdicts(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.initGit()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Combined checks", WorktreeMode: protocol.WorktreeOff}).ID
+	check, verifier, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "check", Role: protocol.RoleVerifier})
+	writer, author, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer", Verifier: check.Worker.Name})
+	h.waitAllIdle(id)
+	h.writeFile("features.txt", "both changes")
+	a, err := author.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: writer.AssignmentPost.Seq, Summary: "first"})
+	testutil.NoError(t, err)
+	extra, err := h.lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment,
+		AssignmentType: protocol.AssignmentImplementation, Recipients: []string{writer.Worker.ID}, Body: "second"})
+	testutil.NoError(t, err)
+	h.waitIdle(id, writer.Worker.Name, extra.Post.Seq)
+	b, err := author.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: extra.Post.Seq, Summary: "second"})
+	testutil.NoError(t, err)
+	if a.RefSHA == "" || a.RefSHA != b.RefSHA || a.Post.Seq == b.Post.Seq || b.Delivery.VerifierID != check.Worker.ID {
+		t.Fatal("expected two paired submissions on one tree")
+	}
+	seqs := []int64{a.Post.Seq, b.Post.Seq}
+	review, err := h.lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview,
+		Recipients: []string{check.Worker.ID}, Body: "Test both together", CoveredSubmits: seqs})
+	testutil.NoError(t, err)
+	h.waitAllIdle(id)
+	number := fmt.Sprintf("#%d", review.Post.Seq)
+	if _, err := h.lead.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: a.Post.Seq,
+		Result: protocol.VerdictDiscard, Summary: "skip one"}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Errorf("partial discard broke up review %s: %v", number, err)
+	}
+	for _, seq := range seqs {
+		_, err = verifier.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: seq, Result: protocol.VerdictPass, Summary: "single"})
+		if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), number) {
+			t.Errorf("single verdict on #%d should point to review %s, got %v", seq, number, err)
+		}
+	}
+	snap, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if snap.ReadyToComplete || snap.Verification != "pending" || !strings.Contains(snap.NextAction, number) {
+		t.Errorf("missing review %s: ready=%t verification=%s next=%q", number, snap.ReadyToComplete, snap.Verification, snap.NextAction)
+	}
+	if _, err = h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), number) {
+		t.Fatalf("completion without review %s: %v", number, err)
+	}
+	_, err = verifier.Verdict(ctx, id, protocol.VerdictRequest{ReviewAssignmentSeq: review.Post.Seq,
+		DeliverySeqs: seqs, Result: protocol.VerdictPass, Summary: "integration passed"})
+	testutil.NoError(t, err)
+	h.waitAllIdle(id)
+	_, err = h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+}
+
 func TestCombinedReviewBindsTreeAndExactDeliveries(t *testing.T) {
 	ctx := t.Context()
 	h := newHarness(t, nil)

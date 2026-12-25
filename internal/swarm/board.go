@@ -150,6 +150,9 @@ func (c *Coordinator) assign(ctx context.Context, t protocol.Task, ws protocol.W
 		p.RefSHA = a.VersionRef
 		p.Metadata["covered_submits"] = seqs
 		p.Metadata["version_kind"] = a.VersionKind
+		// A new review can revoke a previously verified branch's merge eligibility.
+		c.mergeMu.Lock()
+		defer c.mergeMu.Unlock()
 	}
 	created, _, err := c.store.AppendAssignment(ctx, p, a)
 	return created, err

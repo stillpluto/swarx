@@ -53,6 +53,7 @@ type Coordinator struct {
 	checkoutMu          sync.RWMutex // exclude explicit removal during task lifecycle changes
 	spawnMu             sync.Mutex   // serialize workspace selection through worker registration
 	mergeMu             sync.Mutex   // serialize fast-forwards with delivery changes
+	roundChanges        sync.Map     // task ID -> operation controlling the round
 	contextMu           sync.Mutex   // serialize evidence mutations, independently of normal task operations
 	mu                  sync.Mutex
 	closed              bool
@@ -428,6 +429,12 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	task.ReworkLimit = cmp.Or(req.ReworkLimit, existing.ReworkLimit)
 	if reusing {
 		task.UpdatedAt = time.Now().UTC()
+		if req.Reopen {
+			if err := c.beginRoundChange(reuseID, "reopen"); err != nil {
+				return protocol.CreateTaskResponse{}, err
+			}
+			defer c.roundChanges.Delete(reuseID)
+		}
 		task, err = c.store.UpdateTaskOnReuse(ctx, task, req.Reopen)
 	} else {
 		task.LeadCompletion = true
@@ -473,6 +480,10 @@ func (c *Coordinator) RenameTask(ctx context.Context, taskID, title string) (pro
 func (c *Coordinator) ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (protocol.TaskSnapshot, error) {
 	c.checkoutMu.RLock()
 	defer c.checkoutMu.RUnlock()
+	if err := c.beginRoundChange(taskID, "reopen"); err != nil {
+		return protocol.TaskSnapshot{}, err
+	}
+	defer c.roundChanges.Delete(taskID)
 	updated, err := c.store.ReopenTask(ctx, taskID, req)
 	if err != nil {
 		return protocol.TaskSnapshot{}, err

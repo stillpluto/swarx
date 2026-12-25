@@ -386,35 +386,79 @@ func (m *Manager) Anchor(ctx context.Context, handle Handle) (Anchor, error) {
 		}
 	}
 
-	diff, err := m.Diff(ctx, handle)
-	if err != nil {
-		return Anchor{}, err
-	}
-	hasChanges := headRef != handle.BaseSHA
+	baseRef := handle.BaseSHA
 	if versionKind == protocol.VersionTree {
-		base := "HEAD"
-		if !handle.Shared {
-			base = handle.BaseSHA
+		if handle.Shared {
+			baseRef = "HEAD"
 		}
-		baseTree, err := revParse(ctx, handle.Path, base+"^{tree}")
+		baseRef, err = revParse(ctx, handle.Path, baseRef+"^{tree}")
 		if err != nil {
 			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read current commit tree", err)
 		}
-		hasChanges = headRef != baseTree
-		if !handle.Shared && !hasChanges {
+		if !handle.Shared && headRef == baseRef {
 			return Anchor{}, protocol.NewError(protocol.ErrConflict, "isolated draft matches the original baseline")
 		}
 	}
-	return Anchor{
-		VersionKind:  versionKind,
-		BranchName:   handle.BranchName,
-		BaseSHA:      handle.BaseSHA,
-		HeadSHA:      headRef,
-		HasChanges:   hasChanges,
-		ChangedFiles: diff.ChangedFiles,
-		Stat:         diff.Stat,
-		PatchSummary: truncateSummary(diff.Patch, 4096),
-	}, nil
+	a := Anchor{
+		VersionKind: versionKind,
+		BranchName:  handle.BranchName,
+		BaseSHA:     handle.BaseSHA,
+		HeadSHA:     headRef,
+		HasChanges:  headRef != baseRef,
+	}
+	if !a.HasChanges {
+		return a, nil
+	}
+	// The captured tree already includes untracked files. Diff the immutable
+	// objects so the file list, stat and preview all describe the same version.
+	names, err := runGit(ctx, handle.Path, "diff", "--no-renames", "--name-only", "-z", baseRef, headRef, "--")
+	if err != nil {
+		return Anchor{}, protocol.WrapError(protocol.ErrInternal, "list snapshot changes", err)
+	}
+	a.ChangedFiles = splitPaths(names)
+	stat, err := runGit(ctx, handle.Path, "diff", "--no-renames", "--stat", baseRef, headRef, "--")
+	if err != nil {
+		return Anchor{}, protocol.WrapError(protocol.ErrInternal, "compute snapshot stat", err)
+	}
+	a.Stat = strings.TrimSpace(stat)
+	a.PatchSummary, err = snapshotPatchSummary(ctx, handle.Path, baseRef, headRef)
+	if err != nil {
+		return Anchor{}, protocol.WrapError(protocol.ErrInternal, "summarize snapshot patch", err)
+	}
+	return a, nil
+}
+
+// Read one extra byte to distinguish an exact fit from a truncated patch.
+// Only an explicit Diff request needs the entire patch.
+func snapshotPatchSummary(ctx context.Context, dir, base, head string) (string, error) {
+	const budget = 4096
+	child, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := gitCommand(child, dir, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", base, head, "--")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	prefix, err := io.ReadAll(io.LimitReader(out, budget+1))
+	if err != nil || len(prefix) > budget {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		return "", err
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if waitErr != nil && len(prefix) <= budget {
+		return "", fmt.Errorf("git diff: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	}
+	return truncateSummary(string(prefix), budget), nil
 }
 
 // isolatedHead checks the checkout identity for both draft and commit deliveries.
@@ -581,6 +625,14 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 	beforeHead, err := m.MainHeadSHA(ctx)
 	if err != nil {
 		return MergeResult{}, err
+	}
+	// A daemon can exit after Git succeeds but before a previous pause is
+	// cleared. An authorized retry at the exact target can finish that write.
+	if beforeHead == expectedSHA {
+		return MergeResult{
+			Merged: true, BranchName: h.BranchName, MergedSHA: beforeHead,
+			Message: fmt.Sprintf("target %q is already at verified commit %s", target, shortSHA(beforeHead)),
+		}, nil
 	}
 
 	// 4. Fast-forward merge using the verified immutable commit SHA.
@@ -959,10 +1011,14 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return runGitCommand(gitCommand(ctx, dir, args...))
+}
+
+func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
-	return runGitCommand(cmd)
+	return cmd
 }
 
 func runGitCommand(cmd *exec.Cmd) ([]byte, error) {

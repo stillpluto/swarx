@@ -248,6 +248,35 @@ func currentDelivery(ctx context.Context, conn *sql.Conn, task string, round int
 	return d, nil
 }
 
+// CheckPendingReviews also applies to previously passed deliveries when the
+// lead requests a new check before merging.
+func (s *Store) CheckPendingReviews(ctx context.Context, task string, round int, seqs []int64) error {
+	return checkReviewOverlap(ctx, s.db, task, round, seqs, false)
+}
+
+// A new dispatch can race an individual verdict. Check the current groups
+// inside the verdict transaction. A rejected candidate can still be discarded
+// in full, but a partial discard must not release the remaining checks.
+func checkReviewOverlap(ctx context.Context, db rowQuerier, task string, round int, seqs []int64, discard bool) error {
+	reviews, err := queryRows(ctx, db, scanAssignment, assignmentSelect+
+		" WHERE task_id=? AND round=? AND type='review' AND status='pending' AND json_array_length(covered_submits_json)>0 ORDER BY seq", task, round)
+	if err != nil {
+		return err
+	}
+	for _, a := range reviews {
+		matched := 0
+		for _, seq := range a.CoveredSubmits {
+			if slices.Contains(seqs, seq) {
+				matched++
+			}
+		}
+		if matched > 0 && (!discard || matched != len(a.CoveredSubmits)) {
+			return protocol.Errorf(protocol.ErrConflict, "combined review #%d is pending. Use the review assignment and its complete delivery group", a.Seq)
+		}
+	}
+	return nil
+}
+
 // AppendVerdict consumes the exact deliveries inspected by the caller.
 // The review assignment, delivery rows, author counters and notification are
 // committed together. Replaying an old decision cannot change a newer one.
@@ -287,6 +316,8 @@ func (s *Store) AppendVerdict(ctx context.Context, post protocol.BoardPost, expe
 				!slices.Equal(review.CoveredSubmits, seqs) || review.VersionRef != post.RefSHA {
 				return protocol.NewError(protocol.ErrConflict, "the combined review has been replaced")
 			}
+		} else if err := checkReviewOverlap(ctx, conn, post.TaskID, round, seqs, result == protocol.VerdictDiscard); err != nil {
+			return err
 		}
 		inserted, err = insertBoardPostTx(ctx, conn, post)
 		if err != nil {
@@ -297,9 +328,10 @@ func (s *Store) AppendVerdict(ctx context.Context, post protocol.BoardPost, expe
 			if _, err := conn.ExecContext(ctx, "UPDATE assignments SET status='pass',updated_at=? WHERE task_id=? AND seq=?", now, post.TaskID, reviewSeq); err != nil {
 				return err
 			}
-		}
-		if err := supersedeReviews(ctx, conn, post.TaskID, round, seqs, now); err != nil {
-			return err
+		} else if result == protocol.VerdictDiscard {
+			if err := supersedeReviews(ctx, conn, post.TaskID, round, seqs, now); err != nil {
+				return err
+			}
 		}
 		// A paired verifier completes its initial standing instruction by
 		// issuing a verdict. It need not file a second report about the check.

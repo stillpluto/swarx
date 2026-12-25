@@ -112,7 +112,11 @@ func remainingWork(task protocol.Task, workers []protocol.Worker, assignments []
 		if w := roster.byID[a.WorkerID]; w != nil && w.Status == protocol.WorkerIdle && idleWithoutDelivery[a.Seq] {
 			return fmt.Sprintf("Ask @%s for the missing delivery on assignment #%d, or clarify the assignment.", a.WorkerName, a.Seq)
 		}
-		waiting = cmp.Or(waiting, fmt.Sprintf("Wait for @%s to finish assignment #%d.", a.WorkerName, a.Seq))
+		if len(a.CoveredSubmits) > 0 {
+			waiting = fmt.Sprintf("Wait for @%s to finish combined review #%d.", a.WorkerName, a.Seq)
+		} else {
+			waiting = cmp.Or(waiting, fmt.Sprintf("Wait for @%s to finish assignment #%d.", a.WorkerName, a.Seq))
+		}
 	}
 	if waiting != "" {
 		return waiting
@@ -146,7 +150,7 @@ func verifiedCheckouts(t protocol.Task, deliveries []protocol.Delivery) (map[str
 		last := latest[d.BranchName]
 		if last == nil {
 			latest[d.BranchName] = d
-		} else if last.VerifiedRef != d.VerifiedRef {
+		} else if last.VersionKind != d.VersionKind || last.VerifiedRef != d.VerifiedRef {
 			return nil, recheckAdvice(t, deliveries, d, last)
 		}
 	}
@@ -170,9 +174,22 @@ func recheckAdvice(t protocol.Task, deliveries []protocol.Delivery, old, last *p
 	return fmt.Sprintf("Delivery #%d from @%s and #%d were verified on different versions. Assign a combined review with covered_submits=[%s].", old.Seq, old.AuthorName, last.Seq, strings.Join(seqs, ","))
 }
 
+// Git runs outside SQLite. Keep this task's round and disposition stable
+// from the initial merge checks until the Git result has been recorded.
+func (c *Coordinator) beginRoundChange(id, operation string) error {
+	if active, busy := c.roundChanges.LoadOrStore(id, operation); busy {
+		return protocol.Errorf(protocol.ErrConflict, "task %s has a %s in progress", id, active)
+	}
+	return nil
+}
+
 func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
 	c.checkoutMu.RLock()
 	defer c.checkoutMu.RUnlock()
+	if err := c.beginRoundChange(id, "completion"); err != nil {
+		return protocol.Task{}, err
+	}
+	defer c.roundChanges.Delete(id)
 	t, ws, err := c.loadTaskWorkspace(ctx, id)
 	if err != nil || t.Status == protocol.TaskCompleted {
 		return t, err
@@ -230,6 +247,10 @@ func deliveryHandle(d protocol.Delivery) WorktreeHandle {
 func (c *Coordinator) CancelTask(ctx context.Context, id string, req protocol.CancelTaskRequest) (protocol.Task, error) {
 	c.checkoutMu.RLock()
 	defer c.checkoutMu.RUnlock()
+	if err := c.beginRoundChange(id, "cancellation"); err != nil {
+		return protocol.Task{}, err
+	}
+	defer c.roundChanges.Delete(id)
 	post, workers, err := c.store.CancelTask(ctx, id, req.Reason)
 	if err != nil {
 		return protocol.Task{}, err
@@ -265,6 +286,10 @@ func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.M
 	}
 	c.mergeMu.Lock()
 	defer c.mergeMu.Unlock()
+	if err := c.beginRoundChange(id, "merge"); err != nil {
+		return out, err
+	}
+	defer c.roundChanges.Delete(id)
 	t, ws, err := c.loadTaskWorkspace(ctx, id)
 	if err != nil {
 		return out, err
@@ -282,6 +307,9 @@ func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.M
 	if req.ExpectedSHA != w.VerifiedSHA || req.ExpectedSHA != w.HeadSHA {
 		return out, protocol.NewError(protocol.ErrSHADrift, "expected_sha must match the latest verified submission")
 	}
+	if err := c.checkMergeDelivery(ctx, t, w); err != nil {
+		return out, err
+	}
 	res, err := c.worktree.Merge(ctx, ws.RootPath, WorktreeMergeOptions{Handle: worktreeHandleFromWorker(w, ws.RootPath), ExpectedSHA: req.ExpectedSHA, TargetBranch: req.TargetBranch})
 	if err != nil {
 		return out, err
@@ -290,7 +318,7 @@ func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.M
 	if res.Conflict != nil {
 		out.WaitingReason = res.Conflict.Reason
 	}
-	post, err := c.store.RecordMergeResult(ctx, w, res.Conflict)
+	post, err := c.store.RecordMergeResult(context.WithoutCancel(ctx), w, res.Conflict)
 	if err != nil {
 		return out, err
 	}
@@ -302,6 +330,29 @@ func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.M
 	updated, err := c.publishTaskUpdated(ctx, id)
 	out.TaskStatus = updated.Status
 	return out, err
+}
+
+// Other candidates may still be under review. Validate only the checkout
+// named by the request, using the same version rule as status and completion.
+func (c *Coordinator) checkMergeDelivery(ctx context.Context, t protocol.Task, w protocol.Worker) error {
+	deliveries, err := c.store.ListDeliveries(ctx, t.ID, t.Round)
+	if err != nil {
+		return err
+	}
+	branch := slices.DeleteFunc(deliveries, func(d protocol.Delivery) bool { return d.BranchName != w.BranchName })
+	targets, reason := verifiedCheckouts(t, branch)
+	if reason != "" {
+		return protocol.NewError(protocol.ErrSHADrift, reason)
+	}
+	d := targets[w.BranchName]
+	if d == nil || d.AuthorID != w.ID || d.VersionKind != protocol.VersionCommit || d.VerifiedRef != w.VerifiedSHA {
+		return protocol.NewError(protocol.ErrSHADrift, "merge requires a verified commit on this branch")
+	}
+	seqs := make([]int64, len(branch))
+	for i, d := range branch {
+		seqs[i] = d.Seq
+	}
+	return c.store.CheckPendingReviews(ctx, t.ID, t.Round, seqs)
 }
 
 // In a blind round only an independent worktree or an explicitly assigned

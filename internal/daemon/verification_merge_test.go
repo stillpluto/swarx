@@ -1,18 +1,125 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stillpluto/swarx/internal/client"
 	"github.com/stillpluto/swarx/internal/protocol"
 	"github.com/stillpluto/swarx/internal/store"
+	"github.com/stillpluto/swarx/internal/swarm"
 	"github.com/stillpluto/swarx/internal/testutil"
 	"github.com/stillpluto/swarx/internal/worktree"
 )
+
+// Pause after real Git returns, before the coordinator persists the result.
+type observedMerge struct {
+	swarm.WorktreeManager
+	calls    atomic.Int32
+	returned chan struct{}
+	resume   chan struct{}
+}
+
+func (m *observedMerge) configure(cfg *Config) {
+	m.WorktreeManager = NewWorktreeManager(worktree.WithStateDir(cfg.StateDir))
+	cfg.Worktree = m
+}
+
+func (m *observedMerge) Merge(ctx context.Context, root string, opts swarm.WorktreeMergeOptions) (swarm.WorktreeMergeResult, error) {
+	m.calls.Add(1)
+	result, err := m.WorktreeManager.Merge(ctx, root, opts)
+	if m.returned != nil {
+		close(m.returned)
+		select {
+		case <-m.resume:
+		case <-ctx.Done():
+			return result, ctx.Err()
+		}
+	}
+	return result, err
+}
+
+func TestCancelAndMergeOrder(t *testing.T) {
+	for _, order := range []string{"cancel-first", "merge-first", "paused-merge"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			m := &observedMerge{}
+			if order != "cancel-first" {
+				m.returned, m.resume = make(chan struct{}), make(chan struct{})
+			}
+			h := newHarness(t, m.configure)
+			h.initGit()
+			id := h.createTask(protocol.CreateTaskRequest{Title: "Coordinate merge", WorktreeMode: protocol.WorktreeOn}).ID
+			writer, author, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer"})
+			h.waitAllIdle(id)
+			wt := writer.Worker.WorktreePath
+			h.writeFile(filepath.Join(wt, "result.txt"), "verified")
+			runGitInDir(t, wt, "add", "result.txt")
+			runGitInDir(t, wt, "commit", "-m", "verified")
+			sha := runGitInDir(t, wt, "rev-parse", "HEAD")
+			d, err := author.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: writer.AssignmentPost.Seq, Summary: "done"})
+			testutil.NoError(t, err)
+			_, err = h.lead.Verdict(ctx, id, protocol.VerdictRequest{DeliverySeq: d.Post.Seq, Result: protocol.VerdictPass, Summary: "checked"})
+			testutil.NoError(t, err)
+			req := protocol.MergeRequest{WorkerID: writer.Worker.ID, ExpectedSHA: sha, TargetBranch: "main", UserAuthorized: true}
+			stop := protocol.CancelTaskRequest{Reason: "user cancelled"}
+			wantStatus, wantSHA, wantCalls := protocol.TaskCancelled, writer.Worker.BaseSHA, int32(0)
+			wantPauses := 0
+			if order == "cancel-first" {
+				_, err = h.lead.CancelTask(ctx, id, stop)
+				testutil.NoError(t, err)
+				if _, err := h.lead.Merge(ctx, id, req); !protocol.IsCode(err, protocol.ErrConflict) {
+					t.Fatalf("merge after cancellation: %v", err)
+				}
+			} else {
+				other := h.createTask(protocol.CreateTaskRequest{Title: "Unrelated task"})
+				wantCalls = 1
+				wantStatus, wantSHA = protocol.TaskActive, sha
+				if order == "paused-merge" {
+					h.writeFile("dirty.txt", "local work")
+					wantStatus, wantSHA, wantPauses = protocol.TaskWaitingMerge, writer.Worker.BaseSHA, 1
+				}
+				done := make(chan error, 1)
+				go func() {
+					r, err := h.lead.Merge(ctx, id, req)
+					if err == nil && (r.Merged != (wantSHA == sha) || r.TaskStatus != wantStatus) {
+						err = fmt.Errorf("unexpected merge result: %+v", r)
+					}
+					done <- err
+				}()
+				select {
+				case <-m.returned:
+				case err := <-done:
+					t.Fatalf("merge returned before reaching Git: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				_, otherErr := h.lead.CancelTask(ctx, other.ID, stop)
+				_, err = h.lead.CancelTask(ctx, id, stop)
+				close(m.resume)
+				testutil.NoError(t, otherErr, "unrelated cancellation was blocked")
+				if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "merge") {
+					t.Errorf("cancel during merge: %v", err)
+				}
+				testutil.NoError(t, <-done)
+			}
+			h.restart(nil)
+			s, err := h.lead.GetTask(ctx, id)
+			testutil.NoError(t, err)
+			head := runGitInDir(t, h.repo, "rev-parse", "main")
+			if m.calls.Load() != wantCalls || head != wantSHA || s.Task.Status != wantStatus || len(s.WaitingMerge) != wantPauses {
+				t.Fatalf("after restart: calls=%d main=%s status=%s pauses=%d", m.calls.Load(), head, s.Task.Status, len(s.WaitingMerge))
+			}
+		})
+	}
+}
 
 func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
 	for _, kind := range []protocol.VersionKind{protocol.VersionCommit, protocol.VersionTree} {
@@ -22,7 +129,8 @@ func TestCombinedReviewRevalidatesOneIsolatedBranch(t *testing.T) {
 
 func checkIsolatedReview(t *testing.T, kind protocol.VersionKind) {
 	ctx := t.Context()
-	h := newHarness(t, nil)
+	m := &observedMerge{}
+	h := newHarness(t, m.configure)
 	h.initGit()
 	id := h.createTask(protocol.CreateTaskRequest{Title: "Recheck sequential branch deliveries", WorktreeMode: protocol.WorktreeOn}).ID
 	writer, author, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer", Brief: "First change"})
@@ -70,6 +178,12 @@ func checkIsolatedReview(t *testing.T, kind protocol.VersionKind) {
 	}
 	if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("completion ignored an earlier verified commit: %v", err)
+	}
+	merge := protocol.MergeRequest{WorkerID: writer.Worker.ID, ExpectedSHA: v2, TargetBranch: "main", UserAuthorized: true}
+	if kind == protocol.VersionCommit {
+		if _, err := h.lead.Merge(ctx, id, merge); !protocol.IsCode(err, protocol.ErrSHADrift) || !strings.Contains(err.Error(), oldNumber) || m.calls.Load() != 0 {
+			t.Fatalf("mixed revisions reached merge: calls=%d mainAtV2=%t err=%v", m.calls.Load(), runGitInDir(t, h.repo, "rev-parse", "main") == v2, err)
+		}
 	}
 
 	// Discarding just the earlier verdict would hide the mixed versions
@@ -130,10 +244,29 @@ func checkIsolatedReview(t *testing.T, kind protocol.VersionKind) {
 	if len(wantRefs) != 0 || !strings.Contains(snap.NextAction, "complete the task") {
 		t.Fatalf("missing revalidated deliveries or completion guidance: missing=%v next_action=%q", wantRefs, snap.NextAction)
 	}
+	if kind == protocol.VersionCommit {
+		recheck, err := h.lead.PostMessage(ctx, id, request)
+		testutil.NoError(t, err)
+		if _, err := h.lead.Merge(ctx, id, merge); !protocol.IsCode(err, protocol.ErrConflict) || m.calls.Load() != 0 {
+			t.Fatalf("merge during recheck: calls=%d err=%v", m.calls.Load(), err)
+		}
+		verdict.ReviewAssignmentSeq = recheck.Post.Seq
+		_, err = verifier.Verdict(ctx, id, verdict)
+		testutil.NoError(t, err)
+		h.waitAllIdle(id)
+	}
 	done, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
 	testutil.NoError(t, err)
 	if done.Status != protocol.TaskCompleted {
 		t.Fatalf("task not completed: %s", done.Status)
+	}
+	if kind == protocol.VersionCommit {
+		testutil.NoError(t, os.Remove(filepath.Join(h.repo, "shared.txt")))
+		result, err := h.lead.Merge(ctx, id, merge)
+		testutil.NoError(t, err)
+		if !result.Merged || m.calls.Load() != 1 || runGitInDir(t, h.repo, "rev-parse", "main") != v2 {
+			t.Fatalf("rechecked commit was not merged: %+v", result)
+		}
 	}
 }
 
@@ -160,6 +293,11 @@ func TestFreshDatabaseLeavesOriginalUntouched(t *testing.T) {
 }
 
 func TestMergeRequiresExplicitTargetAndLiveVerifiedVersion(t *testing.T) {
+	t.Run("retry after pause", func(t *testing.T) { checkMergeRetry(t, false) })
+	t.Run("interrupted after fast-forward", func(t *testing.T) { checkMergeRetry(t, true) })
+}
+
+func checkMergeRetry(t *testing.T, interrupted bool) {
 	ctx := t.Context()
 	h := newHarness(t, nil)
 	h.initGit()
@@ -264,8 +402,20 @@ func TestMergeRequiresExplicitTargetAndLiveVerifiedVersion(t *testing.T) {
 		t.Fatalf("stale pause or missing event %+v", ev)
 	}
 	testutil.NoError(t, os.Remove(filepath.Join(h.repo, "local.txt")))
+	if interrupted {
+		// Git moved main but the process stopped before clearing the pause.
+		runGitInDir(t, h.repo, "merge", "--ff-only", v2)
+		h.restart(nil)
+	}
+	trace := filepath.Join(t.TempDir(), "git-trace")
+	t.Setenv("GIT_TRACE", trace)
 	done, err := h.lead.Merge(ctx, task.ID, merge)
 	testutil.NoError(t, err)
+	log, err := os.ReadFile(trace)
+	testutil.NoError(t, err)
+	if ranMerge := strings.Contains(string(log), "git merge --ff-only"); ranMerge == interrupted {
+		t.Fatalf("interrupted=%t, retry invoked git merge=%t", interrupted, ranMerge)
+	}
 	if !done.Merged || done.MergedSHA != v2 || runGitInDir(t, h.repo, "rev-parse", "HEAD") != v2 {
 		t.Fatalf("expected fast-forward to verified version: %+v", done)
 	}

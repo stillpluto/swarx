@@ -529,8 +529,11 @@ func (s *Store) RecordMergeResult(ctx context.Context, worker protocol.Worker, i
 		if err != nil {
 			return err
 		}
-		if worker.Round != round || status.Terminal() || status == protocol.TaskArchived {
+		if worker.Round != round {
 			return protocol.NewError(protocol.ErrConflict, "merge worker belongs to another round")
+		}
+		if status.Terminal() || status == protocol.TaskArchived {
+			return protocol.Errorf(protocol.ErrConflict, "cannot record merge for %s task", status)
 		}
 		if info == nil {
 			if err := deleteWaitingMergeTx(ctx, conn, taskID, worker.ID); err != nil {

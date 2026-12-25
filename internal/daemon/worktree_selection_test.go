@@ -221,6 +221,25 @@ func TestCrossTaskGitWriterSelection(t *testing.T) {
 	testutil.NoError(t, os.Mkdir(filepath.Join(h.repo, "subdir"), 0755))
 	testutil.NoError(t, os.Symlink(h.repo, alias))
 	secondTask := h.createTask(protocol.CreateTaskRequest{Title: "Second task", WorkspacePath: filepath.Join(alias, "subdir")})
+	checkOwner := func(path, owner string) {
+		t.Helper()
+		o, err := h.lead.Overview(ctx, protocol.OverviewRequest{WorkspacePath: path})
+		testutil.NoError(t, err)
+		if owner == "" {
+			if len(o.Reservations) != 0 {
+				t.Fatalf("stale reservation at %s: %+v", path, o.Reservations)
+			}
+		} else if len(o.Reservations) != 1 || o.Reservations[0].TaskID != owner {
+			t.Fatalf("wrong reservation at %s: %+v, want %s", path, o.Reservations, owner)
+		}
+		if path == filepath.Join(alias, "subdir") && (len(o.Tasks) != 1 || o.Tasks[0].TaskID != secondTask.ID) {
+			t.Fatalf("task discovery changed with checkout resolution: %+v", o.Tasks)
+		}
+	}
+	paths := []string{h.repo, filepath.Join(h.repo, "subdir"), filepath.Join(alias, "subdir")}
+	for _, path := range paths {
+		checkOwner(path, firstTask.ID)
+	}
 	reader, _, _ := h.spawnWorker(secondTask.ID, protocol.SpawnWorkerRequest{Name: "reader", InitialAssignment: protocol.AssignmentReview})
 	h.waitAllIdle(secondTask.ID)
 	if reader.Worker.WorktreePath != first.Worker.WorktreePath || reader.Worker.WorkspaceScope() != protocol.WorktreeShared {
@@ -251,11 +270,25 @@ func TestCrossTaskGitWriterSelection(t *testing.T) {
 	if third.Worker.WorkspaceScope() != protocol.WorktreeShared || third.Worker.WorktreePath == first.Worker.WorktreePath {
 		t.Fatalf("linked checkouts should be independent: %+v", third.Worker)
 	}
+	testutil.NoError(t, os.Mkdir(filepath.Join(linked, "subdir"), 0755))
+	checkOwner(filepath.Join(linked, "subdir"), thirdTask.ID)
 	// An isolated worker's actual checkout can itself be used as a task root.
 	fourthTask := h.createTask(protocol.CreateTaskRequest{Title: "Same isolated checkout", WorkspacePath: second.Worker.WorktreePath})
 	if _, err := h.lead.SpawnWorker(ctx, fourthTask.ID, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Worktree: protocol.WorktreeOff}); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), secondTask.ID) {
 		t.Fatalf("actual checkout occupation was missed: %v", err)
 	}
+	_, err = h.lead.ArchiveTask(ctx, firstTask.ID)
+	testutil.NoError(t, err)
+	for _, path := range paths {
+		checkOwner(path, "")
+	}
+	_, err = h.lead.RestoreTask(ctx, firstTask.ID)
+	testutil.NoError(t, err)
+	// Restore does not restart a stopped writer without a delivery.
+	checkOwner(paths[2], "")
+	_, err = h.lead.RetryWorker(ctx, firstTask.ID, first.Worker.ID, protocol.RetryWorkerRequest{})
+	testutil.NoError(t, err)
+	checkOwner(paths[2], firstTask.ID)
 	_, err = h.lead.CancelTask(ctx, firstTask.ID, protocol.CancelTaskRequest{Reason: "release the shared checkout"})
 	testutil.NoError(t, err)
 	_, err = h.lead.PostMessage(ctx, secondTask.ID, assign)

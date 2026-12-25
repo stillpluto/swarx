@@ -3,6 +3,7 @@ package worktree
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,14 +16,14 @@ import (
 	"github.com/stillpluto/swarx/internal/testutil"
 )
 
-func writeFile(t *testing.T, dir, rel, content string) string {
+func writeFile(t testing.TB, dir, rel, content string) string {
 	t.Helper()
 	p := filepath.Join(dir, rel)
 	testutil.NoError(t, os.WriteFile(p, []byte(content), 0o644), "write "+rel)
 	return p
 }
 
-func mustGit(t *testing.T, dir string, args ...string) string {
+func mustGit(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	out, err := runGit(context.Background(), dir, args...)
 	testutil.NoError(t, err, "git "+strings.Join(args, " "))
@@ -54,7 +55,7 @@ func testBranchExists(t *testing.T, ctx context.Context, repo, branch string) bo
 	return exists
 }
 
-func initTempRepo(t *testing.T) (string, *Manager) {
+func initTempRepo(t testing.TB) (string, *Manager) {
 	t.Helper()
 	repoDir, wtBase := t.TempDir(), t.TempDir()
 	mustGit(t, repoDir, "init", "-b", "main")
@@ -66,6 +67,59 @@ func initTempRepo(t *testing.T) (string, *Manager) {
 	mgr, err := NewManager(repoDir, WithWorktreeRoot(wtBase))
 	testutil.NoError(t, err, "NewManager")
 	return repoDir, mgr
+}
+
+func BenchmarkAnchorUntracked(b *testing.B) {
+	for _, n := range []int{1, 25, 100} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			repo, mgr := initTempRepo(b)
+			for i := range n {
+				writeFile(b, repo, fmt.Sprintf("new-%03d.txt", i), "new file\n")
+			}
+			h := Handle{Path: repo, Shared: true}
+			_, err := mgr.Anchor(b.Context(), h)
+			testutil.NoError(b, err)
+			for b.Loop() {
+				_, err := mgr.Anchor(b.Context(), h)
+				testutil.NoError(b, err)
+			}
+		})
+	}
+}
+
+func TestAnchorSummarizesSnapshotWithoutPerFileDiffs(t *testing.T) {
+	repo, mgr := initTempRepo(t)
+	h := Handle{Path: repo, Shared: true}
+	writeFile(t, repo, "README.md", "staged\n")
+	mustGit(t, repo, "add", "README.md")
+	writeFile(t, repo, "README.md", "unstaged\n")
+	writeFile(t, repo, "a-new.txt", strings.Repeat("中", 2500))
+	writeFile(t, repo, "z\nlast.txt", "last patch\n")
+	before := mustGit(t, repo, "ls-files", "--stage", "-z")
+	tree, err := SharedTreeID(t.Context(), repo)
+	testutil.NoError(t, err)
+	trace := filepath.Join(t.TempDir(), "git-trace")
+	t.Setenv("GIT_TRACE", trace)
+	a, err := mgr.Anchor(t.Context(), h)
+	testutil.NoError(t, err)
+	log, err := os.ReadFile(trace)
+	testutil.NoError(t, err)
+	if strings.Contains(string(log), "--no-index") {
+		t.Error("anchor invoked per-file git diff")
+	}
+	if a.HeadSHA != tree || !slices.Equal(a.ChangedFiles, []string{"README.md", "a-new.txt", "z\nlast.txt"}) ||
+		!strings.Contains(a.Stat, "last.txt") || !strings.Contains(a.PatchSummary, "+unstaged") ||
+		!utf8.ValidString(a.PatchSummary) || !strings.HasSuffix(a.PatchSummary, "... (truncated)") || len(a.PatchSummary) > 4096+len("\n... (truncated)") {
+		t.Fatalf("incomplete snapshot: tree=%s files=%q stat=%q summary bytes=%d", a.HeadSHA, a.ChangedFiles, a.Stat, len(a.PatchSummary))
+	}
+	if after := mustGit(t, repo, "ls-files", "--stage", "-z"); before != after {
+		t.Fatal("anchor changed staged entries")
+	}
+	full, err := mgr.Diff(t.Context(), h)
+	testutil.NoError(t, err)
+	if !strings.Contains(full.Patch, "+last patch") {
+		t.Fatal("explicit diff lost the full patch")
+	}
 }
 
 func TestShouldIsolateModes(t *testing.T) {

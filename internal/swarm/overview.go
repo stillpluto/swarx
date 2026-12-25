@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -38,12 +39,7 @@ func (c *Coordinator) Overview(ctx context.Context, req protocol.OverviewRequest
 		for i := range out.Archived {
 			out.Archived[i].Title = truncateOneLine(out.Archived[i].Title, 120)
 		}
-		// Task discovery uses the registered workspace. Writer reservations use
-		// the physical checkout path, including on systems where /tmp is an alias.
-		if resolved, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
-			root = resolved
-		}
-		out.Reservations, err = c.store.CheckoutReservations(ctx, root)
+		out.Reservations, err = c.store.CheckoutReservations(ctx, overviewCheckout(root))
 		return out, err
 	}
 	if req.TimeoutSeconds == 0 || len(ids) != len(req.SinceSeqs) {
@@ -84,6 +80,23 @@ func (c *Coordinator) Overview(ctx context.Context, req protocol.OverviewRequest
 			if t.TaskLifecycle != prev.TaskLifecycle || t.NextAction != prev.NextAction || t.Status != prev.Status || !slices.EqualFunc(t.Workers, prev.Workers, sameWorkerState) {
 				return out, nil
 			}
+		}
+	}
+}
+
+// Task discovery uses the registered workspace. For reservations, find the
+// nearest checkout without invoking Git, even for an unregistered subfolder.
+// Linked worktrees and submodules have a .git file instead of a directory.
+func overviewCheckout(root string) string {
+	path, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return root
+	}
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		} else if !os.IsNotExist(err) || dir == filepath.Dir(dir) {
+			return path
 		}
 	}
 }

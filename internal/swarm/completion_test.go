@@ -226,10 +226,19 @@ func TestIsolatedBranchRecheckOnlyExposesAssignedDiffWhilePending(t *testing.T) 
 	}
 	wt.headByWorker[writer.Name] = "second"
 	review := mustPostMessage(t, ctx, c, id, req)
+	// A mixed branch with a pending recheck must not block another candidate.
+	other := mustSpawnWorker(t, ctx, c, id, protocol.SpawnWorkerRequest{Name: "other", ProfileID: "self", Verifier: peer.Name}).Worker
+	otherDelivery := mustSubmit(t, ctx, c, id, protocol.SubmitRequest{WorkerID: other.ID, Summary: "independent candidate"})
+	_, err := c.Verdict(ctx, id, protocol.VerdictRequest{ActorID: peer.ID, DeliverySeq: otherDelivery.Post.Seq, Result: protocol.VerdictPass, Summary: "checked"})
+	testutil.NoError(t, err)
+	merged, err := c.MergeWorker(ctx, id, protocol.MergeRequest{WorkerID: other.ID, ExpectedSHA: otherDelivery.RefSHA, TargetBranch: "main", UserAuthorized: true})
+	if err != nil || !merged.Merged {
+		t.Fatalf("unrelated review blocked a verified branch: %+v %v", merged, err)
+	}
 	if _, err := c.DiffForMember(ctx, id, peer.ID, writer.ID, ""); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("unassigned verifier got the candidate diff: %v", err)
 	}
-	_, err := c.DiffForMember(ctx, id, check.ID, writer.ID, "")
+	_, err = c.DiffForMember(ctx, id, check.ID, writer.ID, "")
 	testutil.NoError(t, err, "assigned verifier needs the candidate diff")
 	_, err = c.Verdict(ctx, id, protocol.VerdictRequest{ActorID: check.ID, ReviewAssignmentSeq: review.Post.Seq, DeliverySeqs: seqs, Result: protocol.VerdictPass, Summary: "checked both"})
 	testutil.NoError(t, err)
