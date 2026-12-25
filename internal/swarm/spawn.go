@@ -32,7 +32,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		return out, err
 	}
 	if task.Status.Closed() {
-		return out, protocol.NewError(protocol.ErrConflict, "reopen a completed task explicitly before starting a new round")
+		return out, protocol.NewError(protocol.ErrConflict, "restore an archived task or explicitly reopen a completed task before spawning")
 	}
 	mode := cmp.Or(req.Worktree, task.ActiveWorktreeMode)
 	if !mode.Valid() {
@@ -57,6 +57,15 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		return out, err
 	}
 
+	c.checkoutMu.RLock()
+	defer c.checkoutMu.RUnlock()
+	current, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return out, err
+	}
+	if current.Status.Closed() || current.Round != task.Round {
+		return out, protocol.NewError(protocol.ErrConflict, "task closed or round changed before spawn")
+	}
 	c.spawnMu.Lock()
 	defer c.spawnMu.Unlock()
 	roster, err := c.store.ListWorkers(ctx, taskID)

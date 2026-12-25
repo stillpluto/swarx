@@ -163,12 +163,15 @@ func (a *invocation) cmdDaemonRestart(ctx context.Context, args []string) int {
 }
 
 func activeBusyWorkers(ctx context.Context, cli *client.Client) ([]string, error) {
-	list, err := cli.ListTasks(ctx, client.ListTasksFilter{Status: protocol.TaskActive})
+	list, err := cli.ListTasks(ctx, client.ListTasksFilter{})
 	if err != nil {
 		return nil, err
 	}
 	var busy []string
 	for _, t := range list.Tasks {
+		if t.Status.Closed() {
+			continue
+		}
 		snap, err := cli.GetTask(ctx, t.ID)
 		if err != nil {
 			return nil, err

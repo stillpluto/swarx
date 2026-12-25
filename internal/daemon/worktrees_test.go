@@ -54,7 +54,13 @@ func TestManagedWorktreesAcrossRounds(t *testing.T) {
 	_, err = h.lead.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{})
 	testutil.NoError(t, err)
 	second, _ := spawn("")
-	checkProtected("active")
+	rows := run(protocol.WorktreesRequest{TaskID: task.ID}).Items
+	if len(rows) != 2 || rows[0].Removable || !rows[1].Removable || rows[1].WorkerID != first.ID || rows[1].Phase != "completed" {
+		t.Fatalf("reopening should retain the current checkout but allow safe cleanup of the completed round: %+v", rows)
+	}
+	if run(protocol.WorktreesRequest{TaskID: task.ID, WorkerID: first.ID, Force: true}).Items[0].Removable {
+		t.Fatal("force bypassed open task protection")
+	}
 	_, err = h.lead.CancelTask(ctx, task.ID, protocol.CancelTaskRequest{Reason: "test done"})
 	testutil.NoError(t, err)
 	other := h.createTask(protocol.CreateTaskRequest{WorkspacePath: first.WorktreePath, Title: "Uses earlier checkout"})

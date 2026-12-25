@@ -86,6 +86,7 @@ func (h *Handler) serveTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type summary struct {
+		protocol.TaskLifecycle
 		ID        string              `json:"id"`
 		Title     string              `json:"title"`
 		Status    protocol.TaskStatus `json:"status"`
@@ -94,7 +95,7 @@ func (h *Handler) serveTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	tasks := make([]summary, 0, len(list.Tasks))
 	for _, t := range list.Tasks {
-		tasks = append(tasks, summary{t.ID, t.Title, t.Status, t.Status.Closed(), t.UpdatedAt})
+		tasks = append(tasks, summary{t.TaskLifecycle, t.ID, t.Title, t.Status, t.Status.Closed(), t.UpdatedAt})
 	}
 	writeJSON(w, http.StatusOK, tasks)
 }

@@ -51,7 +51,13 @@ type CheckoutReservation struct {
 	Status        DeliveryStatus `json:"assignment_status"`
 }
 
+type ArchivedTask struct {
+	TaskID string `json:"task_id"`
+	Title  string `json:"title"`
+}
+
 type OverviewResponse struct {
+	Archived      []ArchivedTask        `json:"archived,omitempty"`
 	DaemonWarning string                `json:"daemon_warning,omitempty"`
 	Reservations  []CheckoutReservation `json:"checkout_reservations,omitempty"`
 	Tasks         []TaskOverview        `json:"tasks"`
@@ -60,6 +66,7 @@ type OverviewResponse struct {
 }
 
 type TaskOverview struct {
+	TaskLifecycle
 	TaskID          string           `json:"task_id"`
 	Title           string           `json:"title"`
 	Round           int              `json:"round"`

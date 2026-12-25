@@ -2,6 +2,8 @@
 
 const $ = selector => document.querySelector(selector);
 const labels = {
+  not_started: "Not started", interrupted: "Interrupted", ready_to_complete: "Ready to complete",
+  needs_attention: "Needs attention", archived: "Archived",
   active: "In progress", waiting_confirmation: "Awaiting confirmation", waiting_merge: "Awaiting merge",
   completed: "Completed", failed: "Failed", cancelled: "Cancelled", starting: "Starting",
   running: "Running", idle: "Idle", waiting_clarification: "Awaiting clarification",
@@ -17,6 +19,10 @@ function label(key) {
   if (closed && key === "pending") return "Not individually reviewed";
   if (closed && key === "open") return "Not submitted";
   return labels[key] || key;
+}
+
+function taskLabel(task) {
+  return label(task.phase || task.status) + (task.stale ? " · Inactive for 24h+" : "");
 }
 
 function el(tag, text, style) {
@@ -104,7 +110,7 @@ function prose(text) {
 
 const kinds = {
   assignment: "Assignment", revision: "Revision", progress: "Update", submit: "Submission", verdict: "Review decision",
-  task_completed: "Task completed", task_cancelled: "Task cancelled", task_reopened: "Task reopened", clarification: "Clarification request",
+  task_archived: "Task archived", task_restored: "Task restored", task_completed: "Task completed", task_cancelled: "Task cancelled", task_reopened: "Task reopened", clarification: "Clarification request",
   reply: "Reply", escalation: "Escalation", monitor_ping: "Reminder", merge_paused: "Merge paused",
 };
 const names = { lead: "Lead", all: "Everyone", monitor: "System", user: "User" };
@@ -460,8 +466,8 @@ function render(snapshot) {
   currentID = task.id;
   document.title = task.title + " · Swarx";
   $("h1").textContent = task.title;
-  $("#status").textContent = label(task.status);
-  $("#status").className = "state " + task.status;
+  $("#status").textContent = taskLabel(task);
+  $("#status").className = "state " + (task.phase || task.status);
   $("#goal").replaceChildren(prose(task.goal));
   $("#status").hidden = false;
   const meta = [task.id, "Round " + task.round, task.isolated ? "Isolated messaging" : "Shared messaging"];
@@ -508,7 +514,7 @@ async function refreshTasks() {
       const text = el("div");
       const date = new Date(task.updated_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
       text.append(el("strong", task.title), el("small", task.id + " · " + date));
-      link.append(text, el("span", label(task.status), "state " + task.status));
+      link.append(text, el("span", taskLabel(task), "state " + (task.phase || task.status)));
       (task.closed ? ended : ongoing).append(link);
     }
     $("#task-list h3 span").textContent = ongoing.childElementCount;

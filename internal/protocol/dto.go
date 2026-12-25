@@ -184,7 +184,8 @@ type ListTasksResponse struct {
 
 // CompleteTaskRequest marks a task completed after lead final review.
 type CompleteTaskRequest struct {
-	Summary string `json:"summary,omitempty" mcp:"Final delivery summary."`
+	DiscardAssignments []int64 `json:"discard_assignments,omitempty"`
+	Summary            string  `json:"summary,omitempty" mcp:"Final delivery summary."`
 }
 
 // CancelTaskRequest cancels a task while preserving worktrees and branches.

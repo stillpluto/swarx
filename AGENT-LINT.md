@@ -53,6 +53,10 @@ Findings from agents, reviewers or tests alone do not trigger rule updates. Addr
 
 ### Lifecycle
 
+- [Incomplete shared work](internal/daemon/shared_workflow_test.go). Stop a member with no submission while another has delivered. Failed batch completion must leave both board and assignments unchanged. After completion or archive, spawn the next writer through the normal entry point and verify it uses the original directory. Restore must reject a conflicting writer.
+
+- [Inactive rounds](internal/swarm/lifecycle_test.go). Stop all workers before and after submission. Distinguish interrupted work from work ready for completion. Cross the inactivity threshold, restart, restore and verify the same pending questions and deliveries. [Check retained checkouts](internal/daemon/lifecycle_test.go) and writer reservations through the daemon before and after restore.
+
 - [Cancellation and acceptance](internal/daemon/shared_workflow_test.go). With a pending delivery, reject forced completion through CLI, MCP and HTTP. Verify cancellation preserves the verdict and remains cancelled after restart. [Discarding every candidate](internal/swarm/completion_test.go) must not enable completion. [Partial discard](internal/daemon/verification_merge_test.go) must not clear a version mismatch.
 
 - [Distinct names mapping to one worktree](internal/worktree/worktree.go)

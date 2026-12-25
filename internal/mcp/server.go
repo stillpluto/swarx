@@ -45,6 +45,8 @@ type Backend interface {
 	StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (*protocol.WorkerActionResponse, error)
 	RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (*protocol.WorkerActionResponse, error)
 	SwitchProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (*protocol.WorkerActionResponse, error)
+	ArchiveTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
+	RestoreTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
 	CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (*protocol.Task, error)
 
 	// Worker-scoped operations.

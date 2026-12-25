@@ -118,11 +118,19 @@ agy、Codex、OpenCode、Pi 和 Claude Code 都可以通过项目钩子[共享�
 
 非 Git 工作区支持调查、人工验收及测试结论，不提供自动版本检测或分支合入。
 
+## 查看积压和恢复任务
+
+用 `swarx status --overview --workspace .` 查看开放任务、下一步及最近五个归档。使用 `swarx status --phase interrupted` 查找中断的任务，使用 `swarx status --phase ready_to_complete` 查找待结单的任务。即使所有成员都已停止，已有交付仍可验收。
+
+`swarx status --stale` 列出至少 24 小时无人执行且无新活动的开放任务。连续 7 天无活动且无人执行的任务会自动归档。也可以用 `swarx archive --task ID` 主动归档。通过 `swarx status --status archived` 查看归档，再用 `swarx restore --task ID` 回到原轮次。恢复后按需答复问题或重试成员。归档释放共享目录写入名额，保留交付、文件和分支。恢复时若目录已被其他任务占用，原任务保持归档。
+
+如果已有交付满足目标，可用 `swarx complete --task ID --discard-assignments 1,3 --summary "其他交付已覆盖这两项"` 同时撤下指定的缺交指派。仅限非运行、未交付且未绑定验收的普通指派。结单失败时，所有指派保持原状。
+
 ## 查看和清理独立工作树
 
-`swarx worktrees list` 列出各任务历轮保留的独立工作树、分支、文件大小和保护原因。未登记的旧目录只汇总，不参与清理。文件大小不含共享 Git 历史，实际释放空间可能不同。
+`swarx worktrees list` 列出各任务历轮保留的独立工作树、分支、文件大小和保护原因。未登记的旧目录默认只汇总，需单独使用 `--orphans` 预览和处理。文件大小不含共享 Git 历史，实际释放空间可能不同。
 
-先运行 `swarx worktrees cleanup --task ID` 预览，可再加 `--worker WORKER_ID` 缩小范围。确认后加 `--apply` 才会移除目录。仅清理已结束任务中干净、已合入任务原分支并且无人使用的工作树，保留分支。
+先运行 `swarx worktrees cleanup --task ID` 预览，可再加 `--worker WORKER_ID` 缩小范围。确认后加 `--apply` 才会移除目录。默认仅清理已结束轮次中干净、已合入任务原分支并且无人使用的工作树，保留分支。任务重开后可清理已完成的旧轮次。归档任务的当前轮仍受保护。
 
 ## 源码安装与更新
 

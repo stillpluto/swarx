@@ -157,6 +157,9 @@ func TestLeadModeTools(t *testing.T) {
 		{"swarm_manage", `{"task_id":"t","action":"discard","assignment_seq":3,"replacement_seq":11,"summary":"review replaced"}`, "/v2/tasks/t/verdict", "replacement_seq", "11"},
 		{"swarm_manage", `{"task_id":"t","action":"discard","delivery_seqs":[2,3],"summary":"not selected"}`, "/v2/tasks/t/verdict", "result", "discard"},
 		{"swarm_manage", `{"task_id":"t","action":"merge","worker_id":"w","target_branch":"main","expected_sha":"abc","user_authorized":true}`, "/v2/tasks/t/merge", "user_authorized", "true"},
+		{"swarm_manage", `{"task_id":"t","action":"archive"}`, "/v2/tasks/t/archive", "", ""},
+		{"swarm_manage", `{"task_id":"t","action":"restore"}`, "/v2/tasks/t/restore", "", ""},
+		{"swarm_manage", `{"task_id":"t","action":"complete","discard_assignments":[1,3],"summary":"covered"}`, "/v2/tasks/t/complete", "discard_assignments", "[1 3]"},
 		{"swarm_manage", `{"task_id":"t","action":"complete","summary":"done"}`, "/v2/tasks/t/complete", "summary", "done"},
 	} {
 		var args map[string]any

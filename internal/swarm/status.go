@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/stillpluto/swarx/internal/protocol"
 )
@@ -89,9 +90,23 @@ func (c *Coordinator) taskState(ctx context.Context, id string) (protocol.TaskSn
 	if s.WaitingMerge, err = c.store.ListWaitingMerges(ctx, id); err != nil {
 		return s, err
 	}
+	var idleWithoutDelivery map[int64]bool
+	if !s.Task.Status.Closed() && len(s.Workers) > 0 && len(s.PendingClarifications) == 0 && len(s.WaitingMerge) == 0 {
+		idleWithoutDelivery, err = c.store.IdleWithoutDelivery(ctx, id, s.Task.Round)
+		if err != nil {
+			return s, err
+		}
+	}
+	describeRound(&s, idleWithoutDelivery, time.Now())
+	return s, nil
+}
+
+func describeRound(s *protocol.TaskSnapshot, idleWithoutDelivery map[int64]bool, now time.Time) {
 	reviewers := pendingReviewers(s.Assignments, s.Deliveries)
 	s.Verification = verificationStatus(s.Task, s.Assignments, reviewers)
 	switch {
+	case s.Task.Status == protocol.TaskArchived:
+		s.NextAction = fmt.Sprintf("Restore this round with swarx restore --task %s.", s.Task.ID)
 	case len(s.WaitingMerge) > 0:
 		s.NextAction = fmt.Sprintf("Resolve the paused merge for @%s: %s. The branch is preserved.", s.WaitingMerge[0].WorkerName, s.WaitingMerge[0].Reason)
 	case s.Task.Status.Closed():
@@ -101,10 +116,6 @@ func (c *Coordinator) taskState(ctx context.Context, id string) (protocol.TaskSn
 	case len(s.Workers) == 0:
 		s.NextAction = "Spawn a member with a numbered assignment."
 	default:
-		idleWithoutDelivery, err := c.store.IdleWithoutDelivery(ctx, id, s.Task.Round)
-		if err != nil {
-			return s, err
-		}
 		s.NextAction = outstanding(s.Task, s.Workers, s.Assignments, reviewers, idleWithoutDelivery)
 		if s.NextAction == "" {
 			_, reason := verifiedCheckouts(s.Task, s.Deliveries)
@@ -115,7 +126,7 @@ func (c *Coordinator) taskState(ctx context.Context, id string) (protocol.TaskSn
 			s.NextAction = cmp.Or(reason, "Review the results and complete the task if the goal is met.")
 		}
 	}
-	return s, nil
+	s.Task.TaskLifecycle = lifecycle(*s, now, reviewers)
 }
 
 // Describe recorded evidence without probing Git or treating closure as a pass.

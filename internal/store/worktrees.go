@@ -10,6 +10,7 @@ import (
 // previous workers with the same name. The caller never supplies a path.
 type ManagedCheckout struct {
 	protocol.WorktreeInfo
+	CurrentRound   int
 	Root           string
 	RootBranch     string
 	RootKind       protocol.TaskRootGitKind
@@ -18,10 +19,10 @@ type ManagedCheckout struct {
 
 func (s *Store) ManagedCheckouts(ctx context.Context, taskID, workerID string) ([]ManagedCheckout, error) {
 	return queryRows(ctx, s.db, func(row scanner) (w ManagedCheckout, err error) {
-		err = row.Scan(&w.TaskID, &w.TaskTitle, &w.Status, &w.Round, &w.WorkerID, &w.WorkerName,
+		err = row.Scan(&w.TaskID, &w.TaskTitle, &w.Status, &w.CurrentRound, &w.Round, &w.WorkerID, &w.WorkerName,
 			&w.Path, &w.Branch, &w.Root, &w.RootKind, &w.RootBranch, &w.WorktreeReason)
 		return
-	}, `SELECT t.id,t.title,t.status,w.round,w.id,w.name,w.worktree_path,w.branch_name,
+	}, `SELECT t.id,t.title,t.status,t.round,w.round,w.id,w.name,w.worktree_path,w.branch_name,
 		ws.root_path,w.task_root_git_kind,w.task_root_branch,w.worktree_reason
 		FROM workers w JOIN tasks t ON t.id=w.task_id JOIN workspaces ws ON ws.id=t.workspace_id
 		WHERE w.worktree_scope='isolated' AND w.worktree_path!=''
@@ -29,7 +30,8 @@ func (s *Store) ManagedCheckouts(ctx context.Context, taskID, workerID string) (
 		ORDER BY t.created_at DESC,w.round DESC,w.name`, taskID, taskID, workerID, workerID)
 }
 
-// An older checkout can itself be the workspace of another active task.
+// An older checkout can itself be the workspace of another task. Include
+// archived rounds: restoring them must not require recreating their files.
 func (s *Store) ActiveCheckoutPaths(ctx context.Context) ([]string, error) {
 	return queryRows(ctx, s.db, func(row scanner) (path string, err error) {
 		err = row.Scan(&path)

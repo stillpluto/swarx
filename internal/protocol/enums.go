@@ -17,6 +17,7 @@ const (
 	TaskActive              TaskStatus = "active"
 	TaskWaitingConfirmation TaskStatus = "waiting_confirmation"
 	TaskWaitingMerge        TaskStatus = "waiting_merge"
+	TaskArchived            TaskStatus = "archived"
 	TaskCompleted           TaskStatus = "completed"
 	TaskFailed              TaskStatus = "failed"
 	TaskCancelled           TaskStatus = "cancelled"
@@ -24,7 +25,7 @@ const (
 
 func (s TaskStatus) Valid() bool {
 	switch s {
-	case TaskActive, TaskWaitingConfirmation, TaskWaitingMerge, TaskCompleted, TaskFailed, TaskCancelled:
+	case TaskActive, TaskWaitingConfirmation, TaskWaitingMerge, TaskArchived, TaskCompleted, TaskFailed, TaskCancelled:
 		return true
 	}
 	return false
@@ -37,9 +38,13 @@ func (s TaskStatus) Terminal() bool {
 	return s == TaskFailed || s == TaskCancelled
 }
 
-// Closed reports whether the task currently has no active collaboration round
-// (`completed`, `failed`, or `cancelled`).
+// Closed excludes archived rounds from scheduling. Only Finished rounds
+// can give up the checkout needed to resume a member.
 func (s TaskStatus) Closed() bool {
+	return s == TaskArchived || s.Finished()
+}
+
+func (s TaskStatus) Finished() bool {
 	return s == TaskCompleted || s.Terminal()
 }
 
@@ -94,6 +99,8 @@ const (
 	PostProgress      PostKind = "progress"
 	PostSubmit        PostKind = "submit"
 	PostVerdict       PostKind = "verdict"
+	PostTaskArchived  PostKind = "task_archived"
+	PostTaskRestored  PostKind = "task_restored"
 	PostTaskCompleted PostKind = "task_completed"
 	PostTaskCancelled PostKind = "task_cancelled"
 	PostTaskReopened  PostKind = "task_reopened"
@@ -106,7 +113,7 @@ const (
 func (k PostKind) Valid() bool {
 	switch k {
 	case PostMergePaused, PostAssignment, PostRevision, PostProgress, PostSubmit, PostVerdict,
-		PostTaskCompleted, PostTaskCancelled, PostTaskReopened, PostClarification, PostReply,
+		PostTaskArchived, PostTaskRestored, PostTaskCompleted, PostTaskCancelled, PostTaskReopened, PostClarification, PostReply,
 		PostEscalation, PostMonitorPing:
 		return true
 	}

@@ -76,6 +76,9 @@ func TestDiscardAssignmentPreservesMandatoryWork(t *testing.T) {
 	w, _, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "writer", Verifier: v.Worker.Name})
 	h.waitAllIdle(id)
 	for _, seq := range []int64{v.AssignmentPost.Seq, w.AssignmentPost.Seq} {
+		if _, err := h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: "skip", DiscardAssignments: []int64{seq}}); !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("completion retired mandatory assignment #%d: %v", seq, err)
+		}
 		if _, err := h.lead.Verdict(ctx, id, protocol.VerdictRequest{AssignmentSeq: seq, Result: protocol.VerdictDiscard, Summary: "skip"}); !protocol.IsCode(err, protocol.ErrConflict) {
 			t.Fatalf("discarded mandatory assignment #%d: %v", seq, err)
 		}
@@ -457,5 +460,62 @@ func TestCancellationPreservesUnreviewedWorkWithoutCompletion(t *testing.T) {
 		board.Posts[1].MetaString("reason") != string(protocol.EventIdleWithoutDelivery) || board.Posts[1].MetaInt64("assignment_seq") != board.Posts[0].Seq ||
 		board.Posts[2].Kind != protocol.PostTaskCancelled || board.Posts[2].Body != cancel.Reason {
 		t.Fatalf("expected the outstanding assignment followed by cancellation, got %+v", board.Posts)
+	}
+}
+
+func TestCompleteWithMissingAssignmentsReleasesSharedDirectoryAtomically(t *testing.T) {
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	h.initGit()
+	id := h.createTask(protocol.CreateTaskRequest{Title: "Partial delivery", WorktreeMode: protocol.WorktreeOff}).ID
+	budget, _, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "budget"})
+	extra, _, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "extra", InitialAssignment: protocol.AssignmentReview})
+	builder, writer, _ := h.spawnWorker(id, protocol.SpawnWorkerRequest{Name: "builder"})
+	h.waitAllIdle(id)
+	h.writeFile("result.txt", "delivered")
+	d, err := writer.Submit(ctx, id, protocol.SubmitRequest{AssignmentSeq: builder.AssignmentPost.Seq, Summary: "replacement covers the goal"})
+	testutil.NoError(t, err)
+	for _, w := range []protocol.Worker{budget.Worker, extra.Worker, builder.Worker} {
+		_, err = h.lead.StopWorker(ctx, id, w.ID, protocol.StopWorkerRequest{})
+		testutil.NoError(t, err)
+	}
+	first, second := budget.AssignmentPost.Seq, extra.AssignmentPost.Seq
+	snap, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if snap.ReadyToComplete || !strings.Contains(snap.NextAction, fmt.Sprintf("--discard-assignments %d,%d", first, second)) {
+		t.Fatalf("no recovery guidance: %s", snap.NextAction)
+	}
+	for _, seqs := range [][]int64{nil, {first}, {first, builder.AssignmentPost.Seq}, {first, first}} {
+		_, err = h.lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{DiscardAssignments: seqs, Summary: "other checks cover these"})
+		if !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("accepted incomplete or invalid request %v: %v", seqs, err)
+		}
+	}
+	req := protocol.CompleteTaskRequest{DiscardAssignments: []int64{first, second}}
+	if _, err = h.lead.CompleteTask(ctx, id, req); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("silent withdrawal: %v", err)
+	}
+	after, err := h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if after.LatestBoardSeq != snap.LatestBoardSeq || after.Assignments[0].Status != protocol.DeliveryPending {
+		t.Fatal("rejected completion partially withdrew work")
+	}
+	other := h.createTask(protocol.CreateTaskRequest{Title: "Next shared change"})
+	req.Summary = "Builder's delivery covers both withdrawn assignments."
+	_, err = h.lead.CompleteTask(ctx, id, req)
+	testutil.NoError(t, err)
+	after, err = h.lead.GetTask(ctx, id)
+	testutil.NoError(t, err)
+	if after.Task.Status != protocol.TaskCompleted || after.Assignments[0].Status != protocol.DeliveryDiscard || after.Assignments[1].Status != protocol.DeliveryDiscard || after.Deliveries[0].Seq != d.Post.Seq || after.Deliveries[0].Status != protocol.DeliveryUnverified {
+		t.Fatal("completion lost the delivery or invented a verdict")
+	}
+	board, err := h.lead.ListBoard(ctx, id, client.ListBoardOptions{SinceSeq: snap.LatestBoardSeq})
+	testutil.NoError(t, err)
+	if len(board.Posts) != 3 || board.Posts[0].MetaInt64("assignment_seq") != first || board.Posts[1].MetaInt64("assignment_seq") != second || board.Posts[2].Kind != protocol.PostTaskCompleted {
+		t.Fatalf("withdrawal history: %+v", board)
+	}
+	next, _, _ := h.spawnWorker(other.ID, protocol.SpawnWorkerRequest{Name: "next"})
+	if next.Worker.WorkspaceScope() != protocol.WorktreeShared || next.Worker.WorktreePath != builder.Worker.WorktreePath {
+		t.Fatal("follow-up created a new checkout")
 	}
 }

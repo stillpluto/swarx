@@ -152,6 +152,8 @@ var commands = []struct {
 	{"switch", "Switch a worker to another allowlisted profile", (*invocation).cmdWorker},
 	{"complete", "Complete a task after collecting results and any required reviews", (*invocation).cmdComplete},
 	{"cancel", "Cancel unfinished work without marking it complete (requires --reason)", (*invocation).cmdCancel},
+	{"archive", "Archive an inactive task and preserve the current round", (*invocation).cmdArchive},
+	{"restore", "Restore an archived task without starting workers", (*invocation).cmdArchive},
 	{"reopen", "Reopen a completed task into a new collaboration round", (*invocation).cmdReopen},
 	{"setup", "Connect Codex, Antigravity, or Claude Code to Swarx on demand", (*invocation).cmdSetup},
 	{"doctor", "Inspect local environment, CLI availability, and daemon status", (*invocation).cmdDoctor},

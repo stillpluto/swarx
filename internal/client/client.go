@@ -289,6 +289,14 @@ func (c *Client) CompleteTask(ctx context.Context, taskID string, req protocol.C
 	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPost, taskID, req, "complete")
 }
 
+func (c *Client) ArchiveTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error) {
+	return requestResource[protocol.TaskSnapshot](ctx, c, taskResource, http.MethodPost, taskID, struct{}{}, "archive")
+}
+
+func (c *Client) RestoreTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error) {
+	return requestResource[protocol.TaskSnapshot](ctx, c, taskResource, http.MethodPost, taskID, struct{}{}, "restore")
+}
+
 // CancelTask cancels the task and preserves its worktrees.
 func (c *Client) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (*protocol.Task, error) {
 	return requestResource[protocol.Task](ctx, c, taskResource, http.MethodPost, taskID, req, "cancel")

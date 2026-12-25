@@ -24,8 +24,27 @@ type Workspace struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// TaskLifecycle is a read projection of the current round. Status remains
+// the persisted contract for older clients and authorization checks.
+type TaskLifecycle struct {
+	Phase string `json:"phase,omitempty"`
+	Stale bool   `json:"stale,omitempty"`
+}
+
+func (l TaskLifecycle) Label(status TaskStatus) string {
+	phase := l.Phase
+	if phase == "" {
+		phase = string(status)
+	}
+	if l.Stale {
+		return phase + " (stale)"
+	}
+	return phase
+}
+
 // Task represents a collaborative swarm task inside a workspace.
 type Task struct {
+	TaskLifecycle
 	ID                 string       `json:"id"`
 	WorkspaceID        string       `json:"workspace_id"`
 	Title              string       `json:"title"`
@@ -235,6 +254,15 @@ type Assignment struct {
 	Status         DeliveryStatus `json:"status"` // pending, pass, fail, discard
 	CreatedAt      time.Time      `json:"created_at"`
 	UpdatedAt      time.Time      `json:"updated_at"`
+}
+
+// CanDiscard reports whether an inactive member's assignment can be
+// explicitly withdrawn without skipping an assigned review or a delivery.
+func (a Assignment) CanDiscard(w Worker) bool {
+	return w.ID == a.WorkerID && w.Round == a.Round && w.TaskID == a.TaskID &&
+		(w.Status == WorkerIdle || w.Status == WorkerStopped || w.Status == WorkerFailed || w.Status == WorkerQuotaExhausted) &&
+		a.LatestSubmit == 0 && a.Status == DeliveryPending && a.VerifierID == "" && len(a.CoveredSubmits) == 0 &&
+		(a.Type == AssignmentImplementation || a.Type == AssignmentReview && w.Role != RoleVerifier)
 }
 
 // MemberCursor tracks per-member read and processed board sequence positions

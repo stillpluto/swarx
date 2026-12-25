@@ -31,6 +31,18 @@ func (c *Coordinator) Overview(ctx context.Context, req protocol.OverviewRequest
 		if err != nil {
 			return protocol.OverviewResponse{}, err
 		}
+		out.Archived, err = c.store.ArchivedTasks(ctx, root)
+		if err != nil {
+			return out, err
+		}
+		for i := range out.Archived {
+			out.Archived[i].Title = truncateOneLine(out.Archived[i].Title, 120)
+		}
+		// Task discovery uses the registered workspace. Writer reservations use
+		// the physical checkout path, including on systems where /tmp is an alias.
+		if resolved, resolveErr := filepath.EvalSymlinks(root); resolveErr == nil {
+			root = resolved
+		}
 		out.Reservations, err = c.store.CheckoutReservations(ctx, root)
 		return out, err
 	}
@@ -69,7 +81,7 @@ func (c *Coordinator) Overview(ctx context.Context, req protocol.OverviewRequest
 		}
 		for i, t := range out.Tasks {
 			prev := first.Tasks[i]
-			if t.NextAction != prev.NextAction || t.Status != prev.Status || !slices.EqualFunc(t.Workers, prev.Workers, sameWorkerState) {
+			if t.TaskLifecycle != prev.TaskLifecycle || t.NextAction != prev.NextAction || t.Status != prev.Status || !slices.EqualFunc(t.Workers, prev.Workers, sameWorkerState) {
 				return out, nil
 			}
 		}
@@ -94,7 +106,7 @@ func (c *Coordinator) readOverview(ctx context.Context, ids []string, since map[
 			return protocol.OverviewResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "since_seqs for %s is ahead of the board", id)
 		}
 		t := protocol.TaskOverview{
-			TaskID: id, Title: truncateOneLine(s.Task.Title, 120), Round: s.Task.Round, Status: s.Task.Status,
+			TaskLifecycle: s.Task.TaskLifecycle, TaskID: id, Title: truncateOneLine(s.Task.Title, 120), Round: s.Task.Round, Status: s.Task.Status,
 			Verification: s.Verification, NextAction: s.NextAction, ReadyToComplete: s.ReadyToComplete,
 		}
 		if s.Task.Status.Closed() {

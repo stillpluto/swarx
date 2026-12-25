@@ -52,10 +52,12 @@ func (s *Store) CompleteTask(
 	ctx context.Context,
 	post protocol.BoardPost,
 	check func(round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error,
-) (protocol.BoardPost, []protocol.Worker, error) {
-	var created protocol.BoardPost
+	discard ...int64,
+) ([]protocol.BoardPost, []protocol.Worker, error) {
+	var created []protocol.BoardPost
 	var workers []protocol.Worker
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		created = created[:0]
 		round, err := requireTaskOpenRound(ctx, conn, post.TaskID)
 		if err != nil {
 			return err
@@ -70,6 +72,15 @@ func (s *Store) CompleteTask(
 		}
 		if merges {
 			return protocol.NewError(protocol.ErrConflict, "resolve the paused merge before completion")
+		}
+		// Record each numbered withdrawal exactly like a stand-alone verdict.
+		// A failed completion check rolls back both the verdicts and the posts.
+		for _, seq := range discard {
+			verdict, err := discardAssignmentTx(ctx, conn, post.TaskID, round, seq, 0, post.Body)
+			if err != nil {
+				return err
+			}
+			created = append(created, verdict)
 		}
 		workers, err = listWorkers(ctx, conn, post.TaskID)
 		if err != nil {
@@ -118,7 +129,7 @@ func (s *Store) CompleteTask(
 		if _, err := conn.ExecContext(ctx, "UPDATE workers SET status='stopped' WHERE task_id=? AND round=? AND status IN ('idle','starting','running','waiting_clarification')", post.TaskID, round); err != nil {
 			return err
 		}
-		created = inserted
+		created = append(created, inserted)
 		return nil
 	})
 	return created, workers, err
@@ -518,7 +529,7 @@ func (s *Store) RecordMergeResult(ctx context.Context, worker protocol.Worker, i
 		if err != nil {
 			return err
 		}
-		if worker.Round != round || status.Terminal() {
+		if worker.Round != round || status.Terminal() || status == protocol.TaskArchived {
 			return protocol.NewError(protocol.ErrConflict, "merge worker belongs to another round")
 		}
 		if info == nil {

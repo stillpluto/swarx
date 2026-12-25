@@ -17,7 +17,7 @@ func (a *invocation) cmdWorktrees(ctx context.Context, args []string) int {
   swarx worktrees cleanup [--task ID] [--worker ID] [--force] [--orphans] [--apply] [--json]
 
 Cleanup previews by default. --apply requires an explicit --task ID or --orphans.
---force allows removing dirty, switched or unmerged checkouts of a closed --task ID (branches are retained).
+--force allows removing dirty, switched or unmerged checkouts of a finished --task ID (branches are retained).
 `
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		fmt.Fprint(a.Stdout, usage)
@@ -33,7 +33,7 @@ Cleanup previews by default. --apply requires an explicit --task ID or --orphans
 	fs.StringVar(&req.WorkerID, "worker", "", "Limit to this worker ID")
 	if args[0] == "cleanup" {
 		fs.BoolVar(&req.Apply, "apply", false, "Remove eligible worktrees and retain their branches")
-		fs.BoolVar(&req.Force, "force", false, "Allow removing dirty or unmerged worktrees for a closed --task ID (retains branches)")
+		fs.BoolVar(&req.Force, "force", false, "Allow removing dirty or unmerged worktrees for a finished --task ID (retains branches)")
 		fs.BoolVar(&req.Orphans, "orphans", false, "Remove unregistered legacy worktree directories under the Swarx state dir")
 	}
 	if code, ok := a.parseFlags(fs, args[1:]); !ok {
@@ -83,7 +83,7 @@ Cleanup previews by default. --apply requires an explicit --task ID or --orphans
 			if item.Removed {
 				state = "removed"
 			}
-			fmt.Fprintf(w, "  Task %s (%s, round %d, %s), worker %s (%s): %s\n", item.TaskID, item.TaskTitle, item.Round, item.Status, item.WorkerName, item.WorkerID, formatWorktreeSize(item.Bytes))
+			fmt.Fprintf(w, "  Task %s (%s, round %d, %s), worker %s (%s): %s\n", item.TaskID, item.TaskTitle, item.Round, item.Label(item.Status), item.WorkerName, item.WorkerID, formatWorktreeSize(item.Bytes))
 			fmt.Fprintf(w, "    Path: %s\n    Branch: %s\n    %s", item.Path, item.Branch, state)
 			if item.Reason != "" {
 				fmt.Fprintf(w, ": %s", item.Reason)

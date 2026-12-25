@@ -10,6 +10,7 @@ type WorktreesRequest struct {
 }
 
 type WorktreeInfo struct {
+	TaskLifecycle
 	TaskID     string     `json:"task_id"`
 	TaskTitle  string     `json:"task_title"`
 	Status     TaskStatus `json:"status"`

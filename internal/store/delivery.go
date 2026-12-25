@@ -381,7 +381,8 @@ func syncTaskStatus(ctx context.Context, conn *sql.Conn, id string) error {
 	_, err := conn.ExecContext(ctx, `UPDATE tasks SET status=CASE
         WHEN EXISTS(SELECT 1 FROM waiting_merges WHERE task_id=tasks.id) THEN 'waiting_merge'
         WHEN EXISTS(SELECT 1 FROM workers w WHERE w.task_id=tasks.id AND w.round=tasks.round AND
-            (w.status='waiting_clarification' OR w.rework_count>=tasks.rework_limit)) THEN 'waiting_confirmation'
+            (w.status='waiting_clarification' OR w.rework_count>=tasks.rework_limit))
+            OR EXISTS(SELECT 1 FROM board_posts WHERE task_id=tasks.id AND round=tasks.round AND kind='clarification' AND `+unanswered+`) THEN 'waiting_confirmation'
         ELSE 'active' END WHERE id=? AND status IN ('active','waiting_merge','waiting_confirmation')`, id)
 	return err
 }
@@ -395,42 +396,52 @@ func (s *Store) DiscardAssignment(ctx context.Context, id string, seq, replaceme
 		if err != nil {
 			return err
 		}
-		var workerID, name string
-		var kind protocol.AssignmentType
-		err = conn.QueryRowContext(ctx, `SELECT w.id,w.name,a.type FROM assignments a JOIN workers w ON w.id=a.worker_id
-          JOIN tasks t ON t.id=a.task_id WHERE a.task_id=? AND a.seq=? AND a.round=? AND w.round=a.round
-          AND w.status IN ('idle','stopped','failed','quota_exhausted') AND a.latest_submit_seq=0 AND a.status='pending'
-          AND a.verifier_id='' AND json_array_length(a.covered_submits_json)=0
-          AND (a.type='implementation' OR (a.type='review' AND w.role!='verifier'))`,
-			id, seq, round).Scan(&workerID, &name, &kind)
-		if errors.Is(err, sql.ErrNoRows) {
-			return protocol.NewError(protocol.ErrConflict, "choose an inactive, unsubmitted unpaired assignment; use the delivery number for submitted work")
-		}
+		post, err = discardAssignmentTx(ctx, conn, id, round, seq, replacement, note)
 		if err != nil {
-			return err
-		}
-		meta := map[string]any{"assignment_seq": seq, "worker_id": workerID, "worker_name": name,
-			"target_worker_ids": []string{workerID}, "result": string(protocol.VerdictDiscard)}
-		if replacement != 0 {
-			d, err := currentDelivery(ctx, conn, id, round, replacement)
-			if err != nil {
-				return err
-			}
-			if d.AssignmentType != kind || d.AuthorID == workerID ||
-				(d.Status != protocol.DeliveryPass && d.Status != protocol.DeliveryPending) {
-				return protocol.Errorf(protocol.ErrConflict, "replacement must be a current %s delivery from another member of this round", kind)
-			}
-			meta["replacement_seq"] = replacement
-		}
-		post, err = insertBoardPostTx(ctx, conn, protocol.BoardPost{TaskID: id, Round: round, AuthorID: protocol.MemberLead,
-			Kind: protocol.PostVerdict, Body: note, Metadata: meta})
-		if err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, "UPDATE assignments SET status='discard',updated_at=? WHERE task_id=? AND seq=?", formatTime(post.CreatedAt), id, seq); err != nil {
 			return err
 		}
 		return syncTaskStatus(ctx, conn, id)
 	})
 	return post, err
+}
+
+func discardAssignmentTx(ctx context.Context, conn *sql.Conn, id string, round int, seq, replacement int64, note string) (protocol.BoardPost, error) {
+	var post protocol.BoardPost
+	a, err := scanAssignment(conn.QueryRowContext(ctx, assignmentSelect+" WHERE task_id=? AND round=? AND seq=?", id, round, seq))
+	if errors.Is(err, sql.ErrNoRows) {
+		return post, protocol.Errorf(protocol.ErrConflict, "assignment #%d is not in this round", seq)
+	}
+	if err != nil {
+		return post, err
+	}
+	w, err := scanWorker(conn.QueryRowContext(ctx, workerSelect+" WHERE id=?", a.WorkerID))
+	if err != nil {
+		return post, err
+	}
+	if !a.CanDiscard(w) {
+		return post, protocol.Errorf(protocol.ErrConflict, "assignment #%d must be inactive, unsubmitted and unpaired; use the delivery number for submitted work", seq)
+	}
+	workerID, name, kind := w.ID, w.Name, a.Type
+	meta := map[string]any{"assignment_seq": seq, "worker_id": workerID, "worker_name": name,
+		"target_worker_ids": []string{workerID}, "result": string(protocol.VerdictDiscard)}
+	if replacement != 0 {
+		d, err := currentDelivery(ctx, conn, id, round, replacement)
+		if err != nil {
+			return post, err
+		}
+		if d.AssignmentType != kind || d.AuthorID == workerID ||
+			(d.Status != protocol.DeliveryPass && d.Status != protocol.DeliveryPending) {
+			return post, protocol.Errorf(protocol.ErrConflict, "replacement must be a current %s delivery from another member of this round", kind)
+		}
+		meta["replacement_seq"] = replacement
+	}
+	post, err = insertBoardPostTx(ctx, conn, protocol.BoardPost{TaskID: id, Round: round, AuthorID: protocol.MemberLead,
+		Kind: protocol.PostVerdict, Body: note, Metadata: meta})
+	if err != nil {
+		return post, err
+	}
+	if _, err := conn.ExecContext(ctx, "UPDATE assignments SET status='discard',updated_at=? WHERE task_id=? AND seq=?", formatTime(post.CreatedAt), id, seq); err != nil {
+		return post, err
+	}
+	return post, nil
 }

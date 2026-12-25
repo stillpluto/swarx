@@ -104,11 +104,11 @@ func TestDaemonRestartRespectsActiveWorkersAndRestartsWhenIdle(t *testing.T) {
 			})
 		case protocol.PathTasks:
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{
-				Tasks: []protocol.Task{{ID: "task-1", Status: protocol.TaskActive}},
+				Tasks: []protocol.Task{{ID: "task-1", Status: protocol.TaskWaitingConfirmation}},
 			})
 		case "/v2/tasks/task-1":
 			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
-				Task:    protocol.Task{ID: "task-1", Status: protocol.TaskActive},
+				Task:    protocol.Task{ID: "task-1", Status: protocol.TaskWaitingConfirmation},
 				Workers: []protocol.Worker{{ID: "w-1", Name: "builder", Status: workerStatus}},
 			})
 		default:

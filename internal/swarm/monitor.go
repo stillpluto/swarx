@@ -122,6 +122,9 @@ func (c *Coordinator) latestWorkerActivity(taskID, workerID, workerName string) 
 
 func (c *Coordinator) monitorLoop(poll time.Duration) {
 	defer c.wg.Done()
+	c.archiveInactive(c.baseCtx, time.Now())
+	archive := time.NewTicker(time.Hour)
+	defer archive.Stop()
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
@@ -129,6 +132,8 @@ func (c *Coordinator) monitorLoop(poll time.Duration) {
 		select {
 		case <-c.monitorStop:
 			return
+		case now := <-archive.C:
+			c.archiveInactive(c.baseCtx, now)
 		case <-ticker.C:
 			c.checkIdleTasks()
 		}

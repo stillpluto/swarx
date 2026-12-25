@@ -158,7 +158,7 @@ func (s *Store) OpenTaskIDs(ctx context.Context, root string) ([]string, error) 
 		err = row.Scan(&id)
 		return
 	}, `SELECT t.id FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
-		WHERE ws.root_path=? AND t.status NOT IN ('completed','failed','cancelled')
+		WHERE ws.root_path=? AND t.status NOT IN ('completed','failed','cancelled','archived')
 		ORDER BY t.created_at DESC`, root)
 }
 
@@ -199,6 +199,9 @@ func requireTaskOpenRound(ctx context.Context, conn *sql.Conn, taskID string) (i
 	status, round, err := taskStatusAndRound(ctx, conn, taskID)
 	if err != nil {
 		return 0, err
+	}
+	if status == protocol.TaskArchived {
+		return 0, protocol.Errorf(protocol.ErrConflict, "restore archived task %s before continuing", taskID)
 	}
 	if status.Closed() {
 		return 0, protocol.Errorf(protocol.ErrConflict, "task %q is already %s", taskID, status)
@@ -288,7 +291,7 @@ func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task, reope
 		if err != nil {
 			return err
 		}
-		if existingStatus.Terminal() {
+		if existingStatus.Terminal() || existingStatus == protocol.TaskArchived {
 			return protocol.Errorf(protocol.ErrConflict, "task %q is already %s", task.ID, existingStatus)
 		}
 		if (existingStatus == protocol.TaskCompleted) != reopen || task.Round != existingRound {
@@ -651,16 +654,18 @@ func (s *Store) CheckSharedWriter(ctx context.Context, taskID, workspacePath str
 
 // Start with open tasks and use the worker and assignment indexes for each
 // round. CROSS JOIN keeps SQLite from scanning the full assignment history.
-// Submitted work stays reserved even when the author is no longer running.
-const checkoutReservations = `SELECT t.id,w.name,w.status,a.seq,a.latest_submit_seq,a.status
-	FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
+// A stopped writer's submission is protected until the lead closes or
+// archives the task. Restore checks the same claims before taking them back.
+const checkoutPath = "coalesce(nullif(w.worktree_path,''),ws.root_path)"
+const writerClaims = ` FROM tasks t JOIN workspaces ws ON ws.id=t.workspace_id
 	CROSS JOIN workers w ON w.task_id=t.id AND w.round=t.round
 	CROSS JOIN assignments a ON a.task_id=t.id AND a.round=t.round AND a.worker_id=w.id
-	WHERE t.id!=? AND t.status NOT IN ('completed','failed','cancelled')
-	AND coalesce(nullif(w.worktree_path,''),ws.root_path)=?
+	WHERE t.status NOT IN ('completed','failed','cancelled','archived')
 	AND a.type='implementation' AND a.status!='discard'
-	AND (w.status NOT IN ('failed','quota_exhausted','stopped') OR a.latest_submit_seq!=0)
-	ORDER BY a.latest_submit_seq!=0,a.seq`
+	AND (w.status NOT IN ('failed','quota_exhausted','stopped') OR a.latest_submit_seq!=0)`
+
+const checkoutReservations = `SELECT t.id,w.name,w.status,a.seq,a.latest_submit_seq,a.status` + writerClaims +
+	" AND t.id!=? AND " + checkoutPath + "=? ORDER BY a.latest_submit_seq!=0,a.seq"
 
 func scanReservation(row scanner) (r protocol.CheckoutReservation, err error) {
 	err = row.Scan(&r.TaskID, &r.WorkerName, &r.WorkerStatus, &r.AssignmentSeq, &r.LatestSubmit, &r.Status)
@@ -686,7 +691,7 @@ func checkSharedWriter(ctx context.Context, db rowQuerier, taskID, workspacePath
 	if r.LatestSubmit != 0 {
 		delivery = fmt.Sprintf("delivery #%d (%s)", r.LatestSubmit, r.Status)
 	}
-	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s (%s), assignment #%d, %s. Inspect swarm_status(task_id=%q) or swarx status --task %s before closing it. For separate Git edits use worktree=on (read-only reviews do not need worktree=on)",
+	return protocol.Errorf(protocol.ErrConflict, "task %s already uses this directory for @%s (%s), assignment #%d, %s. Inspect swarm_status(task_id=%q) or swarx status --task %s to resolve missing assignments. Complete finished work or archive the inactive task to release this directory. Independent Git edits may use worktree=on",
 		r.TaskID, r.WorkerName, r.WorkerStatus, r.AssignmentSeq, delivery, r.TaskID, r.TaskID).
 		WithDetails(map[string]any{"reservation": r, "worktree_path": workspacePath})
 }

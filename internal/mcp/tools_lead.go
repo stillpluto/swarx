@@ -112,7 +112,7 @@ func (s *Server) registerLeadTools() {
 
 	registerTool(s, "swarm_wait", "Wait instead of polling. Use task_ids to get one summary per ready task (events: [] on timeout), or task_id for a single summary. Each task resumes from its own cursor.", s.wait)
 
-	registerTool(s, "swarm_status", "Use workspace_path to diagnose open tasks and missing deliveries, task_id for one task, or task_ids for a compact overview. For incremental updates pass next back as since_seqs, optionally with timeout_seconds. Never consumes wait notifications.", s.status)
+	registerTool(s, "swarm_status", "Use workspace_path to find open tasks, phases, missing deliveries and up to five recent archives, task_id for one task, or task_ids for a compact overview. For incremental updates pass next back as since_seqs, optionally with timeout_seconds. Never consumes wait notifications.", s.status)
 
 	registerTaskTool(s, "swarm_board", "Read append-only message board posts for a task without advancing the lead's read cursor.",
 		func(ctx context.Context, taskID string, q boardQuery) (*protocol.ListBoardResponse, error) {
@@ -132,7 +132,7 @@ func (s *Server) registerLeadTools() {
 			req.AuthorID = protocol.MemberLead
 			return s.backend.PostMessage(ctx, taskID, req)
 		})
-	registerTaskTool(s, "swarm_manage", "Manage a worker by worker_id. Accept or discard a numbered delivery with a summary. Merge only on explicit user instruction with target_branch, expected_sha and user_authorized=true. New tasks can complete after unpaired submissions without accept. Assigned checks still apply.", s.manage)
+	registerTaskTool(s, "swarm_manage", "Archive inactive work to release its shared directory. Restore the same round without starting workers. Manage a worker by worker_id. Accept or discard a numbered delivery with a summary. Merge only on explicit user instruction with target_branch, expected_sha and user_authorized=true. New tasks can complete after unpaired submissions without accept. Assigned checks still apply.", s.manage)
 }
 
 type waitArgs struct {
@@ -161,24 +161,40 @@ func (s *Server) wait(ctx context.Context, args waitArgs) (any, error) {
 }
 
 type manageArgs struct {
-	AssignmentSeq  int64   `json:"assignment_seq" mcp:"Discard an inactive, unsubmitted unpaired assignment. Stop an active worker first."`
-	ReplacementSeq int64   `json:"replacement_seq" mcp:"Optional delivery number of the same-type delivery replacing a discarded assignment."`
-	Action         string  `json:"action" mcp:"Operation to perform." enum:"stop,retry,switch_profile,accept,discard,merge,complete" required:"nonblank"`
-	ProfileID      string  `json:"profile_id" mcp:"New profile for switch_profile."`
-	Prompt         string  `json:"prompt" mcp:"Optional retry prompt."`
-	DeliverySeq    int64   `json:"delivery_seq" mcp:"Delivery number for accept or discard."`
-	DeliverySeqs   []int64 `json:"delivery_seqs" mcp:"Candidate delivery numbers for a group discard."`
-	RefSHA         string  `json:"ref_sha" mcp:"Verified version for accept."`
-	Summary        string  `json:"summary" mcp:"Required evidence for accept, reason for discard, or optional completion summary."`
-	Reason         string  `json:"reason" mcp:"Reason for stopping a worker or changing profile."`
+	DiscardAssignments []int64 `json:"discard_assignments" mcp:"For complete only. Withdraw these numbered inactive unsubmitted unpaired assignments atomically with completion. Explain why in summary."`
+	AssignmentSeq      int64   `json:"assignment_seq" mcp:"Discard an inactive, unsubmitted unpaired assignment. Stop an active worker first."`
+	ReplacementSeq     int64   `json:"replacement_seq" mcp:"Optional delivery number of the same-type delivery replacing a discarded assignment."`
+	Action             string  `json:"action" mcp:"Operation to perform." enum:"stop,retry,switch_profile,accept,discard,merge,complete,archive,restore" required:"nonblank"`
+	ProfileID          string  `json:"profile_id" mcp:"New profile for switch_profile."`
+	Prompt             string  `json:"prompt" mcp:"Optional retry prompt."`
+	DeliverySeq        int64   `json:"delivery_seq" mcp:"Delivery number for accept or discard."`
+	DeliverySeqs       []int64 `json:"delivery_seqs" mcp:"Candidate delivery numbers for a group discard."`
+	RefSHA             string  `json:"ref_sha" mcp:"Verified version for accept."`
+	Summary            string  `json:"summary" mcp:"Required evidence for accept, reason for discard, or optional completion summary."`
+	Reason             string  `json:"reason" mcp:"Reason for stopping a worker or changing profile."`
 	protocol.MergeRequest
 }
 
 func (s *Server) manage(ctx context.Context, id string, args manageArgs) (any, error) {
+	if len(args.DiscardAssignments) > 0 && args.Action != "complete" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "discard_assignments requires complete")
+	}
 	if args.ReplacementSeq != 0 && args.Action != "discard" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "replacement_seq requires discard")
 	}
 	switch args.Action {
+	case "archive", "restore":
+		var snap *protocol.TaskSnapshot
+		var err error
+		if args.Action == "archive" {
+			snap, err = s.backend.ArchiveTask(ctx, id)
+		} else {
+			snap, err = s.backend.RestoreTask(ctx, id)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return compactStatus(snap), nil
 	case "stop":
 		return s.backend.StopWorker(ctx, id, args.WorkerID, protocol.StopWorkerRequest{Reason: args.Reason})
 	case "retry":
@@ -203,7 +219,7 @@ func (s *Server) manage(ctx context.Context, id string, args manageArgs) (any, e
 		if args.Reason != "" {
 			return nil, protocol.NewError(protocol.ErrInvalidArgument, "complete does not accept a reason or interruption")
 		}
-		return s.backend.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: args.Summary})
+		return s.backend.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: args.Summary, DiscardAssignments: args.DiscardAssignments})
 	default:
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid action %q", args.Action)
 	}

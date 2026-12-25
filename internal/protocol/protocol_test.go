@@ -26,9 +26,12 @@ func checkEnum[T interface {
 }
 
 func TestEnumsValidationAndHelpers(t *testing.T) {
-	checkEnum(t, []TaskStatus{TaskActive, TaskWaitingConfirmation, TaskWaitingMerge, TaskCompleted, TaskFailed, TaskCancelled}, "unknown")
+	checkEnum(t, []TaskStatus{TaskActive, TaskWaitingConfirmation, TaskWaitingMerge, TaskArchived, TaskCompleted, TaskFailed, TaskCancelled}, "unknown")
 	if !TaskFailed.Terminal() || !TaskCancelled.Terminal() || TaskCompleted.Terminal() {
 		t.Fatal("expected only failed/cancelled to be terminal")
+	}
+	if !TaskArchived.Closed() || TaskArchived.Terminal() || TaskArchived.Finished() {
+		t.Fatal("an archived round is suspended and still needs its checkout")
 	}
 	if !TaskCompleted.Closed() || !TaskFailed.Closed() || !TaskCancelled.Closed() {
 		t.Fatal("expected completed/failed/cancelled to be closed")
@@ -47,7 +50,7 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 	}
 
 	checkEnum(t, []WorkerRole{RoleFixer, RoleVerifier, RoleGeneral}, "manager")
-	checkEnum(t, []PostKind{PostMergePaused, PostAssignment, PostProgress, PostSubmit, PostVerdict, PostTaskCompleted, PostTaskReopened, PostClarification, PostReply, PostEscalation, PostMonitorPing}, "chat")
+	checkEnum(t, []PostKind{PostMergePaused, PostAssignment, PostProgress, PostSubmit, PostVerdict, PostTaskArchived, PostTaskRestored, PostTaskCompleted, PostTaskReopened, PostClarification, PostReply, PostEscalation, PostMonitorPing}, "chat")
 	checkEnum(t, []AssignmentType{AssignmentImplementation, AssignmentReview}, "other")
 	checkEnum(t, []VerdictResult{VerdictPass, VerdictFail, VerdictDiscard}, "skip")
 	checkEnum(t, []WorktreeMode{WorktreeAuto, WorktreeOn, WorktreeOff}, "always")

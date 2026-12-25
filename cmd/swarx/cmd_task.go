@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -434,7 +435,9 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 	})
 	fs.IntVar(&batch.TimeoutSeconds, "timeout", 0, "With --since-seqs, wait for a board or worker state change")
 	fs.StringVar(&workspace, "workspace", "", "Filter task list by workspace root path")
-	fs.StringVar(&statusStr, "status", "", "Filter task list by status")
+	fs.StringVar(&statusStr, "status", "", "Filter by stored status, including archived")
+	phase := fs.String("phase", "", "Filter by phase, e.g. running, interrupted, needs_attention or ready_to_complete")
+	stale := fs.Bool("stale", false, "Only inactive open tasks with no activity for at least 24 hours")
 
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
@@ -442,7 +445,10 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 	if len(batch.TaskIDs) == 0 && fs.NArg() > 0 {
 		batch.TaskIDs = fs.Args()
 	}
-	if len(batch.TaskIDs) == 0 && batch.SinceSeqs == nil && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
+	if (*phase != "" || *stale) && (len(batch.TaskIDs) != 0 || *overview || batch.SinceSeqs != nil || batch.TimeoutSeconds != 0) {
+		return a.failArg("--phase and --stale are list filters only")
+	}
+	if len(batch.TaskIDs) == 0 && batch.SinceSeqs == nil && *phase == "" && !*stale && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
 		if id, _ := a.resolveTaskIDFlag(ctx, ""); id != "" {
 			batch.TaskIDs = []string{id}
 		}
@@ -481,13 +487,21 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 		WorkspacePath: workspace,
 		Status:        status,
 	})
+	if err == nil && (*phase != "" || *stale) {
+		for _, t := range list.Tasks {
+			if t.Phase == "" {
+				return a.fail(protocol.NewError(protocol.ErrConflict, "restart swarxd to enable task lifecycle filters"))
+			}
+		}
+		list.Tasks = slices.DeleteFunc(list.Tasks, func(t protocol.Task) bool { return *stale && !t.Stale || *phase != "" && t.Phase != *phase })
+	}
 	return a.result(list, err, func(w io.Writer) {
 		if len(list.Tasks) == 0 {
 			fmt.Fprintln(w, "No tasks found.")
 			return
 		}
 		for _, t := range list.Tasks {
-			fmt.Fprintf(w, "%-14s %-20s %s\n", t.ID, t.Status, t.Title)
+			fmt.Fprintf(w, "%-14s %-20s %s\n", t.ID, t.Label(t.Status), t.Title)
 		}
 	})
 }
@@ -707,7 +721,12 @@ func (a *invocation) cmdComplete(ctx context.Context, args []string) int {
 	var req protocol.CompleteTaskRequest
 	var taskID string
 	fs := a.taskFlagSet("complete", &taskID)
-	fs.StringVar(&req.Summary, "summary", "", "Final completion summary")
+	fs.StringVar(&req.Summary, "summary", "", "Final completion summary and reason for any discarded assignments")
+	fs.Func("discard-assignments", "Comma-separated inactive, unsubmitted, unpaired assignment numbers to withdraw only if completion succeeds", func(raw string) error {
+		seqs, err := parseBoardSeqs(raw)
+		req.DiscardAssignments = append(req.DiscardAssignments, seqs...)
+		return err
+	})
 	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
@@ -733,6 +752,20 @@ func (a *invocation) cmdCancel(ctx context.Context, args []string) int {
 	return a.result(task, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Cancelled task %s (status=%s)\n", task.ID, task.Status)
 	})
+}
+
+func (a *invocation) cmdArchive(ctx context.Context, args []string) int {
+	var id string
+	fs := a.taskFlagSet(a.name, &id)
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &id, true); !ok {
+		return code
+	}
+	action := a.client().ArchiveTask
+	if a.name == "restore" {
+		action = a.client().RestoreTask
+	}
+	snap, err := action(ctx, id)
+	return a.result(snap, err, func(w io.Writer) { printSnapshot(w, snap) })
 }
 
 func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
@@ -767,6 +800,9 @@ func shortSHA(sha string) string {
 }
 
 func printOverview(w io.Writer, overview *protocol.OverviewResponse) {
+	for _, t := range overview.Archived {
+		fmt.Fprintf(w, "Archived: %s (swarx restore --task %s)\n", t.Title, t.TaskID)
+	}
 	for _, r := range overview.Reservations {
 		fmt.Fprintf(w, "Checkout reserved by %s @%s (%s), assignment #%d", r.TaskID, r.WorkerName, r.WorkerStatus, r.AssignmentSeq)
 		if r.LatestSubmit == 0 {
@@ -779,7 +815,7 @@ func printOverview(w io.Writer, overview *protocol.OverviewResponse) {
 		fmt.Fprintln(w, "No open tasks found.")
 	}
 	for _, t := range overview.Tasks {
-		fmt.Fprintf(w, "%s [%s, round %d, %s] %s\n", t.TaskID, t.Status, t.Round, t.Verification, t.Title)
+		fmt.Fprintf(w, "%s [%s, round %d, %s] %s\n", t.TaskID, t.Label(t.Status), t.Round, t.Verification, t.Title)
 		for _, worker := range t.Workers {
 			fmt.Fprintf(w, "  @%s (%s) %s, last active %ds ago", worker.Name, worker.ID, worker.Status, worker.SecondsSinceActivity)
 			if worker.Activity != "" {
@@ -817,7 +853,7 @@ func printOverview(w io.Writer, overview *protocol.OverviewResponse) {
 
 func printSnapshot(w io.Writer, snap *protocol.TaskSnapshot) {
 	fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
-	fmt.Fprintf(w, "  Status: %s | Round: %d | Isolated: %v | BoardSeq: %d\n", snap.Task.Status, snap.Task.Round, snap.Task.Isolated, snap.LatestBoardSeq)
+	fmt.Fprintf(w, "  Status: %s | Round: %d | Isolated: %v | BoardSeq: %d\n", snap.Task.Label(snap.Task.Status), snap.Task.Round, snap.Task.Isolated, snap.LatestBoardSeq)
 	if snap.Verification != "" {
 		fmt.Fprintln(w, "  Verification:", snap.Verification)
 	}

@@ -47,11 +47,27 @@ func (c *Coordinator) Worktrees(ctx context.Context, req protocol.WorktreesReque
 			return out, err
 		}
 	}
+	phases := make(map[string]protocol.TaskLifecycle)
 	known := make(map[string]bool)
 	for _, entry := range entries {
 		known[entry.Path] = true
 		if _, err := os.Lstat(entry.Path); errors.Is(err, fs.ErrNotExist) {
 			continue
+		}
+		switch {
+		case entry.Round < entry.CurrentRound:
+			entry.Phase = "completed"
+		case entry.Status.Closed():
+			entry.Phase = string(entry.Status)
+		default:
+			if _, ok := phases[entry.TaskID]; !ok {
+				state, err := c.taskState(ctx, entry.TaskID)
+				if err != nil {
+					return out, err
+				}
+				phases[entry.TaskID] = state.Task.TaskLifecycle
+			}
+			entry.TaskLifecycle = phases[entry.TaskID]
 		}
 		var inspectErr error
 		entry.Bytes, inspectErr = checkoutBytes(ctx, entry.Path)
@@ -82,8 +98,14 @@ func (c *Coordinator) Worktrees(ctx context.Context, req protocol.WorktreesReque
 }
 
 func (c *Coordinator) checkWorktree(ctx context.Context, entry store.ManagedCheckout, active []string, apply, force bool) error {
-	if !entry.Status.Closed() {
-		return errors.New("task is still active")
+	if entry.Round == entry.CurrentRound && entry.Status == protocol.TaskArchived {
+		return errors.New("archived round retained for restore")
+	}
+	if force && !entry.Status.Finished() {
+		return errors.New("force requires a completed, cancelled or failed task")
+	}
+	if !entry.Status.Finished() && entry.Round >= entry.CurrentRound {
+		return errors.New("active round retained for recovery")
 	}
 	if apply {
 		// Size scans run outside this short section. Recheck lifecycle and
@@ -94,7 +116,7 @@ func (c *Coordinator) checkWorktree(ctx context.Context, entry store.ManagedChec
 		if err != nil {
 			return err
 		}
-		if !task.Status.Closed() {
+		if !task.Status.Finished() && (entry.Round >= task.Round || force) {
 			return errors.New("task reopened")
 		}
 		active, err = c.store.ActiveCheckoutPaths(ctx)
@@ -104,7 +126,7 @@ func (c *Coordinator) checkWorktree(ctx context.Context, entry store.ManagedChec
 	}
 	for _, path := range active {
 		if usesCheckout(entry.Path, path) {
-			return errors.New("in use by an active task")
+			return errors.New("in use by an active or archived task")
 		}
 	}
 	if err := c.checkSkillProtection(entry.Path); err != nil {

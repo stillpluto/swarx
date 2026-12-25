@@ -58,6 +58,7 @@ func (s *Server) status(ctx context.Context, args statusArgs) (any, error) {
 type taskStatus struct {
 	DaemonWarning string `json:"daemon_warning,omitempty"`
 	Task          struct {
+		protocol.TaskLifecycle
 		ID                 string                `json:"id"`
 		Status             protocol.TaskStatus   `json:"status"`
 		Round              int                   `json:"round"`
@@ -137,6 +138,7 @@ func compactStatus(s *protocol.TaskSnapshot) taskStatus {
 		NextAction:      s.NextAction,
 	}
 	out.Task.ID = s.Task.ID
+	out.Task.TaskLifecycle = s.Task.TaskLifecycle
 	out.Task.Status = s.Task.Status
 	out.Task.Round = s.Task.Round
 	out.Task.LeadCompletion = s.Task.LeadCompletion

@@ -56,17 +56,17 @@ type Coordinator struct {
 	contextMu           sync.Mutex   // serialize evidence mutations, independently of normal task operations
 	mu                  sync.Mutex
 	closed              bool
-	runners             map[string]*workerRunner  // workerID -> active runner
-	reviving            map[string]bool           // workerID -> async revival in progress
-	contextBindings     map[string]contextBinding // foreground host session -> active task binding
-	workerGrants        map[string]workerGrant    // workerID -> bearer secret
-	taskActivityAt      map[string]time.Time      // taskID -> last activity timestamp
-	workerActivityAt    map[string]time.Time      // workerID -> latest in-memory activity timestamp
-	workerPersistedAt   map[string]time.Time      // workerID -> last SQLite persisted activity timestamp
+	runners             map[string]*workerRunner         // workerID -> active runner
+	reviving            map[string]bool                  // workerID -> async revival in progress
+	contextBindings     map[string]contextBinding        // foreground host session -> active task binding
+	workerGrants        map[string]workerGrant           // workerID -> bearer secret
+	taskActivityAt      map[string]time.Time             // taskID -> last activity timestamp
+	workerActivityAt    map[string]time.Time             // workerID -> latest in-memory activity timestamp
+	workerPersistedAt   map[string]time.Time             // workerID -> last SQLite persisted activity timestamp
 	workerTask          map[string]string                // workerID -> taskID
 	lastSubmitErr       map[string]store.SubmitRejection // workerID -> latest rejected worker_submit in current turn
 	monitorPinged       map[string]bool                  // taskID -> lead ping already emitted in current idle window
-	monitorSubmitPinged map[string]map[int64]bool // taskID -> delivery sequence -> pinged
+	monitorSubmitPinged map[string]map[int64]bool        // taskID -> delivery sequence -> pinged
 	activityMu          sync.RWMutex
 	activitySeq         uint64
 	workerActivities    map[string]map[string]*workerActivityBuffer // taskID -> workerKey -> bounded per-worker buffer
@@ -357,6 +357,9 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		if err != nil {
 			return protocol.CreateTaskResponse{}, err
 		}
+		if t.Status == protocol.TaskArchived {
+			return protocol.CreateTaskResponse{}, protocol.NewError(protocol.ErrConflict, "restore the archived task to resume its current round")
+		}
 		if t.Status.Terminal() {
 			return protocol.CreateTaskResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: task is %s; open a new conversation to start an independent task", reuseID, t.Status)
 		}
@@ -433,6 +436,7 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	if err != nil {
 		return protocol.CreateTaskResponse{}, err
 	}
+	task.Phase = "not_started"
 	c.touchTaskActivity(task.ID)
 	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
 	return protocol.CreateTaskResponse{Task: task}, nil
@@ -495,6 +499,19 @@ func (c *Coordinator) ListTasks(ctx context.Context, workspaceID, workspacePath 
 	})
 	if err != nil {
 		return protocol.ListTasksResponse{}, err
+	}
+	rounds, err := c.store.OpenRounds(ctx, tasks)
+	if err != nil {
+		return protocol.ListTasksResponse{}, err
+	}
+	now := time.Now()
+	for i, t := range tasks {
+		if s := rounds[t.ID]; s != nil {
+			describeRound(s, nil, now)
+			tasks[i].TaskLifecycle = s.Task.TaskLifecycle
+		} else {
+			tasks[i].Phase = string(t.Status)
+		}
 	}
 	if tasks == nil {
 		tasks = []protocol.Task{}

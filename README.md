@@ -123,11 +123,19 @@ The [CSV export test](tests/e2e/csv_export_e2e_test.go) exercises this sequence 
 
 A non-Git workspace supports investigation, manual verification and test conclusions, with no automatic version check or branch merge.
 
+## Find and resume inactive tasks
+
+Run `swarx status --overview --workspace .` for open tasks, next steps and up to five recent archives. Use `swarx status --phase interrupted` to find work that needs recovery or `swarx status --phase ready_to_complete` to find results awaiting closure.
+
+`swarx status --stale` lists open tasks with no running members and at least 24 hours of inactivity. The daemon archives inactive rounds after seven days. To pause a round sooner, run `swarx archive --task ID` when no members are running. Find archives with `swarx status --status archived`. Run `swarx restore --task ID` to resume the same round, then answer questions or retry members as needed. Archiving preserves files, branches and deliveries. Archiving releases the shared directory. A conflicting writer prevents restore from reclaiming it.
+
+When existing deliveries cover the goal, use `swarx complete --task ID --discard-assignments 1,3 --summary "Covered by the other deliveries"`. This withdraws only explicitly numbered, inactive, unsubmitted and unpaired assignments. If completion fails, every assignment stays unchanged.
+
 ## Inspect and clean up isolated worktrees
 
-`swarx worktrees list` shows retained checkouts across task rounds, branches, file sizes and protection reasons. It counts unregistered directories separately and leaves them untouched. Sizes exclude shared Git history and may differ from reclaimed disk space.
+`swarx worktrees list` shows retained checkouts across task rounds, branches, file sizes and protection reasons. It counts unregistered directories separately. They require an explicit `--orphans` cleanup. Sizes exclude shared Git history and may differ from reclaimed disk space.
 
-Preview with `swarx worktrees cleanup --task ID`. Add `--worker WORKER_ID` to narrow the selection. Use `--apply` only after reviewing the preview. Cleanup removes clean, unused checkouts of closed tasks whose commits are in the original task branch. It keeps the branches.
+Preview with `swarx worktrees cleanup --task ID`. Add `--worker WORKER_ID` to narrow the selection. Use `--apply` only after reviewing the preview. By default, cleanup removes clean, unused checkouts of finished rounds whose commits are in the original task branch. Reopening a task keeps earlier completed rounds eligible. The current round of an archived task stays protected. Cleanup keeps the branches.
 
 ## Install from source or update
 

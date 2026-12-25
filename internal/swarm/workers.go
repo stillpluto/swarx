@@ -117,7 +117,7 @@ func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, promp
 		return protocol.WorkerActionResponse{}, err
 	}
 	if task.Status.Closed() {
-		return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "reopen explicitly and spawn a fresh worker")
+		return protocol.WorkerActionResponse{}, protocol.NewError(protocol.ErrConflict, "restore an archived task before retrying, or reopen a completed task and spawn a fresh worker")
 	}
 	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {

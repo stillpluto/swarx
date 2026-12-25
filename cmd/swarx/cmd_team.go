@@ -97,7 +97,7 @@ Ctrl+C detaches. JSON returns the launch receipt or a single task report.`)
 			for _, t := range list.Tasks {
 				if !t.Status.Closed() {
 					open = append(open, t)
-					fmt.Fprintf(a.Stdout, "  /%d  %s  [%s]\n", len(open), t.Title, t.Status)
+					fmt.Fprintf(a.Stdout, "  /%d  %s  [%s]\n", len(open), t.Title, t.Label(t.Status))
 					if len(open) == 5 {
 						break
 					}

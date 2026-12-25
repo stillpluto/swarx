@@ -33,6 +33,33 @@ func pendingReviewers(assignments []protocol.Assignment, deliveries []protocol.D
 
 // Status and completion use the same priorities, without querying Git.
 func outstanding(task protocol.Task, workers []protocol.Worker, assignments []protocol.Assignment, reviewers map[int64]string, idleWithoutDelivery map[int64]bool) string {
+	reason := remainingWork(task, workers, assignments, reviewers, idleWithoutDelivery)
+	if reason == "" {
+		return ""
+	}
+	if slices.ContainsFunc(workers, func(w protocol.Worker) bool { return w.Status.Active() }) {
+		return reason
+	}
+	roster := indexWorkers(workers)
+	var ids []string
+	var kept []protocol.Assignment
+	for i, a := range assignments {
+		if w := roster.byID[a.WorkerID]; w != nil && a.CanDiscard(*w) {
+			if kept == nil {
+				kept = slices.Clone(assignments)
+			}
+			kept[i].Status = protocol.DeliveryDiscard
+			ids = append(ids, fmt.Sprint(a.Seq))
+		}
+	}
+	if len(ids) > 0 && remainingWork(task, workers, kept, reviewers, idleWithoutDelivery) == "" {
+		numbers := strings.Join(ids, ",")
+		reason += fmt.Sprintf(" If other deliveries meet the goal, complete with discard_assignments=[%s] (CLI --discard-assignments %s) and explain why in summary.", numbers, numbers)
+	}
+	return reason
+}
+
+func remainingWork(task protocol.Task, workers []protocol.Worker, assignments []protocol.Assignment, reviewers map[int64]string, idleWithoutDelivery map[int64]bool) string {
 	roster := indexWorkers(workers)
 	var waiting string
 	var hasImplementation, deliveredImplementation, delivered bool
@@ -77,7 +104,7 @@ func outstanding(task protocol.Task, workers []protocol.Worker, assignments []pr
 			if w.Status == protocol.WorkerQuotaExhausted {
 				action = fmt.Sprintf("@%s cannot finish assignment #%d. %s", w.Name, a.Seq, w.FailureSummary())
 			}
-			if a.VerifierID == "" && len(a.CoveredSubmits) == 0 && (a.Type == protocol.AssignmentImplementation || (a.Type == protocol.AssignmentReview && w.Role != protocol.RoleVerifier)) {
+			if a.CanDiscard(*w) {
 				action += " If replaced or unneeded, discard this assignment (optionally with replacement_seq)."
 			}
 			return action
@@ -150,7 +177,7 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 	if err != nil || t.Status == protocol.TaskCompleted {
 		return t, err
 	}
-	if t.Status.Terminal() {
+	if t.Status.Terminal() || t.Status == protocol.TaskArchived {
 		return t, protocol.NewError(protocol.ErrConflict, "task is already closed")
 	}
 	checked, err := c.store.ListDeliveries(ctx, id, t.Round)
@@ -167,6 +194,9 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 		}
 	}
 	body := strings.TrimSpace(req.Summary)
+	if len(req.DiscardAssignments) > 0 && body == "" {
+		return t, protocol.NewError(protocol.ErrInvalidArgument, "explain discarded assignments in the completion summary")
+	}
 	if body == "" {
 		body = "Task completed"
 	}
@@ -175,7 +205,7 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 	if err != nil {
 		return t, err
 	}
-	post, workers, err := c.store.CompleteTask(ctx, p, func(round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error {
+	posts, workers, err := c.store.CompleteTask(ctx, p, func(round int, workers []protocol.Worker, assignments []protocol.Assignment, deliveries []protocol.Delivery) error {
 		if t.Round != round || !slices.Equal(checked, deliveries) {
 			return protocol.NewError(protocol.ErrConflict, "deliveries changed during completion; review the current round")
 		}
@@ -183,11 +213,13 @@ func (c *Coordinator) CompleteTask(ctx context.Context, id string, req protocol.
 			return protocol.NewError(protocol.ErrConflict, reason)
 		}
 		return nil
-	})
+	}, req.DiscardAssignments...)
 	if err != nil {
 		return t, err
 	}
-	c.events.PublishStream(protocol.StreamBoardPosted, id, post)
+	for _, post := range posts {
+		c.events.PublishStream(protocol.StreamBoardPosted, id, post)
+	}
 	return c.finishTask(ctx, id, workers)
 }
 
@@ -237,8 +269,8 @@ func (c *Coordinator) MergeWorker(ctx context.Context, id string, req protocol.M
 	if err != nil {
 		return out, err
 	}
-	if t.Status.Terminal() {
-		return out, protocol.NewError(protocol.ErrConflict, "cannot merge a cancelled or failed task")
+	if t.Status.Terminal() || t.Status == protocol.TaskArchived {
+		return out, protocol.NewError(protocol.ErrConflict, "cannot merge an archived, cancelled or failed task")
 	}
 	w, err := c.resolveTargetWorker(ctx, id, req.WorkerID, req.WorkerName)
 	if err != nil {
